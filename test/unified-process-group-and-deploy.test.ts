@@ -72,7 +72,7 @@ test('deploy active check blocks each work source and supports force and idle', 
 
 test('deploy gates interactive work and keeps graceful systemd shutdown', async t => {
   const script = readFileSync('scripts/deploy-production.py', 'utf8');
-  assert.match(script, /^TimeoutStopSec=30\nKillMode=mixed\nSendSIGKILL=yes$/m);
+  assert.match(script, /^TimeoutStopSec=40\nKillMode=mixed\nSendSIGKILL=yes$/m);
   const core = join(tempDir(t), 'core.sqlite');
   using db = new DatabaseSync(core);
   const run = () => runPython(['scripts/deploy-production.py', '--check-active-only', '--core-db', core]);

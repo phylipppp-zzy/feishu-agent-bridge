@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build a sealed production release of feishu-agent-bridge and update config + systemd unit."""
 import argparse
-import errno
 import fcntl
 import hashlib
 import inspect
@@ -15,7 +14,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 
 REPO = Path('/home/zhangzy/workspace/feishu-agent-bridge')
 PRODUCTION_RELEASES_ROOT = Path('/home/zhangzy/.local/share/feishu-unified-bridge/releases')
@@ -363,6 +362,11 @@ def running_releases(proc_root: Path = Path('/proc')) -> set[Path]:
             except FileNotFoundError:
                 # Retain absolute launch paths even if the process just exited.
                 pass
+            except PermissionError:
+                # Same-UID non-dumpable/sandboxed processes (e.g. bwrap) deny cwd readlink;
+                # only fail closed if a bridge/host launcher still needs cwd resolution.
+                if any(not path.is_absolute() for path in launchers) or (argv and Path(argv[0]).name == 'feishu-unified-bridge'):
+                    raise
             else:
                 paths.extend([cwd, *(cwd / path for path in launchers if not path.is_absolute())])
             protected.update(release for p in paths if (release := release_from_path(p)) is not None)
@@ -386,7 +390,8 @@ def systemd_host_releases() -> set[Path]:
     listing = run('list-units', '--no-legend', '--no-pager', '--plain',
                   '--state=active,activating,reloading,deactivating', 'feishu-session-host-*.service')
     if listing.returncode:
-        if 'Failed to connect to bus:' in listing.stderr or 'Failed to connect to user scope bus' in listing.stderr:
+        if (RELEASES_ROOT.resolve() != PRODUCTION_RELEASES_ROOT.resolve()
+                and re.search(r'Failed to (connect to .*bus|open bus)', listing.stderr, re.I)):
             return set()
         raise RuntimeError(f'Cannot list systemd session hosts: {listing.stderr.strip()}')
     protected = set()
@@ -404,8 +409,8 @@ def systemd_host_releases() -> set[Path]:
     return protected
 
 
-def collect_protected_releases(release_dir: Path, previous_unit: str, registries) -> set[Path]:
-    protected = unit_releases(previous_unit) | unit_releases(read_unit()) | {release_dir.resolve()}
+def registry_protected_releases(registries) -> set[Path]:
+    protected = set()
     for registry in registries:
         if registry is None:
             continue
@@ -416,39 +421,39 @@ def collect_protected_releases(release_dir: Path, previous_unit: str, registries
                 raise RuntimeError(f'Invalid session host release path: {path}')
             if (release := release_from_path(path)) is not None:
                 protected.add(release)
-    return protected | systemd_host_releases() | running_releases()
+    return protected
 
 
-def unused_dependencies(remaining) -> list[Path]:
-    try:
-        deps = list(DEPS_ROOT.iterdir())
-    except FileNotFoundError:
-        return []
-    root = DEPS_ROOT.resolve()
+def dependency_references(release: Path, root: Path) -> set[Path]:
     referenced = set()
-    for release in remaining:
-        paths = [(release / 'node_modules').resolve()]
-        generation = release / 'generation.json'
-        try:
-            metadata = json.loads(generation.read_text(encoding='utf-8'))
-        except FileNotFoundError:
-            metadata = {}
-        if not isinstance(metadata, dict):
-            raise RuntimeError(f'Invalid release generation: {generation}')
-        if 'depsDir' in metadata:
-            if not nonempty_string(metadata['depsDir']) or not Path(metadata['depsDir']).is_absolute():
-                raise RuntimeError(f'Invalid dependency path in {generation}')
-            paths.append(Path(metadata['depsDir']).resolve())
-        if 'depsSha256' in metadata:
-            digest = metadata['depsSha256']
-            if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{16}', digest):
-                raise RuntimeError(f'Invalid dependency digest in {generation}')
-            referenced.add(root / digest)
-        for path in paths:
-            if path.is_relative_to(root) and path != root:
-                referenced.add(root / path.relative_to(root).parts[0])
-    return [p for p in deps if re.fullmatch(r'[0-9a-f]{16}', p.name)
-            and not p.is_symlink() and p.is_dir() and p.resolve() not in referenced]
+    paths = [(release / 'node_modules').resolve()]
+    generation = release / 'generation.json'
+    try:
+        metadata = json.loads(generation.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        raise RuntimeError(f'Invalid release generation: {generation}')
+    if 'depsDir' in metadata:
+        if not nonempty_string(metadata['depsDir']) or not Path(metadata['depsDir']).is_absolute():
+            raise RuntimeError(f'Invalid dependency path in {generation}')
+        paths.append(Path(metadata['depsDir']).resolve())
+    if 'depsSha256' in metadata:
+        digest = metadata['depsSha256']
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{16}', digest):
+            raise RuntimeError(f'Invalid dependency digest in {generation}')
+        referenced.add(root / digest)
+    for path in paths:
+        if path.is_relative_to(root) and path != root:
+            referenced.add(root / path.relative_to(root).parts[0])
+    return referenced
+
+
+def remove_readonly_tree(path: Path) -> None:
+    for parent, _, _ in os.walk(path):
+        directory = Path(parent)
+        directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
+    shutil.rmtree(path)
 
 
 @contextmanager
@@ -468,12 +473,12 @@ def prune_releases(release_dir: Path, previous_unit: str, keep: int, host_regist
                    *, deploy_lock_held: bool = False) -> None:
     release_pattern = re.compile(r'[0-9a-f]{7,40}(?:-[a-zA-Z0-9-]+)?')
     try:
-        with release_gc_lock(deploy_lock_held), ExitStack() as snapshots:
+        with release_gc_lock(deploy_lock_held):
             paths = [host_registry]
             if RELEASES_ROOT.resolve() == PRODUCTION_RELEASES_ROOT.resolve() and host_registry.resolve() != HOST_REGISTRY.resolve():
                 paths.insert(0, HOST_REGISTRY)
-            registries = [snapshots.enter_context(registry_snapshot(path, for_gc=True)) for path in paths]
-            protected = collect_protected_releases(release_dir, previous_unit, registries)
+            protected = (unit_releases(previous_unit) | unit_releases(read_unit()) | {release_dir.resolve()}
+                         | systemd_host_releases() | running_releases())
             entries = [p for p in RELEASES_ROOT.resolve().iterdir() if p.is_dir()]
             candidates = sorted(
                 (p for p in entries if release_pattern.fullmatch(p.name) and not p.is_symlink()),
@@ -482,18 +487,45 @@ def prune_releases(release_dir: Path, previous_unit: str, keep: int, host_regist
             )
             # The new release is retained separately from the requested old releases.
             newest_old = [p for p in candidates if p != release_dir.resolve()][:keep]
-            remove = set(candidates) - protected - set(newest_old)
-            deps = unused_dependencies(p for p in entries if p not in remove)
-            for path, registry in zip(paths, registries):
-                if registry is None and os.path.lexists(path):
-                    raise RuntimeError(f'Host registry appeared during release GC: {path}')
-            for path in candidates:
-                if path in remove:
-                    shutil.rmtree(path)
-                    print(f'PRUNED_RELEASE={path.name}')
-            for path in deps:
-                shutil.rmtree(path)
-                print(f'PRUNED_DEPS={path.name}')
+            deps_root = DEPS_ROOT.resolve()
+            deps = {p for p in deps_root.glob('*') if re.fullmatch(r'[0-9a-f]{16}', p.name)
+                    and not p.is_symlink() and p.is_dir()}
+            references = {p: dependency_references(p, deps_root) for p in entries} if deps else {}
+            trash_root = RELEASES_ROOT.parent / '.gc-trash'
+            trash_root.mkdir(mode=0o700, exist_ok=True)
+            if trash_root.is_symlink():
+                raise RuntimeError(f'Invalid release GC trash: {trash_root}')
+            trash = Path(mkdtemp(dir=trash_root))
+            removed = []
+            try:
+                with ExitStack() as snapshots:
+                    registries = [snapshots.enter_context(registry_snapshot(path, for_gc=True)) for path in paths]
+                    remove = set(candidates) - protected - registry_protected_releases(registries) - set(newest_old)
+                    referenced = set().union(*(refs for p, refs in references.items() if p not in remove))
+                    for path, registry in zip(paths, registries):
+                        if registry is None and os.path.lexists(path):
+                            raise RuntimeError(f'Host registry appeared during release GC: {path}')
+                    for kind, doomed in (('RELEASE', remove), ('DEPS', deps - referenced)):
+                        for path in doomed:
+                            # Moving across parents changes "..". Linux requires write access
+                            # to the moved directory itself, even when its contents stay sealed.
+                            mode = stat.S_IMODE(path.stat().st_mode)
+                            writable = mode | stat.S_IWUSR
+                            if mode != writable:
+                                path.chmod(writable)
+                            try:
+                                os.rename(path, trash / f'{kind}-{path.name}')
+                            except OSError:
+                                if mode != writable:
+                                    path.chmod(mode)
+                                raise
+                            removed.append((kind, path.name))
+            finally:
+                remove_readonly_tree(trash)
+                if not any(trash_root.iterdir()):
+                    trash_root.rmdir()
+            for kind, name in removed:
+                print(f'PRUNED_{kind}={name}')
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         message = f'Release GC stopped: cannot verify release protection or complete pruning: {exc}'
         print(message, file=sys.stderr)
@@ -535,14 +567,6 @@ def build_manifest(base: Path, files: list[Path]) -> str:
 
 
 def stage_dependencies(source: Path, deps_sha: str) -> Path:
-    def link_or_copy(src, dst):
-        try:
-            os.link(src, dst)
-        except OSError as exc:
-            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK):
-                raise
-            shutil.copy2(src, dst)
-
     DEPS_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     destination = DEPS_ROOT / deps_sha
     modules = destination / 'node_modules'
@@ -553,7 +577,12 @@ def stage_dependencies(source: Path, deps_sha: str) -> Path:
         staging.mkdir(mode=0o700)
         try:
             copied = staging / 'node_modules'
-            shutil.copytree(source, copied, symlinks=True, copy_function=link_or_copy)
+            try:
+                subprocess.run(['cp', '-a', '--reflink=auto', '--', source, copied], check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError):
+                if copied.exists():
+                    remove_readonly_tree(copied)
+                shutil.copytree(source, copied, symlinks=True, copy_function=shutil.copy2)
             source_root = source.resolve()
             # npm's relative bin links stay inside the snapshot. Rebase absolute
             # internal links and reject links that would depend on the checkout.
@@ -570,10 +599,16 @@ def stage_dependencies(source: Path, deps_sha: str) -> Path:
                     if relative != str(target):
                         link.unlink()
                         link.symlink_to(relative)
+            for parent, _, files in os.walk(staging, topdown=False):
+                for name in files:
+                    path = Path(parent, name)
+                    if not path.is_symlink():
+                        path.chmod(path.stat().st_mode & ~0o222)
+                Path(parent).chmod(0o555)
             os.rename(staging, destination)
         finally:
             if staging.exists():
-                shutil.rmtree(staging)
+                remove_readonly_tree(staging)
     if not modules.is_dir():
         raise RuntimeError(f'Invalid dependency cache: {modules}')
     return destination
@@ -650,7 +685,7 @@ ExecStartPre=/usr/bin/python3 {release_dir}/preflight.py
 ExecStart=/usr/local/node-v24.11.1-linux-x64/bin/node --no-warnings {release_dir}/scripts/unified-start.mjs --run --config {CONF_FILE}
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=30
+TimeoutStopSec=40
 KillMode=mixed
 SendSIGKILL=yes
 UMask=0077
@@ -675,6 +710,9 @@ def ok(v, message='production invariant failed'):
 
 def validate_manifests(r):
     validate_agy_sandbox(r)
+    session_host = r.get('sessionHost')
+    ok(isinstance(session_host, dict) and set(session_host) == {{'enabled'}} and session_host['enabled'] is True,
+       'session host must be enabled')
     agy = r['agy']
     ok(r['approvalPolicy']['enabled'] is False and agy['sandbox'] is True
        and agy['binPath'] == '/home/zhangzy/.gemini/bin/agy' and agy['defaultMode'] == 'auto'
@@ -815,6 +853,7 @@ def candidate_config(orig_bytes: bytes):
     cfg = json.loads(orig_bytes.decode('utf-8'))
     rt = cfg['runtime']
     rt['approvalPolicy'] = {'enabled': False}
+    rt['sessionHost'] = {'enabled': True}
     agy = rt.setdefault('agy', {})
     agy['sandbox'] = True
     rt['allowedProjectRoots'] = [
@@ -888,6 +927,8 @@ def deploy_release(args, staging: Path, commit: str, branch: str) -> int:
             ['/usr/local/node-v24.11.1-linux-x64/bin/node', '--no-warnings', str(staging / 'scripts/unified-start.mjs'), '--config', str(tmp_cfg)],
             check=True,
         )
+        if args.seamless and active_work_blocked(args):
+            return 2
         os.rename(staging, release_dir)
         if not args.skip_guard:
             try:
@@ -900,8 +941,6 @@ def deploy_release(args, staging: Path, commit: str, branch: str) -> int:
             tmp_unit = Path(f.name)
             os.fchmod(f.fileno(), 0o644)
             f.write(unit_content)
-        if args.seamless and active_work_blocked(args):
-            return 2
         if CONF_FILE.read_bytes() != orig_bytes or read_unit() != previous_unit:
             raise RuntimeError('Live config or unit changed during validation; refusing to replace them')
         os.replace(tmp_cfg, CONF_FILE)

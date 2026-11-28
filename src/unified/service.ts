@@ -1,9 +1,11 @@
 import type { HistoryReader } from './history-port.js';
 import { randomUUID } from 'node:crypto';
+import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, type HostedGenerationOffset } from './hosted-restore.js';
 import type { AttachOptions, InputScopeValidator, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
 import { contractError, type ContractError } from './errors.js';
 import { recoveryReleaseConfirmed, responseLeaseKey, StoreError, UnifiedStore } from './store.js';
+import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 
 /** Authentication is supplied by the channel; an identity string alone is never trusted. */
 export type Authorize = (identity: WriteContext['identity'], session: Session, action: string) => boolean;
@@ -123,6 +125,37 @@ export class UnifiedCore implements UnifiedService {
   }
   onAcceptedObservation?: (observation:PlatformObservation)=>void;
   private readonly unsubscribe: Array<() => void> = [];
+  private readonly pendingHostedVerification = new Set<string>();
+  private readonly survivedHostedRestore = new Set<string>();
+  private dispatchStopped = false;
+  onHostedVerificationRequired?: (sessionId: string) => void;
+  isPendingHostedVerification(id: string): boolean { return this.pendingHostedVerification.has(id); }
+  didHostedSessionSurvive(id: string): boolean { return this.survivedHostedRestore.has(id); }
+  isHostedProvider(provider: Provider): boolean {
+    const port = this.providers.get(provider);
+    return !!port && isHostedContinuity(port);
+  }
+  stopDispatch(): void { this.dispatchStopped = true; }
+  private fenceHostedSession(id: string): void {
+    this.pendingHostedVerification.add(id);
+    this.onHostedVerificationRequired?.(id);
+  }
+  recoverSkippedHostedSession(id: string): void {
+    if (this.pendingHostedVerification.has(id)) this.store.recoverAbandonedInFlightForSession(id, Infinity);
+  }
+  private hostedWritesFenced(session: Session, action?: string): boolean {
+    const id = session.sessionId;
+    // An explicit acquire can establish a new barrier for a released session.
+    if (action === 'requestControl' && session.control.input !== 'available' && !this.store.hasInteractiveIntent(id)) return false;
+    if (this.pendingHostedVerification.has(id)) return true;
+    const port = this.providers.get(session.native.provider);
+    if (port?.detachHosted && port.setHostedGenerationOffset && session.control.input === 'available' &&
+        this.store.hasHostedCursor(id) && !port.hasActiveNativeSession?.(session.native)) {
+      this.fenceHostedSession(id);
+      return true;
+    }
+    return false;
+  }
   hasProvider(provider: Provider): boolean { return this.providers.has(provider); }
   constructor(readonly store: UnifiedStore, providers: PlatformPort[], private readonly authorize: Authorize, private readonly authorizeBootstrap: (identity: WriteContext['identity'], provider: Provider) => boolean = () => false, private readonly mayDetach: (session: Session) => boolean = () => false, private readonly canDiscover?: (session: Session) => boolean, private readonly historyReader?: HistoryReader,private readonly canInspectCandidate?:(native:Session['native'],project:string)=>boolean) {
     store.suspendFirstPromptDispatches();
@@ -131,22 +164,68 @@ export class UnifiedCore implements UnifiedService {
       port.seedConnectionGeneration?.(store.maxConnectionGeneration());
       // Persisted control is not proof that this fresh provider connection holds a subscription.
       const reconnects = (port.provider === 'codex' || port.provider === 'agy') && !!port.seedConnectionGeneration;
-      if (reconnects || port.requiresControlRecovery) for (const current of store.listSessions()) {
-        if (current.native.provider !== port.provider || current.control.input !== 'available') continue;
+      if (isHostedContinuity(port) || reconnects || port.requiresControlRecovery) for (const current of store.listSessions()) {
+        if (current.native.provider !== port.provider) continue;
+        if (isHostedContinuity(port)) {
+          const offset = store.getHostedGenerationOffset(current.sessionId);
+          if (offset) port.setHostedGenerationOffset?.(current.native, offset);
+          if (store.hasHostedCursor(current.sessionId) || store.hasInteractiveIntent(current.sessionId) || current.control.input === 'available') {
+            this.pendingHostedVerification.add(current.sessionId);
+          }
+          continue;
+        }
+        if (current.control.input !== 'available') continue;
         if (!reconnects && !port.requiresControlRecovery?.(current.native)) continue;
         const capabilities=Object.fromEntries(Object.entries(current.capabilities).map(([key,value])=>[key,key==='view' ? value : {status:'temporarily_unavailable',reason:'explicit resume required after provider restart'}])) as Session['capabilities'];
         store.updateSession({...current,status:'read_only',revision:current.revision+1,capabilities,control:{...current.control,owner:null,input:'unavailable',generation:current.control.generation+1,reason:'explicit resume required after provider restart'}},current.revision,current.control.generation);
       }
       this.providers.set(port.provider, port);
-      this.unsubscribe.push(port.onObservation(o => { void this.observe(o).catch(() => { this.observationFailure = 'normalized observation could not be persisted; replay required'; }); }));
+      if (isHostedContinuity(port) && port.setHostedDisconnectHandler) {
+        port.setHostedDisconnectHandler(ref => {
+          if (this.closed || this.dispatchStopped) return;
+          const session = this.store.findSession(ref);
+          if (session) this.fenceHostedSession(session.sessionId);
+        });
+        this.unsubscribe.push(() => port.setHostedDisconnectHandler?.(undefined));
+      }
+      if (isHostedContinuity(port) && port.setHostedObservationHandler) {
+        port.setHostedObservationHandler(async (observation, event) => {
+          const mapped = this.store.findSession(observation.ref);
+          if (!mapped || !this.store.hasHostedCursor(mapped.sessionId)) return; // Initial create/resume commits the barrier snapshot.
+          try {
+            this.captureControlObservation(mapped.sessionId, observation);
+            await this.serial(mapped.sessionId, async () => {
+              if (this.closed || this.store.isDetached(mapped.sessionId) || this.store.recoveryQuarantined(mapped.sessionId) ||
+                  this.pendingHostedVerification.has(mapped.sessionId)) return;
+              const accepted: PlatformObservation[] = [];
+              this.store.commitHostedObservation(mapped.sessionId, event.instanceId, event.seq,
+                () => this.applyObservationInTransaction(observation, accepted, true));
+              this.publishObservations(accepted);
+              await port.commitAck?.(observation.ref, event.seq);
+            });
+          } catch (error) {
+            this.fenceHostedSession(mapped.sessionId);
+            this.observationFailure = 'hosted observation could not be acknowledged; replay required';
+            throw error;
+          }
+        });
+        this.unsubscribe.push(() => port.setHostedObservationHandler?.(undefined));
+      }
+      this.unsubscribe.push(port.onObservation(o => {
+        if (isHostedContinuity(port) && port.setHostedObservationHandler &&
+            (o.type !== 'event' || o.event.type !== 'artifact.available')) return;
+        void this.observe(o).catch(() => { this.observationFailure = 'normalized observation could not be persisted; replay required'; });
+      }));
     }
-    store.recoverAbandonedInFlight();
+    store.recoverAbandonedInFlight(Date.now(), this.pendingHostedVerification, new Set(providers.filter(isHostedContinuity).map(port => port.provider)));
   }
   close(): void { this.closed=true;for (const off of this.unsubscribe) off(); }
   private port(session: Session): PlatformPort { return this.providers.get(session.native.provider) ?? fail('temporarily_unavailable', 'provider unavailable'); }
   private check(context: WriteContext, action: string): Session {
+    if (this.closed) return fail('temporarily_unavailable', 'core closed');
     const session = this.store.getSession(context.targetId);
     if (!this.authorize(context.identity, session, action)) return fail('unauthorized');
+    if (this.hostedWritesFenced(session, action)) return fail('temporarily_unavailable', 'hosted continuity verification pending');
     if(this.unavailableProviders.has(session.native.provider) && ['attachSession','submitInput','resolveInteraction','interruptTurn','requestControl','releaseControl','updateSessionSettings','archiveSession'].includes(action)) return fail('temporarily_unavailable','provider unavailable');
     if (this.store.recoveryQuarantined(session.sessionId)) return fail('control_conflict',recoveryAttachRequired);
     return session;
@@ -327,6 +406,7 @@ export class UnifiedCore implements UnifiedService {
   async getOperation(id: string) { return this.store.getOperation(id); }
   /** Authentication of a new-session request has no session object yet. */
   async createSession(request: {context:WriteContext; payload:{provider:Provider; project:string; model:string|null}}): Promise<Operation> {
+    if (this.closed) return fail('temporarily_unavailable', 'core closed');
     // A channel must explicitly authorize this operation through the dedicated bootstrap hook.
     if (!this.authorizeBootstrap(request.context.identity, request.payload.provider)) return fail('unauthorized');
     const existing=this.store.findIdempotent(request.context,'createSession',request.payload); if(existing) return existing;
@@ -341,8 +421,9 @@ export class UnifiedCore implements UnifiedService {
     const work=(async()=>{const page=query.nativeId?{items:[query.nativeId],nextCursor:null}:await port.listCandidateIds!(query.cursor??null,5);const items:import('./contracts.js').CandidateMetadata[]=[];let partial='partial' in page&&page.partial===true;for(const id of page.items){if(port.candidateGeneration!()!==generation)throw contractError('snapshot_required');try{const key=`${generation}:${id}`;let call=this.candidateReads.get(key);if(!call){if(this.candidateReads.size>=16)throw contractError('busy');call=port.readCandidateMetadata!(id);this.candidateReads.set(key,call);const pending=call;void call.finally(()=>{if(this.candidateReads.get(key)===pending)this.candidateReads.delete(key)}).catch(()=>{});}let readTimer:ReturnType<typeof setTimeout>|undefined;let item:import('./contracts.js').CandidateMetadata;try{item=await Promise.race([call,new Promise<never>((_,reject)=>{readTimer=setTimeout(()=>reject(contractError('temporarily_unavailable')),1000)})]);}finally{if(readTimer)clearTimeout(readTimer);}if(port.candidateGeneration!()!==generation||item.connectionGeneration!==generation)throw contractError('snapshot_required');if(item.native.provider!=='codex'||item.native.nativeSessionId!==id||item.historyVerified!==false||!this.canInspectCandidate!(item.native,item.project)){partial=true;continue;}items.push(item);}catch(error){if(port.candidateGeneration!()!==generation)throw error;partial=true;}}if(port.candidateGeneration!()!==generation)throw contractError('snapshot_required');authorize();return {items,nextCursor:page.nextCursor,partial};})();this.candidateFlight=work;void work.finally(()=>{if(this.candidateFlight===work)this.candidateFlight=undefined;}).catch(()=>{});let timer:ReturnType<typeof setTimeout>|undefined;try{return await Promise.race([work,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(contractError('temporarily_unavailable','metadata query timed out')),5000);})]);}finally{if(timer)clearTimeout(timer);}
   }
   async attachSession(request: AttachRequest, options?: AttachOptions): Promise<Operation> {
+    if (this.closed) return fail('temporarily_unavailable', 'core closed');
     const {mode: _mode,...ref} = request.payload;
-    return this.serial(sessionIdFor(ref), () => this.attachSessionInSerial(request, options));
+    return this.serial(this.store.findSession(ref)?.sessionId ?? sessionIdFor(ref), () => this.attachSessionInSerial(request, options));
   }
   private async attachSessionInSerial(request: AttachRequest, options: AttachOptions = {}, recoveryResume?: ResumeAttempt): Promise<Operation> {
     const { stillAuthorized, allowQuarantineRecovery = true } = options;
@@ -355,6 +436,13 @@ export class UnifiedCore implements UnifiedService {
     const existingAttachment=this.store.findSession(ref);
     const quarantine=existingAttachment && this.store.getRecoveryQuarantine(existingAttachment.sessionId);
     if (quarantine && (request.payload.mode!=='interactive' || !allowQuarantineRecovery || request.context.operationId.startsWith('restore:'))) return fail('control_conflict',recoveryAttachRequired);
+    if (!quarantine && request.payload.mode === 'interactive' && existingAttachment &&
+        this.store.hasInteractiveIntent(existingAttachment.sessionId) && this.hostedWritesFenced(existingAttachment)) {
+      const outcome = await this.restoreInteractiveInSerial(existingAttachment.sessionId, request.context.identity,
+        async () => !stillAuthorized || await stillAuthorized());
+      if (outcome !== 'restored') return fail('temporarily_unavailable', 'hosted continuity verification pending');
+      return this.store.reuseAttachedSession(request.context, this.store.getSession(existingAttachment.sessionId), request.payload);
+    }
     if(!quarantine && existingAttachment && !this.store.isDetached(existingAttachment.sessionId) && ((request.payload.mode==='read_only' && existingAttachment.control.reason!=='discovered session is not attached') || (request.payload.mode==='interactive' && existingAttachment.control.input==='available' && existingAttachment.status!=='read_only'))) {
       if ((this.canDiscover && !this.canDiscover(existingAttachment)) || !this.authorize(request.context.identity,existingAttachment,'attachSession')) return fail('unauthorized');
       return this.store.reuseAttachedSession(request.context,existingAttachment,request.payload);
@@ -363,17 +451,31 @@ export class UnifiedCore implements UnifiedService {
     if (payloadDigest(observed.session.native) !== payloadDigest(ref)) return fail('invalid_request','provider returned wrong native session');
     const existing = this.store.findSession(ref); if (existing && existing.project !== observed.session.project) return fail('unauthorized','session project changed'); const candidate: Session = {...observed.session, sessionId:existing?.sessionId ?? sessionIdFor(ref), native:ref};
     if ((this.canDiscover && !this.canDiscover(candidate)) || !this.authorize(request.context.identity,candidate,'attachSession')) return fail('unauthorized');
+    const interactiveHosted = request.payload.mode === 'interactive' && isHostedContinuity(port);
+    const openHostedLink = interactiveHosted && !(port.hostedInstanceId
+      ? port.hostedInstanceId(ref) : port.hasActiveNativeSession?.(ref));
     const readGeneration = observed.connectionGeneration;
     // A passive session can expose its first connection generation through the resume receipt.
-    if (quarantine && readGeneration !== undefined && (!Number.isSafeInteger(readGeneration) ||
+    if (quarantine && !openHostedLink && readGeneration !== undefined && (!Number.isSafeInteger(readGeneration) ||
       readGeneration < quarantine.generation || (readGeneration === quarantine.generation && !quarantine.releaseConfirmed))) {
       return fail('control_conflict','new connection required to reconcile recovery quarantine');
     }
     if (stillAuthorized && !await stillAuthorized()) return fail('unauthorized','attach authorization changed');
     let resumeAttempted = false; let resumed = false; let attached = false; let cleanResumeRejection = false;
     let resumedGeneration: number | undefined;
+    let offset: HostedGenerationOffset | undefined;
     try {
-      if (request.payload.mode === 'interactive' && (quarantine || provider !== 'claude' || observed.session.control.input !== 'available')) {
+      if (openHostedLink) {
+        if (!port.attachHosted) return fail('temporarily_unavailable', 'hosted continuity unavailable');
+        if (existing) {
+          this.store.abandonHostedSession(existing.sessionId);
+          port.setHostedGenerationOffset?.(ref, null);
+          this.pendingHostedVerification.add(existing.sessionId);
+        }
+        await port.attachHosted(ref, null);
+        if (stillAuthorized && !await stillAuthorized()) return fail('unauthorized','attach authorization changed');
+      }
+      if (request.payload.mode === 'interactive' && (interactiveHosted || quarantine || provider !== 'claude' || observed.session.control.input !== 'available')) {
         if (existing) port.seedControlGeneration?.(ref,existing.control.generation);
         if (quarantine) this.store.quarantineRecovery(candidate.sessionId,recoveryReleaseUnknown,readGeneration ?? quarantine.generation);
         if (recoveryResume) {
@@ -396,13 +498,20 @@ export class UnifiedCore implements UnifiedService {
           if (quarantine) this.store.quarantineRecovery(candidate.sessionId,recoveryReleaseUnknown,generation);
         }
         if (receipt.nativeReference !== nativeSessionId || resumedGeneration === undefined) return fail('outcome_unknown','resume acknowledgement missing identity or generation');
-        if (quarantine && ((readGeneration !== undefined && resumedGeneration < readGeneration) ||
-          resumedGeneration < quarantine.generation || (resumedGeneration === quarantine.generation && !quarantine.releaseConfirmed))) {
-          return fail('control_conflict','stale recovery resume connection generation');
-        }
         observed = await port.read(ref);
         if (payloadDigest(observed.session.native) !== payloadDigest(ref) || observed.session.project !== candidate.project || (this.canDiscover && !this.canDiscover(observed.session)) || !this.authorize(request.context.identity,{...observed.session,sessionId:candidate.sessionId},'attachSession')) return fail('unauthorized','session metadata changed during resume');
         if (observed.connectionGeneration !== receipt.connectionGeneration || observed.session.control.input !== 'available') return fail('control_conflict','resume did not establish an interactive subscription');
+        if (existing && openHostedLink) {
+          offset = this.hostedOffset(existing, resumedGeneration, observed.session.control.generation, quarantine?.generation);
+          observed = offsetHostedSessionSnapshot(observed, offset);
+          resumedGeneration += offset.connection;
+          if (recoveryResume) recoveryResume.generation = resumedGeneration;
+          if (quarantine) this.store.quarantineRecovery(candidate.sessionId, recoveryReleaseUnknown, resumedGeneration);
+        }
+        if (quarantine && ((!openHostedLink && readGeneration !== undefined && resumedGeneration < readGeneration) ||
+          resumedGeneration < quarantine.generation || (resumedGeneration === quarantine.generation && !quarantine.releaseConfirmed))) {
+          return fail('control_conflict','stale recovery resume connection generation');
+        }
         if (stillAuthorized && !await stillAuthorized()) return fail('unauthorized','attach authorization changed');
       }
       let session: Session = {...observed.session, sessionId:candidate.sessionId, native:ref};
@@ -410,8 +519,14 @@ export class UnifiedCore implements UnifiedService {
       if (request.payload.mode === 'interactive' && observed.session.control.input !== 'available') return fail('control_conflict');
       if (request.payload.mode === 'interactive' && (!Number.isSafeInteger(observed.connectionGeneration) || observed.connectionGeneration! < 0)) return fail('temporarily_unavailable','connection generation unavailable');
       if ((observed.turns ?? []).some(t=>t.sessionId!==ref.nativeSessionId)) return fail('invalid_request','snapshot turn namespace mismatch');
-      const result=this.store.attachSession(request.context,session,request.payload,request.payload.mode === 'read_only' ? null : observed.connectionGeneration ?? null,request.payload.mode === 'read_only' ? {...observed,interactions:[]} : observed,!!quarantine);
+      const result=this.store.attachSession(request.context,session,request.payload,request.payload.mode === 'read_only' ? null : observed.connectionGeneration ?? null,request.payload.mode === 'read_only' ? {...observed,interactions:[]} : observed,!!quarantine,offset);
       attached=true;
+      if (offset) port.setHostedGenerationOffset?.(ref, offset);
+      if (request.payload.mode === 'interactive' && isHostedContinuity(port)) {
+        await this.commitHostedAttachment(this.store.getSession(candidate.sessionId), port, async () =>
+          (!stillAuthorized || await stillAuthorized()) && this.authorize(request.context.identity, this.store.getSession(candidate.sessionId), 'attachSession'),
+        undefined, offset !== undefined);
+      }
       this.syncedSettings.delete(candidate.sessionId);
       if (quarantine && !this.store.recoveryQuarantineCount() && this.observationFailure?.startsWith('restart recovery failed; subscription')) this.observationFailure=null;
       const retriedRecovery = request.payload.mode === 'interactive' && !recoveryResume && this.preResumeRecoveryFailures.delete(candidate.sessionId);
@@ -426,7 +541,10 @@ export class UnifiedCore implements UnifiedService {
         let releaseConfirmed = false;
         let releaseFailed = false;
         try {
-          const receipt = await port.control(ref,'release',{expectedControlGeneration:0,expectedConnectionGeneration:generation,assertCurrent() {}});
+          const receipt = await port.control(ref,'release',{
+            expectedControlGeneration: interactiveHosted ? observed.session.control.generation - (offset?.control ?? 0) : 0,
+            expectedConnectionGeneration: generation === null ? null : generation - (offset?.connection ?? 0), assertCurrent() {},
+          });
           releaseConfirmed = confirmsRelease(receipt);
         } catch { releaseFailed = true; }
         const recoveryFence = quarantine && this.store.getRecoveryQuarantine(candidate.sessionId);
@@ -435,6 +553,7 @@ export class UnifiedCore implements UnifiedService {
         }
         if (releaseFailed || (!releaseConfirmed && (quarantine || stillAuthorized))) {
           if (existing && stillAuthorized && !quarantine) this.store.quarantineRecovery(candidate.sessionId,recoveryReleaseUnknown,generation ?? undefined);
+          if (openHostedLink) await port.detachHosted?.(ref).catch(() => {});
           return fail('outcome_unknown','attach failed and subscription release could not be confirmed');
         }
       } else if (quarantine && resumeAttempted && !resumed && !attached && !recoveryResume) {
@@ -451,6 +570,7 @@ export class UnifiedCore implements UnifiedService {
           } catch { /* Preserve original resume error and unknown release state. */ }
         }
       }
+      if (openHostedLink && !attached) await port.detachHosted?.(ref).catch(() => {});
     }
   }
   /** The caller revalidates persisted channel authorization for this exact session across native reads. */
@@ -458,22 +578,122 @@ export class UnifiedCore implements UnifiedService {
     await this.restoreInteractiveWithOutcome(id, identity, stillAuthorized);
   }
   async restoreInteractiveWithOutcome(id:string, identity:WriteContext['identity'], stillAuthorized:()=>Promise<boolean>):Promise<'restored'|'skipped'> {
-    return this.serial(sessionIdFor(this.store.getSession(id).native), () => this.restoreInteractiveInSerial(id, identity, stillAuthorized));
+    return this.serial(id, () => this.restoreInteractiveInSerial(id, identity, stillAuthorized));
+  }
+  private hostedOffset(current: Session, connection: number, control: number, quarantineGeneration = 0): HostedGenerationOffset {
+    return {
+      connection: Math.max(0, Math.max(this.store.connectionGeneration(current.sessionId), quarantineGeneration) + 1 - connection),
+      control: Math.max(0, current.control.generation + 1 - control),
+    };
+  }
+  private async commitHostedAttachment(current: Session, port: PlatformPort, authorized: () => Promise<boolean>,
+    expectedHost?: { instanceId?: string; releaseDir?: string }, coldAttachment = false): Promise<void> {
+    const id = current.sessionId;
+    this.pendingHostedVerification.add(id);
+    try {
+      if (!port.attachHosted || !port.commitAck) return fail('temporarily_unavailable', 'hosted continuity unavailable');
+      const valid = async () => !this.closed && await authorized() && !this.closed &&
+        !this.store.isDetached(id) && !this.store.recoveryQuarantined(id) &&
+        this.store.hasInteractiveIntent(id) && (!this.canDiscover || this.canDiscover(current));
+      if (!await valid()) return fail('unauthorized', 'hosted restore authorization changed');
+      const prior = this.store.getHostedCursor(id);
+      const cursor = prior && expectedHost?.instanceId === prior.instanceId ? prior : null;
+      const attachment = await port.attachHosted(current.native, cursor ? { instanceId: cursor.instanceId, seq: cursor.lastSeq } : null);
+      if (expectedHost && (attachment.instanceId !== expectedHost.instanceId || attachment.releaseDir !== expectedHost.releaseDir)) {
+        return fail('snapshot_required', 'host identity changed after probe');
+      }
+      const replacingHost = !!prior && prior.instanceId !== attachment.instanceId;
+      const offset = replacingHost ? null : this.store.getHostedGenerationOffset(id);
+      let projection = hostedProjection(current, attachment, prior, offset);
+      const live = projection.snapshot;
+      let newOffset: HostedGenerationOffset | undefined;
+      if (expectedHost && !offset && prior?.instanceId !== attachment.instanceId &&
+          (replacingHost || current.control.input !== 'available') && live?.session?.control.input === 'available' &&
+          live.connectionGeneration !== null && port.setHostedGenerationOffset) {
+        newOffset = this.hostedOffset(current, live.connectionGeneration, live.controlGeneration);
+        projection = hostedProjection(current, attachment, prior, newOffset);
+        coldAttachment = true;
+      } else if (live && port.setHostedGenerationOffset && live.connectionGeneration === this.store.connectionGeneration(id) &&
+          live.controlGeneration !== current.control.generation) {
+        // Keep old callback generations while translating a verified native control change on this connection.
+        newOffset = { connection: offset?.connection ?? 0,
+          control: (offset?.control ?? 0) + current.control.generation - live.controlGeneration };
+        projection = hostedProjection(current, attachment, prior, newOffset);
+      }
+      if (!await valid()) return fail('unauthorized', 'hosted restore authorization changed');
+      const accepted: PlatformObservation[] = [];
+      const receipts = !replacingHost && !coldAttachment
+        ? this.store.unsettledHostedOperationIds(id).flatMap(operationId => {
+          const stored = port.readHostedReceipt?.(current.native, attachment.instanceId, operationId);
+          if (stored?.state === 'terminal') return [{ operationId, receipt: stored.receipt }];
+          const turnId = !port.readHostedReceipt && port.readHostedInputReceipt?.(current.native, attachment.instanceId, operationId);
+          return turnId ? [{ operationId, receipt: { status: 'submitted', nativeReference: turnId } }] : [];
+        }) : [];
+      const restored = this.store.commitHostedRestore({
+        ...projection, sessionId: id, expectedRevision: current.revision, controlGeneration: current.control.generation,
+        instanceId: attachment.instanceId, barrierSeq: attachment.barrierSeq, releaseDir: attachment.releaseDir,
+        ...(newOffset ? { generationOffset: newOffset } : {}),
+        coldAttachment,
+        receipts,
+        applyObservation: observation => this.applyObservationInTransaction(observation, accepted, true),
+      });
+      if (!restored.applied) return fail('stale_revision', 'hosted restore state changed');
+      if (newOffset) port.setHostedGenerationOffset?.(current.native, newOffset);
+      else if (replacingHost) port.setHostedGenerationOffset?.(current.native, null);
+      await port.commitAck(current.native, attachment.barrierSeq);
+      if (port.hostedInstanceId && port.hostedInstanceId(current.native) !== attachment.instanceId) {
+        return fail('temporarily_unavailable', 'hosted session disconnected during barrier acknowledgement');
+      }
+      this.pendingHostedVerification.delete(id);
+      this.preResumeRecoveryFailures.delete(id);
+      this.publishObservations(accepted);
+    } catch (error) {
+      await port.detachHosted?.(current.native).catch(() => {});
+      this.fenceHostedSession(id);
+      throw error;
+    }
   }
   private async restoreInteractiveInSerial(id:string, identity:WriteContext['identity'], stillAuthorized:()=>Promise<boolean>):Promise<'restored'|'skipped'> {
     const resumeAttempt: ResumeAttempt = { started: false };
+    const skip = () => { this.recoverSkippedHostedSession(id); return 'skipped' as const; };
     try {
-      if (!this.store.hasInteractiveIntent(id) || this.store.isDetached(id) || this.store.recoveryQuarantined(id) || !await stillAuthorized()) return 'skipped';
-      const current=this.store.getSession(id);
-      if (!this.authorize(identity,current,'attachSession') || (this.canDiscover && !this.canDiscover(current))) return 'skipped';
-      const before=await this.port(current).read(current.native);
-      if (payloadDigest(before.session.native)!==payloadDigest(current.native) || before.session.project!==current.project || !await stillAuthorized()) return fail('unauthorized','restore authorization changed');
-      let target = current;
-      if (current.control.input === 'available' && (before.session.control.input !== 'available' || (before.connectionGeneration !== undefined && before.connectionGeneration !== this.store.connectionGeneration(id)))) {
-        const capabilities=Object.fromEntries(Object.entries(current.capabilities).map(([key,value])=>[key,key==='view' ? value : {status:'temporarily_unavailable',reason:'explicit resume required after provider disconnect'}])) as Session['capabilities'];
-        target = {...current,status:'read_only',revision:current.revision+1,capabilities,control:{...current.control,owner:null,input:'unavailable',generation:current.control.generation+1,reason:'explicit resume required after provider disconnect'}};
-        this.store.updateSession(target,current.revision,current.control.generation);
+      if (!this.store.hasInteractiveIntent(id) || this.store.isDetached(id) || this.store.recoveryQuarantined(id) || !await stillAuthorized()) return skip();
+      let current=this.store.getSession(id);
+      if (!this.authorize(identity,current,'attachSession') || (this.canDiscover && !this.canDiscover(current))) return skip();
+      const port = this.port(current);
+      let coldHosted = false;
+      if (isHostedContinuity(port) && port.probe && port.attachHosted) {
+        this.pendingHostedVerification.add(id);
+        const probe = await port.probe(current.native);
+        if (probe.status === 'alive') {
+          const prior = this.store.getHostedCursor(id);
+          await this.commitHostedAttachment(current, port, async () =>
+            await stillAuthorized() && this.authorize(identity, this.store.getSession(id), 'attachSession'), probe);
+          if (!prior || prior.instanceId === probe.instanceId) this.survivedHostedRestore.add(id);
+          else this.survivedHostedRestore.delete(id);
+          return 'restored';
+        }
+        if (this.closed || !await stillAuthorized() || !this.authorize(identity, this.store.getSession(id), 'attachSession') ||
+            this.store.isDetached(id) || this.store.recoveryQuarantined(id) || (this.canDiscover && !this.canDiscover(current))) return skip();
+        this.store.abandonHostedSession(id);
+        this.store.recoverAbandonedInFlightForSession(id, Infinity);
+        port.setHostedGenerationOffset?.(current.native, null);
+        this.survivedHostedRestore.delete(id);
+        this.pendingHostedVerification.delete(id);
+        coldHosted = true;
       }
+      const downgrade = () => {
+        const capabilities=Object.fromEntries(Object.entries(current.capabilities).map(([key,value])=>[key,key==='view' ? value : {status:'temporarily_unavailable',reason:'explicit resume required after provider disconnect'}])) as Session['capabilities'];
+        const target: Session = {...current,status:'read_only',revision:current.revision+1,capabilities,control:{...current.control,owner:null,input:'unavailable',generation:current.control.generation+1,reason:'explicit resume required after provider disconnect'}};
+        this.store.updateSession(target,current.revision,current.control.generation);
+        current = target;
+      };
+      if (coldHosted && current.control.input === 'available') downgrade();
+      const before=await port.read(current.native);
+      if (payloadDigest(before.session.native)!==payloadDigest(current.native) || before.session.project!==current.project || !await stillAuthorized()) return fail('unauthorized','restore authorization changed');
+      if (current.control.input === 'available' && (before.session.control.input !== 'available' ||
+          (before.connectionGeneration !== undefined && before.connectionGeneration !== this.store.connectionGeneration(id)))) downgrade();
+      const target = current;
       const token=randomUUID();
       await this.attachSessionInSerial({context:{operationId:`restore:${token}`,idempotencyKey:`restore:${token}`,targetId:id,expectedRevision:target.revision,controlGeneration:target.control.generation,identity},payload:{...target.native,mode:'interactive'}},{allowQuarantineRecovery:false,stillAuthorized},resumeAttempt);
       if (!await stillAuthorized()) return fail('unauthorized','restore authorization changed');
@@ -486,7 +706,10 @@ export class UnifiedCore implements UnifiedService {
       this.preResumeRecoveryFailures.delete(id);
       return 'restored';
     } catch(error) {
-      if(resumeAttempt.started) {
+      if (this.pendingHostedVerification.has(id)) {
+        if (error instanceof StoreError && error.detail.code === 'unauthorized') this.recoverSkippedHostedSession(id);
+        this.preResumeRecoveryFailures.add(id);
+      } else if(resumeAttempt.started) {
         this.preResumeRecoveryFailures.delete(id);
         const current=this.store.getSession(id), connection=this.store.connectionGeneration(id);
         const releaseGeneration = resumeAttempt.generation ?? connection;
@@ -535,12 +758,14 @@ export class UnifiedCore implements UnifiedService {
     if (this.store.isDetached(session.sessionId) || !this.authorize(out.context.identity,session,'submitInput')) {
       return this.store.reconcileOperation(id,'failed',contractError('unauthorized'));
     }
-    if (this.closed || this.unavailableProviders.has(session.native.provider) || this.store.recoveryQuarantined(session.sessionId) ||
+    if (this.closed || this.dispatchStopped || this.pendingHostedVerification.has(session.sessionId) ||
+        this.unavailableProviders.has(session.native.provider) || this.store.recoveryQuarantined(session.sessionId) ||
         session.status === 'read_only' || session.control.input !== 'available') return null;
     return this.store.rebindFirstPrompt(id,session) ? op : null;
   }
   async captureSteer(identity:{source:string;subject:string},sessionId:string) {
     const session=this.store.getSession(sessionId);
+    if (this.pendingHostedVerification.has(sessionId)) return fail('temporarily_unavailable', 'hosted continuity verification pending');
     if(this.closed || !this.authorize(identity,session,'submitInput') || this.unavailableProviders.has(session.native.provider) || this.store.isDetached(sessionId) || this.store.recoveryQuarantined(sessionId))return fail('unauthorized');
     if(session.native.provider!=='codex' || session.control.input!=='available' || this.present(session).capabilities.steer.status!=='available')return fail('unsupported','steer unavailable');
     const turns=this.store.listTurns(sessionId).filter(t=>t.status==='running');
@@ -622,10 +847,14 @@ export class UnifiedCore implements UnifiedService {
   }
   /** Dispatch one persisted item; unknown/in-flight work is never automatically resent. */
   async dispatch(id: string): Promise<Operation> {
+    if (this.closed || this.dispatchStopped) return this.store.getOperation(id);
     const pending = this.store.getOutbox(id);
     if (pending.state !== 'pending') return this.store.getOperation(id);
+    if (pending.kind !== 'createSession' && this.hostedWritesFenced(this.store.getSession(pending.context.targetId), pending.kind)) return this.store.getOperation(id);
     if (pending.kind === 'resolveInteraction') return this.dispatchResponse(id, pending, pending.payload as ResolveInteraction);
     return this.serial(pending.context.targetId, async () => {
+      if (this.closed || this.dispatchStopped || (pending.kind !== 'createSession' &&
+          this.hostedWritesFenced(this.store.getSession(pending.context.targetId), pending.kind))) return this.store.getOperation(id);
       const owner = randomUUID(); const generation = this.store.acquireDispatchLease(pending.context.targetId, owner, Date.now(), 30000); if (generation === null) return fail('busy', 'another dispatcher owns this session');
       try {
       if (pending.kind === 'createSession') {
@@ -633,9 +862,21 @@ export class UnifiedCore implements UnifiedService {
         if (!this.store.claimCreate(id)) return this.store.getOperation(id);
         try {
           const port = this.providers.get(data.provider); if (!port) throw contractError('temporarily_unavailable');
-          const ack = await port.create(data.project,data.model);
+          const ack = await port.create(data.project,data.model,id);
           if (ack.nativeReference) {
-            if (ack.createdSession) { const created = ack.createdSession; if (created.native.provider !== data.provider || created.native.nativeSessionId !== ack.nativeReference || !created.native.hostId || !created.native.serviceId || !Number.isSafeInteger(ack.connectionGeneration) || ack.connectionGeneration! < 0) throw contractError('outcome_unknown'); return this.store.completeCreate(id,{...created,sessionId:sessionIdFor(created.native)},ack.connectionGeneration); }
+            if (ack.createdSession) {
+              const created = ack.createdSession;
+              if (created.native.provider !== data.provider || created.native.nativeSessionId !== ack.nativeReference || !created.native.hostId || !created.native.serviceId || !Number.isSafeInteger(ack.connectionGeneration) || ack.connectionGeneration! < 0) throw contractError('outcome_unknown');
+              const session = {...created,sessionId:sessionIdFor(created.native)};
+              const result = this.store.completeCreate(id,session,ack.connectionGeneration);
+              if (isHostedContinuity(port)) {
+                await this.serial(session.sessionId, async () => this.commitHostedAttachment(session, port,
+                  async () => this.authorizeBootstrap(pending.context.identity, data.provider))).catch(() => {
+                  this.observationFailure = 'hosted create needs continuity verification';
+                });
+              }
+              return result;
+            }
             let cursor: string | null = null; const seen = new Set<string>(); const matches: Session[] = [];
             do { const result = await port.list(cursor,100); matches.push(...result.items.filter(s => s.native.provider === data.provider && s.native.nativeSessionId === ack.nativeReference)); cursor = result.nextCursor; if (cursor !== null) { if (seen.has(cursor) || seen.size >= 1000) throw contractError('outcome_unknown'); seen.add(cursor); } } while (cursor !== null);
             if (matches.length === 1 && (matches[0]!.control.input !== 'available' || (Number.isSafeInteger(ack.connectionGeneration) && ack.connectionGeneration! >= 0))) return this.store.completeCreate(id,{...matches[0]!,sessionId:sessionIdFor(matches[0]!.native)},ack.connectionGeneration ?? 0);
@@ -697,7 +938,8 @@ export class UnifiedCore implements UnifiedService {
           const input = out.payload as SubmitInput;
           const setting = input.mode === 'steer' ? null : this.store.confirmedSettings(session.sessionId);
           if (setting && !this.settingsSyncMatches(session.sessionId, out.connectionGeneration, setting)) {
-            const restored = await port.updateSettings(session.native, { model: setting.model, preferences: setting.preferences }, guard);
+            const restored = await port.updateSettings(session.native, { model: setting.model, preferences: setting.preferences },
+              isHostedContinuity(port) ? { ...guard, operationId: `${id}:restore-settings` } : guard);
             if (restored.settingsApplied !== true) return markBatchUnknown();
             this.markSettingsSynced(session.sessionId, out.connectionGeneration, setting);
             // Reset guard so port.input() is fenced independently from the preceding settings sync.
@@ -706,7 +948,8 @@ export class UnifiedCore implements UnifiedService {
           const blocks: PlatformInputBlock[] = queuedBatch.mergedText !== undefined
             ? [{ type: 'text', text: queuedBatch.mergedText }]
             : input.blocks.map(block => { if (block.type === 'text') return block; const artifact = this.store.stagedArtifacts(session.sessionId).find(a => a.artifactId === block.artifactId && a.contentVersion === block.contentVersion); const content = this.store.stagedArtifact(session.sessionId,block.artifactId,block.contentVersion); if (!artifact || !content) return fail('invalid_request','staged artifact missing'); return {...block,name:artifact.name,mediaType:artifact.mediaType,content}; });
-          nativeReference = (await port.input(session.native, input.mode === 'queue' ? 'new' : input.mode, blocks, guard, input.requiredTurnId)).nativeReference;
+          const inputGuard = queuedBatch.mergedIds.length ? { ...guard, mergedOperationIds: queuedBatch.mergedIds } : guard;
+          nativeReference = (await port.input(session.native, input.mode === 'queue' ? 'new' : input.mode, blocks, inputGuard, input.requiredTurnId)).nativeReference;
         }
         else if (out.kind === 'archiveSession') { if (!port.archive) return this.store.reconcileOperation(id,'failed',contractError('unsupported')); await port.archive(session.native,(out.payload as {archived:boolean}).archived,guard); }
         else if (out.kind === 'updateSessionSettings') {
@@ -769,9 +1012,42 @@ export class UnifiedCore implements UnifiedService {
       this.controlObservations.set(session.sessionId,observed);
     }};
     let persisted = false;
+    let prepared = false;
+    const hosted = isHostedContinuity(port);
+    const cursor = hosted ? this.store.getHostedCursor(session.sessionId) : null;
+    const activeInstance = hosted ? port.hostedInstanceId?.(session.native) : undefined;
     try {
       if (acquire) port.seedControlGeneration?.(session.native,session.control.generation);
+      if (hosted && acquire && port.hostedInstanceId && !activeInstance) {
+        if (!port.attachHosted) return fail('temporarily_unavailable');
+        const attachment = await port.attachHosted(session.native, null);
+        prepared = true;
+        if (cursor?.instanceId !== attachment.instanceId) {
+          this.store.abandonHostedSession(session.sessionId);
+          port.setHostedGenerationOffset?.(session.native, null);
+          const native = attachment.snapshot?.state.data as HostedLiveSnapshot | undefined;
+          // A brand new host may have no session snapshot until the provider connects.
+          controlGuard.expectedControlGeneration = native?.controlGeneration ?? 0;
+          controlGuard.expectedConnectionGeneration = null;
+        }
+      }
       const receipt = await port.control(session.native,acquire ? 'acquire' : 'release',controlGuard);
+      let offset: HostedGenerationOffset | undefined;
+      if (hosted && guarded() && receipt.status === 'submitted') {
+        // The awaitable observation handler cannot reduce events while this dispatch owns the session tail.
+        let snapshot = await port.read(session.native);
+        if (payloadDigest(snapshot.session.native) !== payloadDigest(session.native) || snapshot.session.project !== session.project) {
+          return this.store.markDeliveryUnknown(id);
+        }
+        if (prepared && !this.store.hasHostedCursor(session.sessionId) && snapshot.connectionGeneration !== undefined) {
+          offset = this.hostedOffset(session, snapshot.connectionGeneration, snapshot.session.control.generation);
+          snapshot = offsetHostedSessionSnapshot(snapshot, offset);
+        }
+        observed.session = { type: 'session', ref: session.native, session: snapshot.session };
+        if (snapshot.connectionGeneration !== undefined) observed.connection = {
+          type: 'connection', ref: session.native, connectionGeneration: snapshot.connectionGeneration,
+        };
+      }
       const control = observed.session?.session.control;
       if (!guarded() || receipt.status !== 'submitted' || !observed.session || !control ||
           control.generation <= session.control.generation ||
@@ -779,14 +1055,23 @@ export class UnifiedCore implements UnifiedService {
         return this.store.markDeliveryUnknown(id);
       }
       const connection = observed.connection?.connectionGeneration ?? receipt.connectionGeneration;
-      const op = this.store.completeControl(id,{...observed.session.session,sessionId:session.sessionId},connection);
+      const op = this.store.completeControl(id,{...observed.session.session,sessionId:session.sessionId},connection,offset);
+      if (offset) port.setHostedGenerationOffset?.(session.native, offset);
       this.syncedSettings.delete(session.sessionId);
       persisted = true;
+      if (hosted && acquire && (prepared || !activeInstance || cursor?.instanceId !== activeInstance)) {
+        const context = this.store.getOutbox(id).context;
+        await this.commitHostedAttachment(this.store.getSession(session.sessionId), port, async () =>
+          this.authorize(context.identity, this.store.getSession(session.sessionId), 'requestControl')).catch(() => {
+          this.observationFailure = 'hosted control needs continuity verification';
+        });
+      }
       if (observed.connection && connection !== guard.expectedConnectionGeneration) this.onAcceptedObservation?.(observed.connection);
       return op;
     } finally {
       this.controlObservations.delete(session.sessionId);
-      if (!persisted) for (const observation of [observed.connection,observed.session]) if (observation) {
+      if (prepared && !persisted) await port.detachHosted?.(session.native).catch(() => {});
+      if (!persisted && !hosted) for (const observation of [observed.connection,observed.session]) if (observation) {
         void this.observe(observation).catch(() => { this.observationFailure = 'normalized observation could not be persisted; replay required'; });
       }
     }
@@ -794,6 +1079,7 @@ export class UnifiedCore implements UnifiedService {
   private async dispatchResponse(id: string, out: ReturnType<UnifiedStore['getOutbox']>, request: ResolveInteraction): Promise<Operation> {
     const key = responseLeaseKey(request.interactionId);
     return this.serial(key, async () => {
+      if (this.closed || this.dispatchStopped || this.hostedWritesFenced(this.store.getSession(out.context.targetId))) return this.store.getOperation(id);
       if (!this.store.hasPendingOutbox(id)) return this.store.getOperation(id);
       const owner = randomUUID();
       const lease = this.store.acquireDispatchLease(key,owner,Date.now(),30000);
@@ -868,35 +1154,61 @@ export class UnifiedCore implements UnifiedService {
   /** Apply only normalized observations. Existing native/session mappings must already be established. */
   async observe(observation: PlatformObservation): Promise<void> {
     if(this.closed)return;
-    const observedAt = Date.now();
-    const mapped = this.store.findSession(observation.ref); if (!mapped || this.store.isDetached(mapped.sessionId)) return fail('invalid_request', 'observation native session is not attached');
-    if(this.store.recoveryQuarantined(mapped.sessionId)) return;
+    const mapped = this.store.findSession(observation.ref);
+    if (!mapped || this.store.isDetached(mapped.sessionId)) return fail('invalid_request', 'observation native session is not attached');
+    if (this.store.recoveryQuarantined(mapped.sessionId)) return;
+    if (this.captureControlObservation(mapped.sessionId, observation)) return;
+    const apply = async () => {
+      const accepted: PlatformObservation[] = [];
+      this.applyObservationInTransaction(observation, accepted);
+      this.publishObservations(accepted);
+    };
+    if (observation.type === 'session' || observation.type === 'turn') await this.serial(mapped.sessionId, apply);
+    else await apply();
+  }
+  private publishObservations(observations: PlatformObservation[]): void {
+    for (const observation of observations) {
+      try { this.onAcceptedObservation?.(observation); }
+      catch { this.observationFailure = 'observation projection notification failed'; }
+    }
+  }
+  private captureControlObservation(sessionId: string, observation: PlatformObservation): boolean {
+    const control = this.controlObservations.get(sessionId);
+    if (!control) return false;
+    if (observation.type === 'connection') control.connection = observation;
+    else if (observation.type === 'session') {
+      const current = this.store.getSession(sessionId);
+      if (payloadDigest(observation.session.native) !== payloadDigest(current.native) || observation.session.project !== current.project ||
+          ![current.sessionId, current.native.nativeSessionId].includes(observation.session.sessionId)) return false;
+      control.session = observation;
+    } else return false;
+    return true;
+  }
+  private applyObservationInTransaction(observation: PlatformObservation, accepted: PlatformObservation[], hosted = false): void {
+    if (this.closed) return;
+    const mapped = this.store.findSession(observation.ref);
+    if (!mapped || this.store.isDetached(mapped.sessionId)) return fail('invalid_request', 'observation native session is not attached');
+    if (this.store.recoveryQuarantined(mapped.sessionId)) return;
     if (observation.type !== 'connection') {
       const object = observation.type === 'session' ? observation.session : observation.type === 'turn' ? observation.turn : observation.type === 'message' ? observation.message : observation.type === 'interaction' ? observation.interaction : observation.event;
       if (object.sessionId !== observation.ref.nativeSessionId && object.sessionId !== mapped.sessionId) return fail('invalid_request','observation session mismatch');
       if (observation.type === 'session' && (payloadDigest(observation.session.native)!==payloadDigest(observation.ref) || observation.session.project!==mapped.project)) return fail('invalid_request','observation native reference mismatch');
     }
-    // A control acknowledgement and its state change must commit before that change can invalidate outbox writes.
-    const control = this.controlObservations.get(mapped.sessionId);
-    if (control && (observation.type === 'connection' || observation.type === 'session')) {
-      if (observation.type === 'connection') control.connection = observation;
-      else control.session = observation;
-      return;
-    }
     if (observation.type === 'connection') {
       const previous = this.store.connectionGeneration(mapped.sessionId);
+      if (hosted && observation.connectionGeneration < previous) return;
       if (!Number.isSafeInteger(observation.connectionGeneration) || observation.connectionGeneration < previous) return fail('control_conflict');
       if (observation.connectionGeneration > previous) {
         this.store.setConnectionGeneration(mapped.sessionId,previous,observation.connectionGeneration);
         this.syncedSettings.delete(mapped.sessionId);
-        this.onAcceptedObservation?.(observation);
+        accepted.push(observation);
       }
       return;
     }
     if (observation.type === 'message') {
       const m: Message = {...observation.message, sessionId:mapped.sessionId}; const generation=observation.connectionGeneration; if(generation!==undefined && generation!==this.store.connectionGeneration(mapped.sessionId)) return; const prior = this.store.findMessage(m.sessionId, m.messageId);
-      const key=JSON.stringify([mapped.sessionId,generation,m.messageId]); const seen=this.messageObservations.get(key); if((seen!==undefined && m.revision<=seen) || (generation===undefined && prior && m.revision<=prior.revision) || (prior?.final && !m.final)) return; this.messageObservations.set(key,m.revision); if(prior && payloadDigest({...m,sequence:prior.sequence,revision:prior.revision})===payloadDigest(prior)) return;
-      this.store.putMessage(prior ? {...m,sequence:prior.sequence,revision:prior.revision+1} : {...m,sequence:this.store.nextMessageSequence(m.sessionId)}, prior?.revision ?? null); this.onAcceptedObservation?.(observation); return;
+      const key=JSON.stringify([mapped.sessionId,generation,m.messageId]); const seen=hosted ? undefined : this.messageObservations.get(key); if((seen!==undefined && m.revision<=seen) || (generation===undefined && prior && m.revision<=prior.revision) || (prior?.final && !m.final)) return; if (!hosted) this.messageObservations.set(key,m.revision); if(prior && payloadDigest({...m,sequence:prior.sequence,revision:prior.revision})===payloadDigest(prior)) return;
+      this.store.putMessage(prior ? {...m,sequence:prior.sequence,revision:prior.revision+1} : {...m,sequence:this.store.nextMessageSequence(m.sessionId)}, prior?.revision ?? null); accepted.push(observation); return;
     }
     if (observation.type === 'interaction') {
       const i: Interaction = {...observation.interaction,sessionId:mapped.sessionId};
@@ -907,39 +1219,40 @@ export class UnifiedCore implements UnifiedService {
       const connection = this.store.connectionGeneration(mapped.sessionId);
       if (!evidence && i.connectionGeneration > connection) {
         this.store.setConnectionGeneration(mapped.sessionId,connection,i.connectionGeneration);
-        this.onAcceptedObservation?.({type:'connection',ref:observation.ref,connectionGeneration:i.connectionGeneration});
+        accepted.push({type:'connection',ref:observation.ref,connectionGeneration:i.connectionGeneration});
       } else if (!evidence && i.connectionGeneration < connection) return fail('interaction_expired');
       if (!prior) this.store.insertInteraction(i,observation.interaction);
       else if (i.status === 'expired' || i.status === 'cancelled') this.store.expireNativeInteraction(i.interactionId,i.connectionGeneration,i.nativeRequestId,i.status,i.nativeResult);
       else if (i.nativeResult) this.store.recordNativeResult(i.interactionId,i.connectionGeneration,i.nativeRequestId,i.nativeResult,i.status === 'resolved',evidence);
       this.store.observeInteractionStatus(i.sessionId,i.turnId);
       const persisted = this.store.getInteraction(i.interactionId);
-      if (!prior || prior.revision !== persisted.revision) this.onAcceptedObservation?.({...observation,interaction:persisted});
+      if (!prior || prior.revision !== persisted.revision) accepted.push({...observation,interaction:persisted});
       return;
     }
     if (observation.type === 'event') {
       if(observation.connectionGeneration!==undefined && observation.connectionGeneration!==this.store.connectionGeneration(mapped.sessionId))return;
-      const { schemaVersion: _v, sequence: _s, cursor: _c, ...event } = observation.event; const data = event.type === 'artifact.available' && event.data && typeof event.data === 'object' && !Array.isArray(event.data) ? {...event.data,sessionId:mapped.sessionId} : event.data; if(this.store.appendObservedEvent({...event,sessionId:mapped.sessionId,data}, observation.connectionGeneration)) this.onAcceptedObservation?.(observation); return;
+      const { schemaVersion: _v, sequence: _s, cursor: _c, ...event } = observation.event; const data = event.type === 'artifact.available' && event.data && typeof event.data === 'object' && !Array.isArray(event.data) ? {...event.data,sessionId:mapped.sessionId} : event.data; if(this.store.appendObservedEvent({...event,sessionId:mapped.sessionId,data}, observation.connectionGeneration)) accepted.push(observation); return;
     }
     if (observation.type === 'session') {
       const next = {...observation.session, sessionId:mapped.sessionId, native:mapped.native};
-      await this.serial(next.sessionId, async () => {
-        const owner = randomUUID(), generation = this.store.acquireDispatchLease(next.sessionId,owner,Date.now(),30000);
-        if (generation === null) return fail('busy','control observation needs replay');
-        try {
-          if (this.store.recoveryQuarantined(next.sessionId)) return;
-          const current = this.store.getSession(next.sessionId);
-          if (next.control.generation < current.control.generation) return fail('control_conflict');
-          const normalized = {...next, revision:current.revision};
-          if (normalized.archived === undefined && current.archived !== undefined) normalized.archived = current.archived;
-          if (JSON.stringify(normalized) !== JSON.stringify(current)) this.store.updateSession({...normalized,revision:current.revision+1},current.revision,current.control.generation);
-        } finally { this.store.releaseDispatchLease(next.sessionId,owner,generation); }
-      });
+      const owner = randomUUID();
+      const lease = hosted ? null : this.store.acquireDispatchLease(next.sessionId, owner, Date.now(), 30_000);
+      if (!hosted && lease === null) return fail('busy', 'control observation needs replay');
+      try {
+        const current = this.store.getSession(next.sessionId);
+        if (next.control.generation < current.control.generation) {
+          if (hosted) return; // A control command may have committed before its observations are replayed.
+          return fail('control_conflict');
+        }
+        const normalized = {...next, revision:current.revision};
+        if (normalized.archived === undefined && current.archived !== undefined) normalized.archived = current.archived;
+        if (JSON.stringify(normalized) !== JSON.stringify(current)) this.store.updateSession({...normalized,revision:current.revision+1},current.revision,current.control.generation);
+      } finally {
+        if (lease !== null) this.store.releaseDispatchLease(next.sessionId, owner, lease);
+      }
+      return;
     }
-    if (observation.type === 'turn') await this.serial(mapped.sessionId, async () => {
-      if (this.closed || this.store.isDetached(mapped.sessionId) || this.store.recoveryQuarantined(mapped.sessionId) ||
-        observation.connectionGeneration !== undefined && observation.connectionGeneration !== this.store.connectionGeneration(mapped.sessionId)) return;
-      if (this.store.observeTurn({ ...observation.turn, sessionId: mapped.sessionId }, observedAt)) this.onAcceptedObservation?.(observation);
-    });
+    if (observation.connectionGeneration !== undefined && observation.connectionGeneration !== this.store.connectionGeneration(mapped.sessionId)) return;
+    if (this.store.observeTurn({ ...observation.turn, sessionId: mapped.sessionId })) accepted.push(observation);
   }
 }

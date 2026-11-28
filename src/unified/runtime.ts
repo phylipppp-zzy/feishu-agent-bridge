@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import { resolve, dirname, basename, join, relative, isAbsolute, sep } from 'node:path';
 import { realpathSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { HistoryArchive } from './history-archive.js';
 import type { MigrationManifest } from './migration.js';
 import { encodeCursor, UnifiedStore } from './store.js';
@@ -48,6 +49,9 @@ import type { UsageDashboardPayload } from './hubs/usage-cards.js';
 import { RuntimeInteractive } from './runtime-interactive.js';
 import { runBackgroundWork } from './runtime-background.js';
 import { handlePendingAction } from './runtime-pending-actions.js';
+import { classifyRestartResumeCandidate, createHostedBridgePort, isHostedContinuity } from './hosted-restore.js';
+import { SessionHostRegistry } from './session-host/registry.js';
+import { defaultRuntimeDir } from './session-host/protocol.js';
 
 export interface AgyRuntimeConfig {
   enabled?: boolean;
@@ -71,7 +75,10 @@ export interface WatchHubRuntimeConfig { enabled:boolean; destination:string; db
 export interface PendingHubRuntimeConfig { enabled:boolean; destination:string; dbPath?:string }
 export interface DecisionSyncRuntimeConfig { enabled:boolean; dbPath?:string; markdownPath?:string; protectedReadOnlyPaths?:string[] }
 export interface UsageHubRuntimeConfig { enabled:boolean; destination:string; dbPath?:string; intervalMinutes?:number; snapshotPath?:string; exportScriptPath?:string; toolsBinPath?:string; pythonBinPath?:string; webUrl?:string }
-export interface RuntimeConfig { coreDb:string; channelDb:string; ownerOpenId:string; allowedDestinations:string[]; hostId:string; claudeServiceId:string; codexServiceId:string; claudeStateDir:string; codexEndpoint:string; intervalMs:number; agy?:AgyRuntimeConfig; catalogSources?:CatalogRoot[]; allowedProjectRoots?:string[]; outputRoots?:string[]; approvalPolicy?:{enabled?:boolean;extraTrustedRoots?:string[];extraWriteRoots?:string[];codexSharedFilesystem?:boolean;homeDir?:string}; artifactStatePath?:string; historyArchive?:{root:string;manifestPath:string;manifestSha256:string}; autoMirror?:{enabled:boolean;destination?:string;showTitles?:boolean;backfillNativeIds?:Array<{provider:Provider;nativeSessionId:string;replayHistory?:boolean}>}; autoTakeControlOnInput?:boolean; autoResumeOnRestart?:boolean; taskTopic?:{enabled:boolean}; watchHub?:WatchHubRuntimeConfig; pendingHub?:PendingHubRuntimeConfig; decisionSync?:DecisionSyncRuntimeConfig; usageHub?:UsageHubRuntimeConfig; testLane?:{stateDir:string;nativeClaude?:boolean;nativeCodex?:boolean;nativeTTLMinutes?:number} }
+export interface RuntimeConfig {
+  sessionHost?: { enabled?: boolean; runtimeDir?: string; stateDir?: string; releaseDir?: string; allowDetachedFallback?: boolean; drainTimeoutMs?: number };
+  coreDb:string; channelDb:string; ownerOpenId:string; allowedDestinations:string[]; hostId:string; claudeServiceId:string; codexServiceId:string; claudeStateDir:string; codexEndpoint:string; intervalMs:number; agy?:AgyRuntimeConfig; catalogSources?:CatalogRoot[]; allowedProjectRoots?:string[]; outputRoots?:string[]; approvalPolicy?:{enabled?:boolean;extraTrustedRoots?:string[];extraWriteRoots?:string[];codexSharedFilesystem?:boolean;homeDir?:string}; artifactStatePath?:string; historyArchive?:{root:string;manifestPath:string;manifestSha256:string}; autoMirror?:{enabled:boolean;destination?:string;showTitles?:boolean;backfillNativeIds?:Array<{provider:Provider;nativeSessionId:string;replayHistory?:boolean}>}; autoTakeControlOnInput?:boolean; autoResumeOnRestart?:boolean; taskTopic?:{enabled:boolean}; watchHub?:WatchHubRuntimeConfig; pendingHub?:PendingHubRuntimeConfig; decisionSync?:DecisionSyncRuntimeConfig; usageHub?:UsageHubRuntimeConfig; testLane?:{stateDir:string;nativeClaude?:boolean;nativeCodex?:boolean;nativeTTLMinutes?:number}
+}
 export type PendingHubEntry = 'hub' | 'source' | 'pending_hub';
 export type RuntimeTrustedAction =
   | ChannelAction
@@ -117,6 +124,17 @@ export type RuntimeTrustedAction =
 /** Pure validation: never reads environment, opens a database, connects or sends. */
 export function validateRuntimeConfig(c:RuntimeConfig):void {
   if (!c || ![c.coreDb,c.channelDb,c.ownerOpenId,c.hostId,c.claudeServiceId,c.codexServiceId,c.claudeStateDir,c.codexEndpoint].every(x=>typeof x==='string' && !!x.trim()) || !Array.isArray(c.allowedDestinations) || !c.allowedDestinations.length || !c.allowedDestinations.every(x=>typeof x==='string' && !!x.trim()) || c.coreDb===c.channelDb || c.channelDb===':memory:' || !Number.isSafeInteger(c.intervalMs) || c.intervalMs<100) throw new Error('invalid runtime configuration');
+  const host = c.sessionHost;
+  if (host !== undefined) {
+    if (!host || typeof host !== 'object' || Array.isArray(host) ||
+        Object.keys(host).some(key => !['enabled', 'runtimeDir', 'stateDir', 'releaseDir', 'allowDetachedFallback', 'drainTimeoutMs'].includes(key)) ||
+        [host.enabled, host.allowDetachedFallback].some(value => value !== undefined && typeof value !== 'boolean') ||
+        [host.runtimeDir, host.stateDir, host.releaseDir].some(path => path !== undefined &&
+          (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0'))) ||
+        (host.drainTimeoutMs !== undefined && (!Number.isSafeInteger(host.drainTimeoutMs) || host.drainTimeoutMs < 0 || host.drainTimeoutMs > 22_000))) {
+      throw new Error('invalid session host configuration');
+    }
+  }
   if (c.agy !== undefined) {
     if (!c.agy || typeof c.agy !== 'object' || Array.isArray(c.agy) || typeof c.agy.serviceId !== 'string' || !c.agy.serviceId.trim()) throw new Error('invalid agy configuration');
     if (c.agy.enabled !== undefined && typeof c.agy.enabled !== 'boolean') throw new Error('invalid agy configuration');
@@ -206,6 +224,7 @@ export class UnifiedRuntime {
   get taskHandoff():TaskHandoffService|undefined { return this._taskHandoff; }
   private readonly startupRestorations = new Map<Provider, Promise<void>>();
   private readonly reconnectRestorations = new Set<Provider>();
+  private nextHostedRecoveryAt = 0;
   private lastCompactionAt: number | undefined;
   private legacyEventKeysSlimmed = false;
   private unknownDeliveryChangeSince: number | undefined;
@@ -224,6 +243,10 @@ export class UnifiedRuntime {
       this.store = new UnifiedStore(config.coreDb);
       try { this.core = new UnifiedCore(this.store,providers,(identity,session)=>owner(identity) && (!options.canDiscover || options.canDiscover(session)),(identity)=>owner(identity),()=>false,options.canDiscover,archive,options.canInspectCandidate);
         this.core.onRecoveryReconciled = sessionId => this.recordRestoredSession(sessionId);
+        this.core.onHostedVerificationRequired = sessionId => {
+          this.recoveryFailedSessions.add(sessionId);
+          this.wake();
+        };
         this.restartPending=this.store.pendingOutbox();
         const allowedProjectRoots = options.allowedProjectRoots ?? config.allowedProjectRoots ?? [];
         const agyConfig = config.agy;
@@ -578,7 +601,16 @@ export class UnifiedRuntime {
     const healthComponents=['core','feishu_delivery','feishu_callback','feishu_resources','codex_connection','codex_run','claude_connection','claude_run','claude_quota',...(hasAgy ? ['agy_connection','agy_run','agy_quota'] : []),'interaction_return'];
     for(const component of healthComponents) try {this.channel.invalidateHealth(component,'进程重启后尚未重新观测');} catch {}
     if('onResourceHealth' in port) (port as FeishuPort & {onResourceHealth:(status:'healthy'|'degraded',reason:string|null)=>void}).onResourceHealth=(status,reason)=>{try {this.channel.recordHealth('feishu_resources',status,reason);} catch {}};
-    this.core.onAcceptedObservation=o=>{if(this.closing || this.closed)return;this.lastActivityAt=Date.now();const record=(component:string,status:'healthy'|'degraded'|'unverified',reason:string|null=null)=>{try {this.channel.recordHealth(component,status,reason);} catch {}}; const provider=o.ref.provider; this.providerEverConnected.add(provider); const watchSource:WatchSource=provider==='agy'?'agy_status':provider==='codex'?'codex_status':'claude_stop_failure'; if((provider==='claude' || provider==='agy') && o.type==='message' && o.message.role==='assistant') record(`${provider}_connection`,'healthy'); if(o.type==='turn' && ['completed','failed','interrupted'].includes(o.turn.status)) {record(`${provider}_run`,o.turn.status==='completed'?'healthy':o.turn.status==='failed'?'degraded':'unverified',o.turn.status==='completed'?null:o.turn.status==='failed'?'运行失败':'本轮中断，结果未确认'); if(o.turn.status==='failed'){const s=this.store.findSession(o.ref);this.emitWatchEvent({source:watchSource,objectId:`turn:${s?.sessionId ?? o.ref.nativeSessionId}:${o.turn.turnId}`,state:'failed',severity:'high',title:`${providerTitlePrefix(provider)} 轮次执行失败`,summary:`会话 ${s?.title ?? o.ref.nativeSessionId} 的轮次 ${o.turn.turnId} 执行失败，请检查会话状态。`,...(s?{sourceRef:{sessionId:s.sessionId}}:{})});}} if(o.type==='event' && provider==='claude') {if(o.event.type==='provider.api_retry'){try {const session=this.store.findSession(o.ref);const turn=session && this.store.listTurns(session.sessionId).find(t=>t.turnId===o.event.objectId);if(!turn || !['completed','failed','interrupted'].includes(turn.status)){const d=o.event.data && typeof o.event.data==='object' ? o.event.data as {httpStatus?:unknown}:{};const code=typeof d.httpStatus==='number' && Number.isSafeInteger(d.httpStatus) && d.httpStatus>=100 && d.httpStatus<=599 ? d.httpStatus:null;this.channel.recordRetryHealth(code===null?'模型请求正在重试':`模型请求正在重试（HTTP ${code}）`,o.event.receivedAt);}} catch {}}if(o.event.type==='adapter.stream_failed'){record('claude_run','degraded','SDK流中断');record('claude_connection','degraded','SDK流中断');} if(o.event.type==='provider.usage_limit')record('claude_quota','degraded','服务报告额度限制'); if(o.event.type==='provider.usage_available')record('claude_quota','healthy');} if(o.type==='event' && provider==='agy') {if(o.event.type==='adapter.stream_failed'){record('agy_run','degraded','ACP流中断');record('agy_connection','degraded','ACP流中断');} if(o.event.type==='provider.usage_limit')record('agy_quota','degraded','服务报告额度限制'); if(o.event.type==='provider.usage_available')record('agy_quota','healthy');} if(o.type==='event' && ['adapter.stream_failed','turn.timeout','operation.unknown'].includes(o.event.type)) {const s=this.store.findSession(o.ref);const title=o.event.type==='turn.timeout'?`${providerTitlePrefix(provider)} 轮次超时`:o.event.type==='operation.unknown'?`${providerTitlePrefix(provider)} 投递结果未知`:`${providerTitlePrefix(provider)} 流连接中断`;this.emitWatchEvent({source:o.event.type==='operation.unknown'?'watch':watchSource,objectId:`${o.event.type}:${s?.sessionId ?? o.ref.nativeSessionId}:${o.event.objectId}`,state:o.event.type==='turn.timeout'?'failed':'alert',severity:'high',title,summary:`会话 ${s?.title ?? o.ref.nativeSessionId} 发生 ${o.event.type}，请及时核对。`,...(s?{sourceRef:{sessionId:s.sessionId}}:{})});} if(o.type==='interaction') {const i=o.interaction;if(i.status==='answer_pending_delivery') record('interaction_return','unverified','答复已提交，原生结果待确认');else if(i.status==='resolved') record('interaction_return',i.nativeResult?.status==='accepted'?'healthy':'unverified',i.nativeResult?.status==='accepted'?null:'原生结果未确认');} this.notifyObservation(o);};
+    this.core.onAcceptedObservation=o=>{if(this.closed)return;if(this.closing){
+      if (o.type === 'turn' && ['completed', 'failed', 'interrupted'].includes(o.turn.status)) {
+        const session = this.store.findSession(o.ref);
+        if (session && this.channel.peekRestartResumeCandidate(session.sessionId)?.turnId === o.turn.turnId) {
+          this.channel.consumeRestartResumeCandidate(session.sessionId);
+        }
+      }
+      this.notifyObservation(o);
+      return;
+    }this.lastActivityAt=Date.now();const record=(component:string,status:'healthy'|'degraded'|'unverified',reason:string|null=null)=>{try {this.channel.recordHealth(component,status,reason);} catch {}}; const provider=o.ref.provider; this.providerEverConnected.add(provider); const watchSource:WatchSource=provider==='agy'?'agy_status':provider==='codex'?'codex_status':'claude_stop_failure'; if((provider==='claude' || provider==='agy') && o.type==='message' && o.message.role==='assistant') record(`${provider}_connection`,'healthy'); if(o.type==='turn' && ['completed','failed','interrupted'].includes(o.turn.status)) {record(`${provider}_run`,o.turn.status==='completed'?'healthy':o.turn.status==='failed'?'degraded':'unverified',o.turn.status==='completed'?null:o.turn.status==='failed'?'运行失败':'本轮中断，结果未确认'); if(o.turn.status==='failed'){const s=this.store.findSession(o.ref);this.emitWatchEvent({source:watchSource,objectId:`turn:${s?.sessionId ?? o.ref.nativeSessionId}:${o.turn.turnId}`,state:'failed',severity:'high',title:`${providerTitlePrefix(provider)} 轮次执行失败`,summary:`会话 ${s?.title ?? o.ref.nativeSessionId} 的轮次 ${o.turn.turnId} 执行失败，请检查会话状态。`,...(s?{sourceRef:{sessionId:s.sessionId}}:{})});}} if(o.type==='event' && provider==='claude') {if(o.event.type==='provider.api_retry'){try {const session=this.store.findSession(o.ref);const turn=session && this.store.listTurns(session.sessionId).find(t=>t.turnId===o.event.objectId);if(!turn || !['completed','failed','interrupted'].includes(turn.status)){const d=o.event.data && typeof o.event.data==='object' ? o.event.data as {httpStatus?:unknown}:{};const code=typeof d.httpStatus==='number' && Number.isSafeInteger(d.httpStatus) && d.httpStatus>=100 && d.httpStatus<=599 ? d.httpStatus:null;this.channel.recordRetryHealth(code===null?'模型请求正在重试':`模型请求正在重试（HTTP ${code}）`,o.event.receivedAt);}} catch {}}if(o.event.type==='adapter.stream_failed'){record('claude_run','degraded','SDK流中断');record('claude_connection','degraded','SDK流中断');} if(o.event.type==='provider.usage_limit')record('claude_quota','degraded','服务报告额度限制'); if(o.event.type==='provider.usage_available')record('claude_quota','healthy');} if(o.type==='event' && provider==='agy') {if(o.event.type==='adapter.stream_failed'){record('agy_run','degraded','ACP流中断');record('agy_connection','degraded','ACP流中断');} if(o.event.type==='provider.usage_limit')record('agy_quota','degraded','服务报告额度限制'); if(o.event.type==='provider.usage_available')record('agy_quota','healthy');} if(o.type==='event' && ['adapter.stream_failed','turn.timeout','operation.unknown'].includes(o.event.type)) {const s=this.store.findSession(o.ref);const title=o.event.type==='turn.timeout'?`${providerTitlePrefix(provider)} 轮次超时`:o.event.type==='operation.unknown'?`${providerTitlePrefix(provider)} 投递结果未知`:`${providerTitlePrefix(provider)} 流连接中断`;this.emitWatchEvent({source:o.event.type==='operation.unknown'?'watch':watchSource,objectId:`${o.event.type}:${s?.sessionId ?? o.ref.nativeSessionId}:${o.event.objectId}`,state:o.event.type==='turn.timeout'?'failed':'alert',severity:'high',title,summary:`会话 ${s?.title ?? o.ref.nativeSessionId} 发生 ${o.event.type}，请及时核对。`,...(s?{sourceRef:{sessionId:s.sessionId}}:{})});} if(o.type==='interaction') {const i=o.interaction;if(i.status==='answer_pending_delivery') record('interaction_return','unverified','答复已提交，原生结果待确认');else if(i.status==='resolved') record('interaction_return',i.nativeResult?.status==='accepted'?'healthy':'unverified',i.nativeResult?.status==='accepted'?null:'原生结果未确认');} this.notifyObservation(o);};
 
     const coreHealth=this.core.health.bind(this.core);
     this.core.health=async()=>{ const base=(await coreHealth())[0]!;const h=this.health(); const interactions=this.store.interactionHealthCounts(); const deliveryUnknown=this.channel.unconfirmedDeliveryCount(); const names=healthComponents; return [...names.map(component=>{const f=this.channel.healthFact(component); const issues=component==='feishu_resources'?h.resourceIssues.length:component==='feishu_delivery'?deliveryUnknown:component==='feishu_callback'?h.unknownInbox:component==='interaction_return'?interactions.unknown:0; const status=component==='core' && base.status==='degraded'?'degraded' as const:issues?'degraded' as const:f.status; return {...f,component,status,reason:component==='core' && base.status==='degraded'?base.reason:issues?'存在未确认或失败记录':f.reason,backlog:component==='core'?base.backlog:component==='feishu_callback'?this.channel.pendingInbox().length:component==='feishu_resources'?h.resourceIssues.length:component==='interaction_return'?interactions.pending:null,unknown:component==='feishu_delivery'?deliveryUnknown:component==='feishu_callback'?h.unknownInbox:component==='feishu_resources'?h.resourceIssues.filter(x=>x.state!=='rejected').length:component==='interaction_return'?interactions.unknown:null,lastDeliveryAt:component==='feishu_delivery'?f.lastSuccessAt:null,updatedAt:f.lastObservedAt};}),{component:'runtime',status:h.status,reason:h.reason ?? (h.resourceIssues.length ? '资源待核对' : h.unknownInbox || h.unknownDeliveries ? '存在未知回执' : null),backlog:h.resourceIssues.length,lastDeliveryAt:null,updatedAt:null,lastObservedAt:null,lastSuccessAt:null,lastFailureAt:null,lastFailureReason:null,unknown:h.unknownInbox+h.unknownDeliveries}]; };
@@ -615,13 +647,13 @@ export class UnifiedRuntime {
         else this.interactive.notifyImmediateProgress(session.sessionId);
       }
     } else if (observation.type==='connection' || observation.type==='turn' || (observation.type==='message' && observation.message.final)) {
-      if (observation.type==='connection' && this._pendingHub) {
+      if (observation.type==='connection' && this._pendingHub && !this.closing) {
         const task=this._pendingHub.handleObservation(observation).catch(()=>{});
         this.hubTasks.add(task);
         void task.finally(()=>this.hubTasks.delete(task));
       }
       const session=this.store.findSession(observation.ref);
-      if (session) this.interactive.notifySession(session.sessionId, observation.type==='turn');
+      if (session) this.interactive.notifySession(session.sessionId, observation.type==='turn' && !this.closing);
       this.wake();
     }
   }
@@ -1016,9 +1048,13 @@ export class UnifiedRuntime {
     this.recoveryStarted=(async()=>{
       if (this.config.autoResumeOnRestart) {
         this.channel.pruneExpiredRestartResumeCandidates();
-        this.captureRunningSessionsForRestart();
+        this.captureRunningSessionsForRestart('unknown');
       }
-      this.store.failUnreboundPending(this.restartPending);
+      this.store.failUnreboundPending(this.restartPending.filter(id => {
+        const out = this.store.getOutbox(id);
+        return !this.core.isPendingHostedVerification(out.context.targetId) &&
+          !(out.kind === 'createSession' && this.core.isHostedProvider((out.payload as {provider: Provider}).provider));
+      }));
       const candidatesByProvider = new Map<Provider, ReturnType<UnifiedRuntime['collectInteractiveRestoreCandidates']>>();
       for (const candidate of this.collectInteractiveRestoreCandidates()) {
         if (!this.store.hasInteractiveIntent(candidate.sessionId)) continue;
@@ -1032,6 +1068,10 @@ export class UnifiedRuntime {
         const restoration = this.restoreStartupProvider(provider, candidates)
           .finally(() => this.startupRestorations.delete(provider));
         this.startupRestorations.set(provider, restoration);
+      }
+      const candidateIds = new Set([...candidatesByProvider.values()].flatMap(candidates => candidates.map(c => c.sessionId)));
+      for (const session of this.store.listSessions()) {
+        if (!candidateIds.has(session.sessionId)) this.core.recoverSkippedHostedSession(session.sessionId);
       }
       const results = await Promise.allSettled(this.startupRestorations.values());
       if (results.some(result => result.status === 'rejected')) this.recoveryFailure='binding recovery failed; inspect before retry';
@@ -1047,21 +1087,30 @@ export class UnifiedRuntime {
       if (this.unavailableProviders.has(provider)) this.recoveryFailedSessions.add(sessionId);
       if (this.recoveryFailedSessions.has(sessionId)) {
         handled.add(sessionId);
+        this.core.recoverSkippedHostedSession(sessionId);
         continue;
       }
-      if (!await candidate.checkInitialAuth() || this.closed || this.closing) continue;
+      if (!await candidate.checkInitialAuth().catch(() => false) || this.closed || this.closing) continue;
       handled.add(sessionId);
       if (this.recoveryFailedSessions.has(sessionId)) continue;
       try {
+        const prior = this.restartTurnConnection(sessionId);
         await this.core.restoreInteractive(sessionId, owner, stillAuthorized);
-        if (!this.recoveryFailedSessions.has(sessionId)) await this.maybeAutoResumeAfterRestore(sessionId);
+        this.projectHostedRestore(sessionId);
+        if (!this.recoveryFailedSessions.has(sessionId)) await this.maybeAutoResumeAfterRestore(sessionId, prior);
       } catch {
         this.recoveryFailedSessions.add(sessionId);
         this.recoveryFailure = sessionRecoveryFailure;
       }
     }
+    if (!this.closed && !this.closing) {
+      for (const { sessionId } of candidates) {
+        if (!handled.has(sessionId)) this.core.recoverSkippedHostedSession(sessionId);
+      }
+    }
   }
   isSessionPendingInteractiveRestore(session: Session): boolean {
+    if (this.core.isPendingHostedVerification(session.sessionId)) return true;
     if (!this.store.hasInteractiveIntent(session.sessionId)) return false;
     return this.startupRestorations.has(session.native.provider) ||
       this.reconnectRestorations.has(session.native.provider) ||
@@ -1069,6 +1118,7 @@ export class UnifiedRuntime {
   }
   /** Retry persisted interactive intent (including runtime-disconnected and taskTopic targets) for the provider that just reconnected. */
   async restoreProviderAfterReconnect(provider:Provider):Promise<{restored:string[];failed:string[]}> {
+    if (this.reconnectRestorations.has(provider)) return { restored: [], failed: [] };
     this.reconnectRestorations.add(provider);
     try {
     const restoredIds: string[] = [];
@@ -1080,15 +1130,18 @@ export class UnifiedRuntime {
     const handled = new Set<string>();
     for(const candidate of this.collectInteractiveRestoreCandidates(provider)) {
       if(unavailable()) return {restored:restoredIds,failed:failedIds};
-      if(handled.has(candidate.sessionId) || !this.recoveryFailedSessions.has(candidate.sessionId) || !this.store.hasInteractiveIntent(candidate.sessionId)) continue;
+      if(handled.has(candidate.sessionId) || !this.store.hasInteractiveIntent(candidate.sessionId) ||
+          (!this.recoveryFailedSessions.has(candidate.sessionId) && !this.core.isPendingHostedVerification(candidate.sessionId))) continue;
       if(!await candidate.checkInitialAuth() || unavailable()) continue;
       handled.add(candidate.sessionId);
       try {
+        const prior = this.restartTurnConnection(candidate.sessionId);
         const outcome = await this.core.restoreInteractiveWithOutcome(candidate.sessionId,candidate.owner,candidate.stillAuthorized);
         if (outcome === 'restored' && !unavailable()) {
           this.recordRestoredSession(candidate.sessionId);
           restoredIds.push(candidate.sessionId);
-          await this.maybeAutoResumeAfterRestore(candidate.sessionId);
+          this.projectHostedRestore(candidate.sessionId);
+          await this.maybeAutoResumeAfterRestore(candidate.sessionId, prior);
         }
       } catch {
         failedIds.push(candidate.sessionId);
@@ -1110,6 +1163,11 @@ export class UnifiedRuntime {
     } finally {
       this.reconnectRestorations.delete(provider);
     }
+  }
+  private projectHostedRestore(id: string): void {
+    if (this.closing || !this.core.didHostedSessionSurvive(id)) return;
+    this.interactive.notifySession(id, true);
+    for (const interaction of this.store.snapshot(id).value.interactions) this.interactive.notifyInteraction(id, interaction.interactionId);
   }
   private hasPendingOrActiveWork():boolean {
     if(this.channel.pendingInbox().length>0) return true;
@@ -1155,6 +1213,17 @@ export class UnifiedRuntime {
     this.timer=undefined; this.wakeScheduled=false; this.inPollCycle=true;
     try {
       await this.restoreBindings().catch(()=>{});
+      if (!this.polling || this.closing || this.closed) return;
+      if (Date.now() >= this.nextHostedRecoveryAt) {
+        this.nextHostedRecoveryAt = Date.now() + 1_000;
+        const providers = new Set<Provider>();
+        for (const candidate of this.collectInteractiveRestoreCandidates()) {
+          if (!this.core.isPendingHostedVerification(candidate.sessionId)) continue;
+          providers.add(this.store.getSession(candidate.sessionId).native.provider);
+        }
+        await Promise.allSettled([...providers].map(provider => this.restoreProviderAfterReconnect(provider)));
+      }
+      if (!this.polling || this.closing || this.closed) return;
       await this.runBackground().catch(()=>{});
     } finally {
       this.inPollCycle=false;
@@ -1177,49 +1246,86 @@ export class UnifiedRuntime {
   }
   health():{status:'healthy'|'degraded';reason:string|null;unknownDeliveries:number;unknownInbox:number;resourceIssues:Array<{eventId:string;state:string;attempts:number;reason:string}>} { const unknownDeliveries=this.channel.pendingDeliveries().length; const unknownInbox=this.channel.unknownInbox().length; const resourceIssues=this.port.resourceIssues?.() ?? []; return {status:this.lastError || this.recoveryFailure || this.store.recoveryQuarantineCount() || unknownDeliveries || unknownInbox || resourceIssues.length ? 'degraded':'healthy',reason:this.lastError ?? this.recoveryFailure ?? (this.store.recoveryQuarantineCount() ? 'reconnect and explicitly attach quarantined sessions' : null),unknownDeliveries,unknownInbox,resourceIssues}; }
   prepareForShutdown(): void {
-    if(this.usageTimer) { clearTimeout(this.usageTimer); this.usageTimer=undefined; }
-    this.captureRunningSessionsForRestart();
+    this.closing = true;
+    this.polling = false;
+    this.wakePending = false;
+    this.wakeScheduled = false;
+    this.core.stopDispatch();
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.usageTimer) { clearTimeout(this.usageTimer); this.usageTimer = undefined; }
   }
-  private captureRunningSessionsForRestart(): void {
+  private captureRunningSessionsForRestart(reason: 'unknown' | 'restart_interrupted'): void {
     if (!this.config.autoResumeOnRestart) return;
-    try {
-      const now = Date.now();
-      for (const binding of this.channel.bindingsForRestore()) {
-        if (binding.accessMode !== 'interactive') continue;
-        let session: Session;
-        try { session = this.store.getSession(binding.sessionId); } catch { continue; }
-        const hasRunningTurn = session.status === 'running' ||
-          this.store.listTurns(binding.sessionId).some(turn => turn.status === 'running');
-        if (!hasRunningTurn) continue;
-        this.channel.recordRestartResumeCandidate(binding.sessionId, binding.destination, binding.owner, now);
+    const now = Date.now();
+    for (const binding of this.channel.bindingsForRestore()) {
+      if (binding.accessMode !== 'interactive') continue;
+      let session: Session;
+      try { session = this.store.getSession(binding.sessionId); } catch { continue; }
+      const turn = this.store.listTurns(binding.sessionId).filter(turn => turn.status === 'running').at(-1);
+      if (!turn || this.store.hasRestartStopIntent(session.sessionId, turn.turnId) ||
+          this.store.isDetached(session.sessionId) || this.store.recoveryQuarantined(session.sessionId)) continue;
+      if (reason === 'restart_interrupted' && this.core.isHostedProvider(session.native.provider)) {
+        // Probe failures and already absent hosts are both insufficient evidence of an interruption by this shutdown.
+        continue;
       }
-    } catch {
-      // Best-effort snapshot before shutdown or recovery.
+      const provider = this.providers.find(port => port.provider === session.native.provider);
+      // The legacy AGY and Claude adapters own the local query being closed.
+      // A Codex proxy disconnect alone cannot establish native interruption.
+      const ownedQuery = provider?.provider !== 'codex' && provider?.hasActiveNativeSession?.(session.native) === true;
+      const cursor = this.store.getHostedCursor(session.sessionId);
+      this.channel.recordRestartResumeCandidate(binding.sessionId, binding.destination, binding.owner, now, {
+        reason: ownedQuery ? reason : 'unknown', turnId: turn.turnId, instanceId: cursor?.instanceId ?? null,
+        connectionGeneration: this.store.connectionGeneration(session.sessionId),
+        bindingScope: this.restartBindingScope(binding),
+      });
     }
   }
-  private async maybeAutoResumeAfterRestore(sessionId: string): Promise<boolean> {
+  private restartBindingScope(binding: ReturnType<FeishuChannel['bindingsForRestore']>[number]): string {
+    return JSON.stringify({ session_id: binding.sessionId, binding_id: binding.bindingId, revision: binding.revision, access_mode: binding.accessMode });
+  }
+  private restartTurnConnection(sessionId: string): { generation: number; instanceId: string | null } {
+    return { generation: this.store.connectionGeneration(sessionId), instanceId: this.store.getHostedCursor(sessionId)?.instanceId ?? null };
+  }
+  private async maybeAutoResumeAfterRestore(sessionId: string, prior: { generation: number; instanceId: string | null }): Promise<boolean> {
     if (!this.config.autoResumeOnRestart || this.closed || this.closing) return false;
     const pending = this.channel.peekRestartResumeCandidate(sessionId);
     if (!pending) return false;
     let current: Session;
     try { current = this.store.getSession(sessionId); } catch { return false; }
-    if (current.control.input !== 'available' || current.status !== 'idle') return false;
-    if (this.channel.accessMode(pending.destination) !== 'interactive') return false;
     const binding = this.channel.bindingsForRestore().find(b => b.destination === pending.destination && b.sessionId === sessionId);
-    if (!binding) return false;
-    const bindingScope = JSON.stringify({
-      session_id: binding.sessionId,
-      binding_id: binding.bindingId,
-      revision: binding.revision,
-      access_mode: binding.accessMode,
+    const bindingScope = binding ? this.restartBindingScope(binding) : null;
+    const writableBinding = !!binding && binding.accessMode === 'interactive' &&
+      binding.owner.source === pending.owner.source && binding.owner.subject === pending.owner.subject &&
+      (!pending.bindingScope || pending.bindingScope === bindingScope) &&
+      (!pending.instanceId || pending.instanceId === prior.instanceId) &&
+      (pending.connectionGeneration == null || pending.connectionGeneration === prior.generation) &&
+      !this.store.isDetached(sessionId) && !this.store.recoveryQuarantined(sessionId) &&
+      !this.core.isPendingHostedVerification(sessionId) && await this.channel.isRestoreBindingAuthorized(binding);
+    if (this.closed || this.closing) return false;
+    current = this.store.getSession(sessionId);
+    const turns = this.store.listTurns(sessionId);
+    const decision = classifyRestartResumeCandidate({ ...pending, sessionId }, current, turns, {
+      hostedSurvival: this.core.didHostedSessionSurvive(sessionId),
+      stopped: !!pending.turnId && this.store.hasRestartStopIntent(sessionId, pending.turnId),
+      writableBinding,
     });
+    if (decision === 'unknown') return false;
+    if (decision !== 'restart_interrupted') {
+      this.channel.consumeRestartResumeCandidate(sessionId);
+      return false;
+    }
+    if (!bindingScope) return false;
     const channelScope = {
       destination: pending.destination,
       bindingScope,
       ownerSource: pending.owner.source,
       ownerSubject: pending.owner.subject,
     };
-    const operationId = `restart-resume:${sessionId}:${pending.interruptedAt}`;
+    const operationId = `restart-resume:${sessionId}:${pending.instanceId ?? 'legacy'}:${pending.turnId ?? pending.interruptedAt}`;
+    if (this.store.hasOperation(operationId)) {
+      this.channel.consumeRestartResumeCandidate(sessionId);
+      return false;
+    }
     try {
       await this.core.submitInput({
         context: {
@@ -1242,14 +1348,60 @@ export class UnifiedRuntime {
       return false;
     }
   }
-  close():Promise<void> {
-    if(this.closePromise) return this.closePromise;
-    this.captureRunningSessionsForRestart();
-    this.closing=true; this.polling=false; this.wakePending=false; this.wakeScheduled=false;
-    if(this.timer) { clearTimeout(this.timer); this.timer=undefined; }
-    if(this.usageTimer) { clearTimeout(this.usageTimer); this.usageTimer=undefined; }
-    const running=this.running; const intakes=[...this.intakes]; const hubTasks=[...this.hubTasks];
-    this.closePromise=(async()=>{ await Promise.allSettled(intakes); await running?.catch(()=>{}); await this.interactive.close().catch(()=>{}); await Promise.allSettled(hubTasks); try { await Promise.all(this.providers.map(p=>p.close?.())); } finally { try { try { this._usageHub?.close(); } catch {} try { this._taskHandoff?.close(); } catch {} try { this._taskChannel?.close(); } catch {} try { this._pendingHub?.close(); } catch {} try { this._watchHub?.close(); } catch {} try { this._decisionSync?.close(); } catch {} this.core.close(); this.channel.close(); this.store.close(); } finally { this.lock.exec('ROLLBACK'); this.lock.close(); this.options.cleanup?.(); this.closed=true; } } })();
+  async drainForShutdown(timeoutMs: number): Promise<void> {
+    await this.waitForShutdown((async () => {
+      await Promise.allSettled([...this.intakes, ...this.hubTasks, this.running, this.recoveryStarted]);
+      await this.interactive.flushInteractive().catch(() => {});
+    })(), timeoutMs);
+  }
+  private async waitForShutdown(work: Promise<unknown>, timeoutMs: number): Promise<void> {
+    if (timeoutMs === 0) {
+      void work.catch(() => {});
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([work, new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  close(options: { drainTimeoutMs?: number; intakeStopped?: boolean; closeSdk?: () => void; afterDetach?: () => Promise<unknown> } = {}): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.prepareForShutdown();
+    const deadline = Date.now() + (options.drainTimeoutMs ?? this.config.sessionHost?.drainTimeoutMs ?? 22_000);
+    const remaining = () => Math.max(0, deadline - Date.now());
+    this.closePromise = Promise.resolve().then(async () => {
+      try {
+        if (!options.intakeStopped) this.port.stopReceiving?.({ keepOutbound: true });
+        await this.drainForShutdown(remaining());
+        this.interactive.stop();
+        try { this.captureRunningSessionsForRestart('restart_interrupted'); } catch { /* The snapshot is best effort. */ }
+        const detaching = Promise.allSettled(this.providers.map(async port =>
+          isHostedContinuity(port) ? port.close?.({ detachOnly: true }) : port.close?.()));
+        await this.waitForShutdown(detaching, remaining());
+        if (options.afterDetach) await this.waitForShutdown(options.afterDetach(), remaining());
+      } finally {
+        this.closed = true;
+        this.interactive.stop();
+        try {
+          this.port.stopDeliveries?.();
+          for (const hub of [this._usageHub, this._taskHandoff, this._taskChannel, this._pendingHub, this._watchHub, this._decisionSync]) {
+            try { hub?.close(); } catch { /* Close the remaining databases. */ }
+          }
+          this.core.close();
+          this.channel.close();
+          this.store.close();
+        } finally {
+          try { options.closeSdk?.(); } finally {
+            try { this.options.cleanup?.(); } finally {
+              this.lock.exec('ROLLBACK');
+              this.lock.close();
+            }
+          }
+        }
+      }
+    });
     return this.closePromise;
   }
 }
@@ -1325,6 +1477,31 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
   };
   const namespace=(ref:Session['native'],provider:PlatformPort['provider']):boolean=>ref.provider===provider && ref.hostId===config.hostId && ref.serviceId===serviceIdFor(provider) && !!ref.nativeSessionId;
   const secured=(base:PlatformPort):PlatformPort=>new Proxy(base, {get(target,key) {
+    if (isHostedContinuity(base)) {
+      const check = (ref: Session['native']) => {
+        const session = pinned.get(nativeRefKey(ref));
+        if (!namespace(ref, target.provider) || !session || !trusted(session)) throw contractError('unauthorized', 'hosted session scope unavailable');
+      };
+      if (key === 'setHostedObservationHandler' && target.setHostedObservationHandler) {
+        return (handler: Parameters<NonNullable<PlatformPort['setHostedObservationHandler']>>[0]) =>
+          target.setHostedObservationHandler?.(handler && (async (observation, event) => {
+            if (!pinned.has(nativeRefKey(observation.ref))) return;
+            check(observation.ref);
+            await handler(observation.type === 'session' ? {...observation,session:privateTitle(observation.session)} : observation, event);
+          }));
+      }
+      if (key === 'hostedInstanceId' && target.hostedInstanceId) return (ref: Session['native']) => {
+        const session = pinned.get(nativeRefKey(ref));
+        return namespace(ref, target.provider) && session && trusted(session) ? target.hostedInstanceId?.(ref) : undefined;
+      };
+      if (['probe', 'attachHosted', 'commitAck', 'readHostedInputReceipt', 'readHostedReceipt'].includes(String(key))) {
+        const call: unknown = Reflect.get(target, key);
+        if (typeof call === 'function') return (ref: Session['native'], ...args: unknown[]) => {
+          check(ref);
+          return Reflect.apply(call, target, [ref, ...args]);
+        };
+      }
+    }
     if (key==='hasActiveNativeSession') return (ref: Session['native']) => {
       const session = pinned.get(nativeRefKey(ref));
       return namespace(ref,target.provider) && !!session && trusted(session) && target.hasActiveNativeSession?.(ref) === true;
@@ -1344,19 +1521,40 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
   const isMissingReadonlyProject = (s: Session): boolean => s.status === 'read_only' && s.control.input !== 'available' && !existsSync(s.project);
   const privateTitle=(session:Session):Session=>(!showAutoTitles && activeRuntime?.channel.isAutoPrivateTitle(session.native)) ? {...session,title:`${providerTitlePrefix(session.native.provider)} 会话 · ${payloadDigest(session.native).slice(0,8)}`} : session;
   class ScopedPort extends EnrichedPort {
+    constructor(private readonly source: PlatformPort) {
+      super(secured(source), catalog, registry, () => { enrichmentError = true; });
+    }
     override seedConnectionGeneration(minimum:number):void { super.seedConnectionGeneration(minimum); }
     override seedControlGeneration(ref:Session['native'],minimum:number):void { if(!namespace(ref,this.provider)) throw contractError('invalid_request','provider namespace mismatch'); super.seedControlGeneration(ref,minimum); }
     override async list(cursor:string|null,limit:number) { const page=await super.list(cursor,limit); const items=page.items.filter(s=>{if(!namespace(s.native,this.provider)) {enrichmentError=true;return false;} if(!trusted(s)) return false; if(!pin(s)) {enrichmentError=true;return false;} configure(s); discovered.add(`session_${payloadDigest(s.native)}`); return true;}).map(privateTitle); return {...page,items}; }
     override async discoverNewer(watermark:number,cursor:string|null,limit:number) {const page=await super.discoverNewer(watermark,cursor,limit);const items=page.items.filter(s=>{if(!namespace(s.native,this.provider)) {enrichmentError=true;return false;}if(!trusted(s))return false;if(!pin(s)){enrichmentError=true;return false;}configure(s);discovered.add(`session_${payloadDigest(s.native)}`);return true;}).map(privateTitle);return {...page,items};}
     override async discoverRunning(cursor:string|null,limit:number) { const page=await super.discoverRunning(cursor,limit); const items=page.items.filter(s=>{if(!namespace(s.native,this.provider)) {enrichmentError=true;return false;} if(!trusted(s)) return false; if(!pin(s)) {enrichmentError=true;return false;} configure(s); discovered.add(`session_${payloadDigest(s.native)}`); return true;}).map(privateTitle); return {...page,items}; }
-    override async read(ref:Session['native']) { if(!namespace(ref,this.provider))throw contractError('invalid_request','provider namespace mismatch');const result=(!showAutoTitles && activeRuntime?.channel.isAutoPrivateTitle(ref)) ? (ref.provider==='claude' ? await readOldClaude(bases.find(p=>p.provider==='claude')!,ref) : ref.provider==='codex' ? await readOldCodex(bases.find(p=>p.provider==='codex')!,ref) : await readOldAgy(bases.find(p=>p.provider==='agy')!,ref)) : await super.read(ref); if(payloadDigest(result.session.native)!==payloadDigest(ref) || !pin(result.session)) throw contractError('invalid_request','provider session metadata mismatch'); configure(result.session); return {...result,session:privateTitle(result.session)}; }
+    override async read(ref: Session['native']) {
+      if (!namespace(ref, this.provider)) throw contractError('invalid_request', 'provider namespace mismatch');
+      const existing = pinned.get(nativeRefKey(ref));
+      let result;
+      if (this.hostedContinuity && existing && trusted(existing)) {
+        result = await this.source.read(ref);
+      } else if (!showAutoTitles && activeRuntime?.channel.isAutoPrivateTitle(ref)) {
+        const base = bases.find(port => port.provider === ref.provider)!;
+        result = await (ref.provider === 'claude' ? readOldClaude(base, ref) :
+          ref.provider === 'codex' ? readOldCodex(base, ref) : readOldAgy(base, ref));
+      } else {
+        result = await super.read(ref);
+      }
+      if (payloadDigest(result.session.native) !== payloadDigest(ref) || !pin(result.session)) {
+        throw contractError('invalid_request', 'provider session metadata mismatch');
+      }
+      configure(result.session);
+      return { ...result, session: privateTitle(result.session) };
+    }
     override async inspectTurnResidual(ref:Session['native'],turnId:string) {const pinnedSession=pinned.get(nativeRefKey(ref));if(!namespace(ref,this.provider) || !pinnedSession || !trusted(pinnedSession)) throw contractError('unauthorized','provider session scope unavailable');return super.inspectTurnResidual(ref,turnId);}
-    override async create(cwd:string,model:string|null) {
+    override async create(cwd:string,model:string|null,operationId?:string) {
       let project:string; try { project=realpathSync(cwd); } catch {throw contractError('invalid_request','untrusted project');}
       const allowedCreate=this.provider==='agy' ? agyEnabled && bases.some(x=>x.provider==='agy') : sources.some(x=>x.provider===this.provider && x.hostId===config.hostId && x.serviceId===serviceIdFor(this.provider));
       if(!allowedCreate || !projects.some(root=>inside(project,root))) throw contractError('invalid_request','untrusted project');
       const effectiveModel = this.provider === 'agy' && model === null && config.agy?.defaultModel ? config.agy.defaultModel : model;
-      const ack=await super.create(cwd,effectiveModel); const s=ack.createdSession;
+      const ack=await super.create(cwd,effectiveModel,operationId); const s=ack.createdSession;
       // A native call has occurred: any inconsistent or unverifiable result has unknown outcome.
       if(ack.status!=='submitted' || !ack.nativeReference || !s || !namespace(s.native,this.provider) || s.native.nativeSessionId!==ack.nativeReference || !trusted(s)) {if(s?.native) discardRef(s.native);throw contractError('outcome_unknown','provider create metadata mismatch');}
       let returnedProject:string; try {returnedProject=realpathSync(s.project);} catch {throw contractError('outcome_unknown','provider project unavailable');}
@@ -1373,7 +1571,7 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
       return ack;
     }
   }
-  const ports=bases.map(base=>new ScopedPort(secured(base),catalog,registry,()=>{enrichmentError=true;}));
+  const ports=bases.map(base=>new ScopedPort(base));
   const stateLock=new DatabaseSync(`${canonicalPath(config.artifactStatePath)}.runtime-lock`); try {stateLock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');} catch {stateLock.close(); await Promise.all(ports.map(p=>p.close())); throw new Error('artifact state already active');}
   let proofPending:Promise<unknown>|undefined;
   const proofClaude=async(item:Session):Promise<boolean>=>{if(proofPending) throw new Error('source proof pending');const p=catalog.isClaudeCliMain(item.native,item.project);proofPending=p;void p.finally(()=>{if(proofPending===p)proofPending=undefined;}).catch(()=>{});let timer:ReturnType<typeof setTimeout>|undefined;try{return await Promise.race([p,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('source proof timed out')),2000);})]);}finally{if(timer)clearTimeout(timer);}};
@@ -1681,17 +1879,24 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
   const distinctCheck = [config.coreDb,config.channelDb,config.artifactStatePath,...(agyEnabled && config.agy?.quotaCachePath ? [config.agy.quotaCachePath] : []),...(config.watchHub?.enabled ? [resolveWatchHubDbPath(config)] : []),...(config.pendingHub?.enabled ? [resolvePendingHubDbPath(config)] : []),...(config.decisionSync?.enabled ? [resolveDecisionSyncDbPath(config)] : []),...(config.usageHub?.enabled ? [resolveUsageHubDbPath(config)] : [])].filter((x):x is string=>!!x);
   if (!sdkDb || !isAbsolute(sdkDb) || distinctCheck.some(x=>canonicalPath(x)===canonicalPath(sdkDb))) throw new Error('distinct SDK database required');
   const approvalPolicy = runtimeApprovalScope(config);
+  const host = config.sessionHost;
+  const hostStateDir = host?.stateDir ?? dirname(resolve(config.coreDb));
+  const claudeStateRegistryPath = host?.enabled === true ? join(hostStateDir, 'session-host', 'registry.sqlite') : undefined;
   const transport=new CodexTransport(config.codexEndpoint);
-  const claude=new ClaudeAdapter(config.hostId,config.claudeServiceId,config.claudeStateDir,undefined,undefined,{approvalPolicy});
+  const claude=new ClaudeAdapter(config.hostId,config.claudeServiceId,config.claudeStateDir,undefined,undefined,{
+    approvalPolicy, ...(claudeStateRegistryPath ? { claudeStateRegistryPath } : {}),
+  });
   const codex=new CodexAdapter(transport,config.hostId,config.codexServiceId,{approvalPolicy,proveSharedFilesystem:codexFilesystemProof(config.codexEndpoint,config.approvalPolicy?.codexSharedFilesystem,config.catalogSources)});
   let agyCatalog:AgyCatalog|undefined, agyTransport:AgyAcpTransport|undefined, agyQuota:AgyQuotaClient|undefined, agyAdapter:AgyAdapter|undefined;
+  let agyBootstrap: Record<string, unknown> | undefined;
   if (agyEnabled) {
-    agyCatalog = new AgyCatalog({
+    const catalogOptions = {
       ...(config.agy!.summariesDbPath !== undefined ? { dbPath: config.agy!.summariesDbPath } : {}),
       ...(config.agy!.brainDir !== undefined ? { brainDir: config.agy!.brainDir } : {}),
       ...(config.allowedProjectRoots !== undefined ? { allowedProjectRoots: config.allowedProjectRoots } : {}),
       ...(config.outputRoots !== undefined ? { outputRoots: config.outputRoots } : {}),
-    });
+    };
+    agyCatalog = new AgyCatalog(catalogOptions);
     const agyTransportOptions = {
       ...(config.agy!.binPath !== undefined ? { agyBin: config.agy!.binPath } : {}),
       ...(config.agy!.geminiDir !== undefined ? { geminiDir: config.agy!.geminiDir } : {}),
@@ -1703,10 +1908,11 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
       ...(config.agy!.extraArgs !== undefined ? { extraArgs: config.agy!.extraArgs } : {}),
     } as ConstructorParameters<typeof AgyAcpTransport>[0];
     agyTransport = new AgyAcpTransport(agyTransportOptions);
-    agyQuota = new AgyQuotaClient({
+    const quotaOptions = {
       ...(config.agy!.binPath !== undefined ? { agyBin: config.agy!.binPath } : {}),
       ...(config.agy!.quotaCachePath !== undefined ? { cachePath: config.agy!.quotaCachePath } : {}),
-    });
+    };
+    agyQuota = new AgyQuotaClient(quotaOptions);
     const agyWriteRoots = [...new Set([...(approvalPolicy.writeRoots ?? []), ...(config.agy!.extraWriteRoots ?? [])])];
     const agyApprovalPolicy = {
       ...approvalPolicy,
@@ -1715,11 +1921,32 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
       ...(config.agy!.brainDir !== undefined ? { brainDir: config.agy!.brainDir } : {}),
     };
     agyAdapter = new AgyAdapter(agyTransport, agyCatalog, config.hostId, config.agy!.serviceId, agyQuota, { approvalPolicy: agyApprovalPolicy });
+    agyBootstrap = { approvalPolicy: agyApprovalPolicy, catalog: catalogOptions, quota: quotaOptions,
+      transport: { ...agyTransportOptions, sandbox: config.agy!.sandbox ?? true } };
+  }
+  let bases: PlatformPort[] = agyAdapter ? [claude, codex, agyAdapter] : [claude, codex];
+  if (host?.enabled === true) {
+    const stateDir = hostStateDir;
+    const registry = new SessionHostRegistry(stateDir);
+    try {
+      const bridgeEpoch = registry.allocateBridgeEpoch();
+      const options = {
+        stateDir, bridgeEpoch, hostId: config.hostId,
+        runtimeDir: host.runtimeDir ?? defaultRuntimeDir(), releaseDir: host.releaseDir ?? process.cwd(),
+        ...(host.allowDetachedFallback !== undefined ? { allowDetachedFallback: host.allowDetachedFallback } : {}),
+      };
+      bases = bases.map(local => {
+        const serviceId = runtimeServiceId(config, local.provider)!;
+        const bootstrap = local.provider === 'claude'
+          ? { approvalPolicy, claudeStateDir: config.claudeStateDir, registryPath: registry.path }
+          : local.provider === 'codex' ? { approvalPolicy, codexEndpoint: config.codexEndpoint } : agyBootstrap!;
+        return createHostedBridgePort({ ...options, local, serviceId, config: bootstrap });
+      });
+    } finally { registry.close(); }
   }
   const taskTopicEnabled = config.taskTopic?.enabled === true;
   const usageDestinations = config.usageHub?.enabled ? new Set([config.usageHub.destination.trim()]) : new Set<string>();
   const port=new FeishuSdkPort(credentials,sdkDb,new Set(config.allowedDestinations),config.ownerOpenId,taskTopicEnabled,taskTopicEnabled,usageDestinations); let runtime:UnifiedRuntime;
-  const bases:PlatformPort[] = agyAdapter ? [claude,codex,agyAdapter] : [claude,codex];
   try {runtime=await createIntegratedRuntime(config,port,bases);} catch(error) {port.close();transport.close();await agyTransport?.close().catch(()=>{});throw error;}
   const overlayConn = (row:Awaited<ReturnType<UnifiedCore['health']>>[number], h:ReturnType<CodexTransport['health']> | ReturnType<AgyAcpTransport['health']>) => ({
     ...row,
@@ -1729,11 +1956,11 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
     updatedAt:row.lastObservedAt ?? null,
   });
   transport.onHealth=(status,reason)=>{try {runtime.channel.recordHealth('codex_connection',status,reason);} catch {}};
-  if (agyTransport) agyTransport.onHealth=(status,reason)=>{try {runtime.channel.recordHealth('agy_connection',status,reason);} catch {}};
+  if (agyTransport && !host?.enabled) agyTransport.onHealth=(status,reason)=>{try {runtime.channel.recordHealth('agy_connection',status,reason);} catch {}};
   const priorHealth=runtime.core.health.bind(runtime.core);
   runtime.core.health=async()=>{
     const h=transport.health();
-    const ah=agyTransport?.health();
+    const ah=host?.enabled ? undefined : agyTransport?.health();
     return (await priorHealth()).map(row=>row.component==='codex_connection'?overlayConn(row,h):(ah && row.component==='agy_connection')?overlayConn(row,ah):row);
   };
   let testLane:TestLaneRuntime|undefined;try{if(config.testLane) testLane=new TestLaneRuntime(port,config.testLane.stateDir,config.ownerOpenId,config.intervalMs,[config.coreDb,config.channelDb,config.artifactStatePath!,sdkDb],config.testLane.nativeClaude===true,undefined,config.testLane.nativeTTLMinutes??30,config.testLane.nativeCodex===true);}catch(error){await runtime.close();port.close();transport.close();await agyTransport?.close().catch(()=>{});throw error;}
@@ -1741,18 +1968,84 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
     transport: agyTransport,
     ...(agyQuota ? { refreshQuota: async () => { try { const snapshot = await agyQuota.query(); const qh = agyQuota.health(); runtime.channel.recordHealth('agy_quota', qh.status, qh.reason); runtime.reportQuotaSnapshot('agy', snapshot); } catch {} } } : {}),
   } : undefined;
-  return {...liveRuntimeLifecycle(runtime,transport,port,testLane,agyLifecycle),testLane};
+  return {...liveRuntimeLifecycle(runtime,transport,port,testLane,agyLifecycle,host?.enabled === true),testLane};
 }
 /** Shutdown can race either network startup await; no continuation may start polling after close. */
-export function liveRuntimeLifecycle<T extends Pick<UnifiedRuntime,'handleTrusted'|'captureResourceScope'|'startPolling'|'close'> & Partial<Pick<UnifiedRuntime,'restoreBindings'|'restoreProviderAfterReconnect'|'setProviderReady'|'recordProviderConnection'|'prepareForShutdown'>>>(runtime:T, transport:Pick<CodexTransport,'connect'|'close'> & Partial<Pick<CodexTransport,'onDisconnect'|'connected'>>, port:Pick<FeishuSdkPort,'start'|'stopReceiving'|'close'> & Partial<Pick<FeishuSdkPort,'drainTestCreates'>>, testLane?:Pick<TestLaneRuntime,'startPolling'|'startOperator'|'close'>, agy?:{transport:Pick<AgyAcpTransport,'connect'|'close'> & Partial<Pick<AgyAcpTransport,'onDisconnect'|'connected'>>;refreshQuota?:()=>Promise<void>}) {
+export function liveRuntimeLifecycle<T extends Pick<UnifiedRuntime,'handleTrusted'|'captureResourceScope'|'startPolling'|'close'> & Partial<Pick<UnifiedRuntime,'restoreBindings'|'restoreProviderAfterReconnect'|'setProviderReady'|'recordProviderConnection'|'prepareForShutdown'>>>(runtime:T, transport:Pick<CodexTransport,'connect'|'close'> & Partial<Pick<CodexTransport,'onDisconnect'|'connected'>>, port:Pick<FeishuSdkPort,'start'|'stopReceiving'|'close'> & Partial<Pick<FeishuSdkPort,'drainTestCreates'>>, testLane?:Pick<TestLaneRuntime,'startPolling'|'startOperator'|'close'>, agy?:{transport:Pick<AgyAcpTransport,'connect'|'close'> & Partial<Pick<AgyAcpTransport,'onDisconnect'|'connected'>>;refreshQuota?:()=>Promise<void>}, hosted = false) {
   let closing=false, started=false, closePromise:Promise<void>|undefined, timer:ReturnType<typeof setTimeout>|undefined, connecting=false, attempt=0; const previousDisconnect=transport.onDisconnect;
+  let startupWait: AbortController | undefined;
   let agyTimer:ReturnType<typeof setTimeout>|undefined, agyConnecting=false, agyAttempt=0; const previousAgyDisconnect=agy?.transport.onDisconnect;
   const schedule=()=>{if(closing || timer || connecting) return;const delay=Math.min(30000,1000*2**Math.min(attempt,5));timer=setTimeout(()=>{timer=undefined;void connect();},delay);timer.unref?.();};
-  const connect=async()=>{if(closing || connecting) return;connecting=true;try {await transport.connect();if(closing){transport.close();return;}if(transport.connected===false) throw new Error('connection closed');attempt=0;runtime.setProviderReady?.('codex',true);runtime.recordProviderConnection?.('codex',true);try {await runtime.restoreProviderAfterReconnect?.('codex');} catch {}} catch {if(!closing) {runtime.recordProviderConnection?.('codex',false);attempt=Math.min(attempt+1,5);}} finally {connecting=false;if(!closing && attempt>0) schedule();}};
-  if('onDisconnect' in transport) transport.onDisconnect=(generation:number)=>{try {previousDisconnect?.(generation);} catch {} if(!closing){runtime.setProviderReady?.('codex',false);attempt=Math.max(attempt,1);schedule();}};
+  const connect=async()=>{if(closing || connecting) return;connecting=true;try {await transport.connect();if(closing){transport.close();return;}if(transport.connected===false) throw new Error('connection closed');attempt=0;if(!hosted) runtime.setProviderReady?.('codex',true);runtime.recordProviderConnection?.('codex',true);try {await runtime.restoreProviderAfterReconnect?.('codex');} catch {}} catch {if(!closing) {runtime.recordProviderConnection?.('codex',false);attempt=Math.min(attempt+1,5);}} finally {connecting=false;if(!closing && attempt>0) schedule();}};
+  if('onDisconnect' in transport) transport.onDisconnect=(generation:number)=>{try {previousDisconnect?.(generation);} catch {} if(!closing){if(!hosted) runtime.setProviderReady?.('codex',false);attempt=Math.max(attempt,1);schedule();}};
   const scheduleAgy=()=>{if(!agy || closing || agyTimer || agyConnecting) return;const delay=Math.min(30000,1000*2**Math.min(agyAttempt,5));agyTimer=setTimeout(()=>{agyTimer=undefined;void connectAgy();},delay);agyTimer.unref?.();};
   const connectAgy=async()=>{if(!agy || closing || agyConnecting) return;agyConnecting=true;try {await agy.transport.connect();if(closing){await agy.transport.close().catch(()=>{});return;}if(agy.transport.connected===false) throw new Error('connection closed');agyAttempt=0;runtime.setProviderReady?.('agy',true);runtime.recordProviderConnection?.('agy',true);try {await runtime.restoreProviderAfterReconnect?.('agy');} catch {} if(!closing) void agy.refreshQuota?.().catch(()=>{});} catch {if(!closing) {runtime.recordProviderConnection?.('agy',false);agyAttempt=Math.min(agyAttempt+1,5);}} finally {agyConnecting=false;if(!closing && agyAttempt>0) scheduleAgy();}};
-  if(agy && 'onDisconnect' in agy.transport) agy.transport.onDisconnect=(generation:number,reason:string)=>{try {previousAgyDisconnect?.(generation,reason);} catch {} if(!closing){runtime.setProviderReady?.('agy',false);agyAttempt=Math.max(agyAttempt,1);scheduleAgy();}};
+  if(agy && !hosted && 'onDisconnect' in agy.transport) agy.transport.onDisconnect=(generation:number,reason:string)=>{try {previousAgyDisconnect?.(generation,reason);} catch {} if(!closing){runtime.setProviderReady?.('agy',false);agyAttempt=Math.max(agyAttempt,1);scheduleAgy();}};
   const closeTransports=()=>Promise.allSettled([Promise.resolve().then(()=>transport.close()),...(agy?[agy.transport.close()]:[])]);
-  return {runtime,async start(){if(closing || started) throw new Error('runtime closing or started');started=true;runtime.setProviderReady?.('codex',false);if(agy) runtime.setProviderReady?.('agy',false);try {await port.start((e,a)=>runtime.handleTrusted(e,a),e=>runtime.captureResourceScope(e));if(closing){port.stopReceiving();throw new Error('runtime closing');}runtime.startPolling();try {if(testLane){await testLane.startOperator();if(closing)throw new Error('closing');testLane.startPolling();}} catch {void testLane?.close();}if(closing)throw new Error('runtime closing');void connect();if(agy) void connectAgy();} catch(error) {await closeTransports();throw error;}},close(){if(closePromise)return closePromise;closing=true;runtime.prepareForShutdown?.();if(timer)clearTimeout(timer);if(agyTimer)clearTimeout(agyTimer);closePromise=Promise.resolve().then(async()=>{try {try {port.stopReceiving();} finally {await closeTransports();}} finally {try {const results=await Promise.allSettled([runtime.close(),testLane?.close()]);const failed=results.find((r):r is PromiseRejectedResult=>r.status==='rejected');if(failed)throw failed.reason;} finally {try {await port.drainTestCreates?.();await closeTransports();} finally {port.close();}}}});return closePromise;}};
+  return {
+    runtime,
+    async start() {
+      if (closing || started) throw new Error('runtime closing or started');
+      started = true;
+      if (!hosted) runtime.setProviderReady?.('codex', false);
+      if (agy && !hosted) runtime.setProviderReady?.('agy', false);
+      try {
+        if (runtime.restoreBindings) {
+          startupWait = new AbortController();
+          try {
+            await Promise.race([runtime.restoreBindings().catch(() => {}), delay(2_500, undefined, { signal: startupWait.signal })]);
+          } finally {
+            startupWait.abort();
+            startupWait = undefined;
+          }
+        }
+        if (closing) throw new Error('runtime closing');
+        await port.start((e, a) => runtime.handleTrusted(e, a), e => runtime.captureResourceScope(e));
+        if (closing) { port.stopReceiving(); throw new Error('runtime closing'); }
+        runtime.startPolling();
+        try {
+          if (testLane) {
+            await testLane.startOperator();
+            if (closing) throw new Error('runtime closing');
+            testLane.startPolling();
+          }
+        } catch { void testLane?.close(); }
+        if (closing) throw new Error('runtime closing');
+        // Hosted Codex uses this connection for local discovery only.
+        void connect();
+        if (hosted) void agy?.refreshQuota?.().catch(() => {});
+        else if (agy) void connectAgy();
+      } catch (error) {
+        await closeTransports();
+        throw error;
+      }
+    },
+    close() {
+      if (closePromise) return closePromise;
+      closing = true;
+      startupWait?.abort();
+      if (timer) clearTimeout(timer);
+      if (agyTimer) clearTimeout(agyTimer);
+      runtime.prepareForShutdown?.();
+      closePromise = Promise.resolve().then(async () => {
+        port.stopReceiving({ keepOutbound: true });
+        const lane = testLane?.close();
+        let cleanup: Promise<unknown> | undefined;
+        const afterDetach = () => cleanup ??= Promise.allSettled([lane, closeTransports(), port.drainTestCreates?.()]);
+        let sdkClosed = false;
+        const closeSdk = () => {
+          if (sdkClosed) return;
+          sdkClosed = true;
+          port.close();
+        };
+        try { await runtime.close({ afterDetach, closeSdk, intakeStopped: true }); }
+        finally {
+          if (!sdkClosed) {
+            try { await afterDetach(); } finally { closeSdk(); }
+          }
+        }
+      });
+      return closePromise;
+    },
+  };
 }

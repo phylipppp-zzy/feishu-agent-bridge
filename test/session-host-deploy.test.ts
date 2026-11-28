@@ -3,8 +3,8 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
-  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
+  rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -20,7 +20,12 @@ const hostEntry = 'dist/src/unified/session-host/host-main.js';
 
 function tempDir(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'fsh-deploy-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    for (const entry of readdirSync(dir, { withFileTypes: true, recursive: true })) {
+      if (entry.isDirectory()) chmodSync(join(entry.parentPath, entry.name), 0o700);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -230,7 +235,7 @@ test('GC uses proc paths and all registry pins, and fails closed on broken evide
 
   const result = await python('-c', loadDeploy + `
 from unittest.mock import patch
-import sqlite3, subprocess
+import shutil, sqlite3, subprocess
 current, registry, mock_running, active_unit, old = map(Path, sys.argv[2:])
 proc = root / 'mock-proc' / '123'
 proc.mkdir(parents=True)
@@ -264,7 +269,20 @@ with patch.object(subprocess, 'run', systemctl):
         writer.rollback()
     with patch.dict(scope, running_releases=lambda: real_scan(root / 'missing-proc')):
         blocked(registry)
-    prune(current, '', 0, registry)
+    def check_unlocked():
+        with sqlite3.connect(registry, timeout=0) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+    real_rmtree = shutil.rmtree
+    def remove_unlocked(path):
+        check_unlocked()
+        assert '.gc-trash' in path.parts
+        real_rmtree(path)
+    (old / 'read-only').mkdir()
+    (old / 'read-only' / 'file').write_text('fixture')
+    (old / 'read-only').chmod(0o555)
+    old.chmod(0o555)
+    with patch.object(shutil, 'rmtree', remove_unlocked):
+        prune(current, '', 0, registry)
 `, root, current, registryPath, mockRunning, fromUnit, old);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /not a database/);
@@ -331,11 +349,14 @@ sys.exit(scope['main'](sys.argv[3:]))
   };
 
   const first = await publish('--seamless');
-  assert.equal(statSync(dependency).ino, statSync(join(first.release, 'node_modules/fixture/index.js')).ino);
+  const staged = join(first.release, 'node_modules/fixture/index.js');
+  assert.notEqual(statSync(dependency).ino, statSync(staged).ino);
+  assert.equal(statSync(staged).mode & 0o222, 0);
+  assert.equal(statSync(dirname(staged)).mode & 0o777, 0o555);
   registry.pinRelease('previous-sdk', registry.reserveKeyForRef(ref), first.release, 'session-host');
   writeFileSync(packageLock, '{"lockfileVersion":3}\n');
-  writeFileSync(dependency + '.new', 'sdk-v2\n');
-  renameSync(dependency + '.new', dependency);
+  writeFileSync(dependency, 'sdk-v2\n');
+  assert.equal(readFileSync(staged, 'utf8'), 'sdk-v1\n');
   const second = await publish('--force');
   const third = await publish('--force');
   assert.equal(third.deps, second.deps);
@@ -355,6 +376,14 @@ sys.exit(scope['main'](sys.argv[3:]))
   const preflight = () => python(join(fourth.release, 'preflight.py'), '--manifest-only');
   const valid = await preflight();
   assert.equal(valid.status, 0, valid.stderr);
+  const candidate = JSON.parse(readFileSync(config, 'utf8'));
+  const invalidConfig = join(root, 'invalid-config.json');
+  for (const sessionHost of [undefined, { enabled: false }, { enabled: true, runtimeDir: '/tmp/fsh' }]) {
+    writeFileSync(invalidConfig, JSON.stringify({ ...candidate, runtime: { ...candidate.runtime, sessionHost } }), { mode: 0o600 });
+    const invalid = await python(join(fourth.release, 'preflight.py'), '--manifest-only', '--config', invalidConfig);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /session host must be enabled/);
+  }
   const releaseHost = join(fourth.release, hostEntry);
   writeFileSync(releaseHost, 'tampered host entry\n');
   assert.equal((await preflight()).status, 1);
@@ -376,10 +405,42 @@ sys.exit(scope['main'](sys.argv[3:]))
   const priorUnit = readFileSync(unit, 'utf8');
   const priorConfig = readFileSync(config, 'utf8');
   assert.ok(priorUnit.includes(`ExecStartPre=/usr/bin/python3 ${fourth.release}/preflight.py\n`));
+  assert.match(priorUnit, /^TimeoutStopSec=40$/m);
+  const beforeAbort = readdirSync(join(root, 'releases')).sort();
+  const lateAbort = await python('-c', loadDeploy + `
+scope['REPO'] = Path(sys.argv[2])
+checks = iter([False, True])
+scope['active_work_blocked'] = lambda _args: next(checks)
+sys.exit(scope['main'](['--skip-guard', '--seamless']))
+`, root, repo);
+  assert.equal(lateAbort.status, 2, lateAbort.stderr);
+  assert.deepEqual(readdirSync(join(root, 'releases')).sort(), beforeAbort);
+  assert.equal(readFileSync(unit, 'utf8'), priorUnit);
+  assert.equal(readFileSync(config, 'utf8'), priorConfig);
   rmSync(host);
   const missing = await deploy('--force');
   assert.equal(missing.status, 1, missing.stderr);
   assert.match(missing.stderr, /session host entry point missing from dist manifest/);
   assert.equal(readFileSync(unit, 'utf8'), priorUnit);
   assert.equal(readFileSync(config, 'utf8'), priorConfig);
+});
+
+test('session-host GC fails closed when the production user bus is unavailable', async t => {
+  const root = tempDir(t);
+  const result = await python('-c', loadDeploy + `
+import subprocess
+from unittest.mock import patch
+def unavailable(command, **kwargs):
+    return subprocess.CompletedProcess(command, 1, '', 'Failed to connect to bus: No medium found')
+with patch.object(subprocess, 'run', unavailable):
+    assert scope['systemd_host_releases']() == set()
+    scope['RELEASES_ROOT'] = scope['PRODUCTION_RELEASES_ROOT']
+    try:
+        scope['systemd_host_releases']()
+    except RuntimeError as error:
+        assert 'Cannot list systemd session hosts' in str(error)
+    else:
+        raise AssertionError('production GC accepted unavailable bus')
+`, root);
+  assert.equal(result.status, 0, result.stderr);
 });

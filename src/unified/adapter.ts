@@ -70,7 +70,7 @@ export interface UnifiedService {
  * queues, event ordering/snapshots and notification subscriptions. RPC completion
  * is an acknowledgement, not a persisted Operation or interaction resolution.
  * Unsupported provider capabilities must reject with the stable unsupported error. */
-export type PlatformAcknowledgement = { status: 'submitted'; nativeReference: string | null; createdSession?: Session; connectionGeneration?: number; settingsApplied?: true }; 
+export type PlatformAcknowledgement = { status: 'submitted'; nativeReference: string | null; createdSession?: Session; connectionGeneration?: number; settingsApplied?: true; mergedOperationIds?: readonly string[] };
 /** Each observation carries its native ref for core's durable ID mapping.
  * Object sessionId must be the ref nativeSessionId or the corresponding unified sessionId; core validates it before mapping.
  * Provider message revision may use a stable native item ID and native event sequence;
@@ -85,16 +85,27 @@ export type PlatformObservation =
 /** Core holds the session dispatch lock through provider submission. Provider calls
  * assertCurrent immediately before the SDK/socket write; throw aborts submission.
  * External native clients are outside this lock and still require native arbitration. */
-export interface DispatchGuard { operationId?: string; expectedControlGeneration: number; expectedConnectionGeneration: number | null; assertCurrent(): void }
+export interface DispatchGuard { operationId?: string; mergedOperationIds?: readonly string[]; expectedControlGeneration: number; expectedConnectionGeneration: number | null; assertCurrent(): void }
 export type PlatformInputBlock = {type:'text'; text:string} | {type:'artifact'; artifactId:string; contentVersion:string; name:string; mediaType:string; content:Uint8Array};
 export interface PlatformPort {
   readonly provider: Provider;
+  probe?(ref: NativeSessionRef): Promise<import('./session-host/hosted-port.js').HostedContinuityProbe>;
+  attachHosted?(ref: NativeSessionRef, cursor: import('./session-host/hosted-port.js').HostCursor | null): Promise<import('./session-host/hosted-port.js').HostedAttachment>;
+  /** The barrier ACK also releases buffered observations. */
+  commitAck?(ref: NativeSessionRef, seq: number): Promise<void>;
+  detachHosted?(ref: NativeSessionRef): Promise<void>;
+  setHostedGenerationOffset?(ref: NativeSessionRef, offset: { connection: number; control: number } | null): void;
+  readHostedInputReceipt?(ref: NativeSessionRef, instanceId: string, operationId: string): string | null;
+  readHostedReceipt?(ref: NativeSessionRef, instanceId: string, operationId: string): import('./session-host/journal.js').StoredOperation | undefined;
+  setHostedObservationHandler?(handler: import('./session-host/hosted-port.js').HostedObservationHandler | undefined): void;
+  setHostedDisconnectHandler?(handler: ((ref: NativeSessionRef) => void) | undefined): void;
+  hostedInstanceId?(ref: NativeSessionRef): string | undefined;
   /** Whether persisted control needs to be re-established with this adapter. */
   requiresControlRecovery?(ref: NativeSessionRef): boolean;
   candidateGeneration?():number|null;
   listCandidateIds?(cursor:string|null,limit:number):Promise<{items:string[];nextCursor:string|null;partial?:boolean}>;
   readCandidateMetadata?(id:string):Promise<CandidateMetadata>;
-  close?(): Promise<void>;
+  close?(options?: { detachOnly?: boolean }): Promise<void>;
   seedConnectionGeneration?(minimum: number): void;
   seedControlGeneration?(ref: NativeSessionRef, minimum: number): void;
   /** A live provider connection holds this exact ref, even when native listing omits it. */
@@ -106,7 +117,7 @@ export interface PlatformPort {
   discoverNewer?(watermark:number,cursor:string|null,limit:number):Promise<Page<Session>>;
   read(ref: NativeSessionRef): Promise<SessionSnapshot>;
   resume(ref: NativeSessionRef): Promise<PlatformAcknowledgement>;
-  create(cwd: string, model: string | null): Promise<PlatformAcknowledgement>;
+  create(cwd: string, model: string | null, operationId?: string): Promise<PlatformAcknowledgement>;
   /** For input, nativeReference must be the resulting turn ID, or null if not provable. */
   input(ref: NativeSessionRef, mode: 'new' | 'steer', blocks: PlatformInputBlock[], guard: DispatchGuard, turnId?: string): Promise<PlatformAcknowledgement>;
   interrupt(ref: NativeSessionRef, turnId: string, guard: DispatchGuard): Promise<PlatformAcknowledgement>;
@@ -126,3 +137,8 @@ export interface PlatformPort {
 }
 /** Compatibility name for the provider port, not the core service. */
 export type AgentAdapter = PlatformPort;
+
+/** Hosted providers opt in to the restart protocol alongside the ordinary port. */
+export interface HostedContinuityPort extends PlatformPort {
+  readonly hostedContinuity?: boolean;
+}

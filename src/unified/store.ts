@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { answerDigest, questionDeclineAction, canTransitionOperation, payloadDigest, SCHEMA_VERSION, validateResolution, validateWriteContext, type Event, type EventSubscription, type Artifact, type Turn, type Interaction, type Message, type NativeResult, type Operation, type OperationStatus, type ResolveInteraction, type ResponseEvidence, type Session, type SessionSnapshot, type Snapshot, type WriteContext } from './contracts.js';
 import { contractError, type ContractError, type ErrorCode } from './errors.js';
-import type { PendingInteractionCandidate, StopResult } from './adapter.js';
+import type { PendingInteractionCandidate, PlatformAcknowledgement, PlatformObservation, StopResult } from './adapter.js';
+import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
+import type { HostedGenerationOffset } from './hosted-restore.js';
 import { reconcilePersistedAgyHistory } from './agy/transcript-reconciliation.js';
 
 export class StoreError extends Error {
@@ -46,6 +48,7 @@ export class UnifiedStore {
   private readonly turnProgress: TurnProgressStore;
   private readonly streamingEventIds = new Map<string, string>();
   private migrationLocked=false;
+  private transactionDepth = 0;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     // Per-connection timeout permits concurrent open without changing database contents.
@@ -61,6 +64,8 @@ export class UnifiedStore {
       CREATE TABLE IF NOT EXISTS recovery_quarantine(session_id TEXT PRIMARY KEY, reason TEXT NOT NULL, connection_generation INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, value TEXT NOT NULL, revision INTEGER NOT NULL, control_generation INTEGER NOT NULL, event_seq INTEGER NOT NULL DEFAULT 0, event_floor INTEGER NOT NULL DEFAULT 0, connection_generation INTEGER NOT NULL DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS sessions_native_unique ON sessions(json_extract(value,'$.native.provider'),json_extract(value,'$.native.hostId'),json_extract(value,'$.native.serviceId'),json_extract(value,'$.native.nativeSessionId'));
+      CREATE TABLE IF NOT EXISTS hosted_cursors (session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, last_seq INTEGER NOT NULL, release_dir TEXT, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS hosted_generation_offsets (session_id TEXT PRIMARY KEY, connection_offset INTEGER NOT NULL, control_offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS session_settings(session_id TEXT PRIMARY KEY REFERENCES sessions(id), value TEXT NOT NULL, revision INTEGER NOT NULL, operation_id TEXT NOT NULL REFERENCES operations(id));
       CREATE TABLE IF NOT EXISTS migration_receipts(migration_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS operation_turns(operation_id TEXT PRIMARY KEY REFERENCES operations(id), session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL, UNIQUE(session_id,turn_id));
@@ -100,7 +105,23 @@ export class UnifiedStore {
     this.turnProgress = new TurnProgressStore(this.db);
   }
   close(): void { this.db.close(); }
-  private transaction<T>(f: () => T): T { const nested=this.migrationLocked; this.db.exec(nested?'SAVEPOINT migration_op':'BEGIN IMMEDIATE'); try { const v=f(); this.db.exec(nested?'RELEASE migration_op':'COMMIT'); return v; } catch(e) { this.db.exec(nested?'ROLLBACK TO migration_op; RELEASE migration_op':'ROLLBACK'); throw e; } }
+  private transaction<T>(f: () => T): T {
+    const nested = this.migrationLocked || this.transactionDepth > 0;
+    const savepoint = `store_op_${this.transactionDepth}`;
+    this.db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+    this.transactionDepth++;
+    try {
+      const value = f();
+      this.db.exec(nested ? `RELEASE ${savepoint}` : 'COMMIT');
+      return value;
+    } catch (error) {
+      this.db.exec(nested ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : 'ROLLBACK');
+      this.streamingEventIds.clear();
+      throw error;
+    } finally {
+      this.transactionDepth--;
+    }
+  }
   private readTransaction<T>(f: () => T): T {
     const nested = this.migrationLocked;
     this.db.exec(nested ? 'SAVEPOINT migration_read' : 'BEGIN DEFERRED');
@@ -118,12 +139,13 @@ export class UnifiedStore {
   inspectMigrationSession(id:string,sessionId:string):'removable'|'retained'|'absent' { if(!this.migrationLocked) throw new Error('migration lock required'); this.db.exec('SAVEPOINT migration_inspect'); try {const result=this.rollbackMigrationSession(id); if(result==='retained' && !this.row('SELECT 1 AS present FROM sessions WHERE id=?',sessionId)) throw new Error('migration session missing despite receipt; manual review'); this.db.exec('ROLLBACK TO migration_inspect; RELEASE migration_inspect'); return result==='removed'?'removable':result==='absent' && this.row('SELECT 1 AS present FROM sessions WHERE id=?',sessionId)?'retained':result;} catch(e) {this.db.exec('ROLLBACK TO migration_inspect; RELEASE migration_inspect');throw e;} }
 
   private row(sql: string, ...args: (string | number)[]): Record<string, unknown> | undefined { return this.db.prepare(sql).get(...args) as Record<string, unknown> | undefined; }
-  private run(sql: string, ...args: (string | number)[]): void { this.db.prepare(sql).run(...args); }
+  private run(sql: string, ...args: (string | number | null)[]): void { this.db.prepare(sql).run(...args); }
   private session(id: string): Session { const r = this.row('SELECT value FROM sessions WHERE id=?', id); if (!r) return fail('invalid_request', 'unknown session'); return parse<Session>(r.value); }
   getSession(id: string): Session { return this.session(id); }
   findInteraction(id: string): Interaction | null { const row = this.row('SELECT value FROM interactions WHERE id=?', id); return row ? parse<Interaction>(row.value) : null; }
   getInteraction(id: string): Interaction { return this.findInteraction(id) ?? fail('invalid_request', 'unknown interaction'); }
   getOperation(id: string): Operation { const r = this.row('SELECT value FROM operations WHERE id=?', id); if (!r) return fail('invalid_request', 'unknown operation'); return parse<Operation>(r.value); }
+  hasOperation(id: string): boolean { return !!this.row('SELECT 1 FROM operations WHERE id=?', id); }
   /** Bootstrap a new normalized session. Existing IDs cannot be overwritten. */
   insertSession(session: Session): void { this.transaction(() => { if (this.findSession(session.native)) return fail('idempotency_conflict', 'native session already mapped'); this.run('INSERT INTO sessions(id,value,revision,control_generation) VALUES(?,?,?,?)', session.sessionId, JSON.stringify(session), session.revision, session.control.generation); }); }
   /** Each migration receipt is an immutable digest, checked against the live row on retry. */
@@ -200,6 +222,231 @@ export class UnifiedStore {
   }
   recoveryQuarantineCount():number { return Number(this.row('SELECT COUNT(*) AS count FROM recovery_quarantine')?.count ?? 0); }
   recoveryQuarantined(id:string):boolean { return !!this.row('SELECT session_id FROM recovery_quarantine WHERE session_id=?',id); }
+  getHostedCursor(sessionId: string): { instanceId: string; lastSeq: number; releaseDir: string | null } | null {
+    const row = this.row('SELECT instance_id,last_seq,release_dir FROM hosted_cursors WHERE session_id=?', sessionId);
+    return row ? { instanceId: String(row.instance_id), lastSeq: Number(row.last_seq), releaseDir: row.release_dir === null ? null : String(row.release_dir) } : null;
+  }
+  setHostedCursor(sessionId: string, cursor: { instanceId: string; lastSeq: number; releaseDir?: string | null }): void {
+    if (!cursor.instanceId || !Number.isSafeInteger(cursor.lastSeq) || cursor.lastSeq < 0) return fail('invalid_request', 'invalid hosted cursor');
+    this.run(`INSERT INTO hosted_cursors VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+      instance_id=excluded.instance_id,last_seq=excluded.last_seq,release_dir=excluded.release_dir,updated_at=excluded.updated_at`,
+    sessionId, cursor.instanceId, cursor.lastSeq, cursor.releaseDir ?? null, new Date().toISOString());
+  }
+  clearHostedCursor(sessionId: string): void { this.run('DELETE FROM hosted_cursors WHERE session_id=?', sessionId); }
+  hasHostedCursor(sessionId: string): boolean { return !!this.row('SELECT 1 FROM hosted_cursors WHERE session_id=?', sessionId); }
+  listHostedSessionIds(): string[] {
+    return this.db.prepare('SELECT session_id FROM hosted_cursors ORDER BY session_id').all().map(row => String(row.session_id));
+  }
+  getHostedGenerationOffset(sessionId: string): HostedGenerationOffset | null {
+    const row = this.row('SELECT connection_offset,control_offset FROM hosted_generation_offsets WHERE session_id=?', sessionId);
+    return row ? { connection: Number(row.connection_offset), control: Number(row.control_offset) } : null;
+  }
+  private setHostedGenerationOffset(sessionId: string, offset: HostedGenerationOffset): void {
+    this.run(`INSERT INTO hosted_generation_offsets VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+      connection_offset=excluded.connection_offset,control_offset=excluded.control_offset`, sessionId, offset.connection, offset.control);
+  }
+  commitHostedObservation(sessionId: string, instanceId: string, seq: number, apply: () => void): boolean {
+    return this.transaction(() => {
+      const cursor = this.getHostedCursor(sessionId);
+      if (!cursor || cursor.instanceId !== instanceId || !Number.isSafeInteger(seq) || seq < 0) return fail('snapshot_required', 'hosted observation cursor changed');
+      if (seq <= cursor.lastSeq) return false;
+      if (seq !== cursor.lastSeq + 1) return fail('snapshot_required', 'hosted observation sequence gap');
+      apply();
+      this.setHostedCursor(sessionId, { ...cursor, lastSeq: seq });
+      return true;
+    });
+  }
+  commitHostedRestore(params: {
+    sessionId: string; expectedRevision: number; controlGeneration: number;
+    instanceId: string; barrierSeq: number; releaseDir: string;
+    snapshot?: HostedLiveSnapshot | undefined; replayedEvents: PlatformObservation[];
+    generationOffset?: HostedGenerationOffset;
+    coldAttachment?: boolean;
+    inputReceipts?: ReadonlyArray<{ operationId: string; turnId: string }>;
+    receipts?: ReadonlyArray<{ operationId: string; receipt: unknown }>;
+    applyObservation: (observation: PlatformObservation) => void;
+  }): { applied: boolean; activeTurnIds: string[]; completedTurnIds: string[]; pendingInteractionIds: string[]; connectionGeneration: number } {
+    return this.transaction(() => {
+      const { sessionId, snapshot } = params;
+      const current = this.session(sessionId);
+      const generation = this.connectionGeneration(sessionId);
+      const cursor = this.getHostedCursor(sessionId);
+      if (current.revision !== params.expectedRevision || current.control.generation !== params.controlGeneration ||
+          !this.hasInteractiveIntent(sessionId) || this.isDetached(sessionId) || this.recoveryQuarantined(sessionId) ||
+          (cursor?.instanceId === params.instanceId && params.barrierSeq < cursor.lastSeq) ||
+          (!snapshot && cursor?.instanceId !== params.instanceId)) {
+        return { applied: false, activeTurnIds: [], completedTurnIds: [], pendingInteractionIds: [], connectionGeneration: generation };
+      }
+      if (snapshot) this.mergeHostedSnapshot(current, generation, snapshot);
+      for (const observation of params.replayedEvents) params.applyObservation(observation);
+      for (const { operationId, turnId } of params.inputReceipts ?? []) {
+        this.reconcileHostedReceipt(sessionId, operationId, { status: 'submitted', nativeReference: turnId }, snapshot);
+      }
+      for (const { operationId, receipt } of params.receipts ?? []) {
+        this.reconcileHostedReceipt(sessionId, operationId, receipt, snapshot);
+      }
+      if (snapshot && params.coldAttachment) {
+        for (const turn of this.listTurns(sessionId)) {
+          if ((turn.status === 'running' || turn.status === 'queued') && turn.turnId !== snapshot.activeTurnId) {
+            const now = new Date().toISOString();
+            this.eventFor(sessionId, turn.turnId, 0, 'adapter.stream_failed', null, {
+              definiteFailure: false, reason: 'previous hosted connection ended',
+            });
+            this.putTurnInTransaction({ ...turn, status: 'failed', endedAt: now });
+          }
+        }
+      }
+      if (params.generationOffset) this.setHostedGenerationOffset(sessionId, params.generationOffset);
+      else if (cursor && cursor.instanceId !== params.instanceId) {
+        this.run('DELETE FROM hosted_generation_offsets WHERE session_id=?', sessionId);
+      }
+      this.setHostedCursor(sessionId, { instanceId: params.instanceId, lastSeq: params.barrierSeq, releaseDir: params.releaseDir });
+      // The authenticated barrier fences the former dispatcher even if its lease timer has not elapsed.
+      this.recoverAbandonedInFlightForSession(sessionId, Infinity);
+      const turns = this.listTurns(sessionId);
+      return {
+        applied: true,
+        activeTurnIds: turns.filter(turn => turn.status === 'running' || turn.status === 'queued').map(turn => turn.turnId),
+        completedTurnIds: turns.filter(turn => turn.status === 'completed').map(turn => turn.turnId),
+        pendingInteractionIds: this.snapshotInteractions(sessionId).filter(i => i.status === 'awaiting_answer' || i.status === 'answer_pending_delivery').map(i => i.interactionId),
+        connectionGeneration: this.connectionGeneration(sessionId),
+      };
+    });
+  }
+  unsettledHostedOperationIds(sessionId: string): string[] {
+    return this.db.prepare(`SELECT operation_id FROM outbox WHERE state IN ('in_flight','unknown') AND json_extract(context,'$.targetId')=?
+      UNION ALL SELECT operation_id FROM steer_outbox_v1 WHERE state IN ('in_flight','unknown') AND json_extract(context,'$.targetId')=?`)
+      .all(sessionId, sessionId).map(row => String(row.operation_id));
+  }
+  private reconcileHostedReceipt(sessionId: string, id: string, value: unknown, snapshot?: HostedLiveSnapshot): void {
+    if (!value || typeof value !== 'object') return;
+    const receipt = value as Partial<PlatformAcknowledgement> & { providerRejection?: { code?: unknown; message?: unknown } };
+    const out = this.getOutbox(id), op = this.getOperation(id);
+    if (out.context.targetId !== sessionId || !['in_flight', 'unknown'].includes(out.state) ||
+        (op.status !== 'accepted' && !canTransitionOperation(op.status, 'accepted'))) return;
+    if (receipt.status !== 'submitted') {
+      const rejection = receipt.providerRejection;
+      switch (rejection?.code) {
+        case 'unsupported': case 'invalid_request': case 'busy': case 'control_conflict':
+        case 'unauthorized': case 'interaction_expired': case 'stale_revision':
+          if (op.status !== 'accepted') this.reconcileOperation(id, 'failed',
+            contractError(rejection.code, typeof rejection.message === 'string' ? rejection.message : undefined));
+      }
+      return;
+    }
+    const table = this.outboxTable(id);
+    const restoreClaim = () => this.run(`UPDATE ${table} SET state='in_flight' WHERE operation_id=?`, id);
+    if (out.kind === 'submitInput') {
+      const turnId = receipt.nativeReference;
+      if (typeof turnId !== 'string' || !turnId) return;
+      const input = out.payload as import('./contracts.js').SubmitInput;
+      if (input.mode === 'steer') {
+        if (turnId === input.requiredTurnId && op.status !== 'accepted') {
+          restoreClaim();
+          this.completeSteer(id);
+        }
+        return;
+      }
+      const owner = this.row('SELECT operation_id FROM operation_turns WHERE session_id=? AND turn_id=?', sessionId, turnId);
+      const linked = this.operationTurn(id);
+      if ((owner && owner.operation_id !== id) || (linked && linked.turnId !== turnId)) return;
+      const mergedIds = Array.isArray(receipt.mergedOperationIds) && input.mode === 'queue'
+        ? [...new Set(receipt.mergedOperationIds)].filter(mergedId => {
+          if (typeof mergedId !== 'string' || mergedId === id) return false;
+          const row = this.row(`SELECT state FROM outbox WHERE operation_id=? AND kind='submitInput'
+            AND json_extract(context,'$.targetId')=? AND json_extract(payload,'$.mode')='queue'`, mergedId, sessionId);
+          return (row?.state === 'in_flight' || row?.state === 'unknown') && !this.operationTurn(mergedId);
+        }) : [];
+      for (const mergedId of mergedIds) this.run("UPDATE outbox SET state='in_flight' WHERE operation_id=?", mergedId);
+      restoreClaim();
+      this.acceptSubmission(id, turnId, mergedIds);
+    } else if (out.kind === 'updateSessionSettings' && receipt.settingsApplied === true && op.status !== 'accepted') {
+      restoreClaim();
+      this.confirmSettings(id, out.payload as Parameters<UnifiedStore['confirmSettings']>[1]);
+    } else if (out.kind === 'resolveInteraction') {
+      const interaction = this.findInteraction((out.payload as ResolveInteraction).interactionId);
+      if (interaction?.status !== 'answer_pending_delivery' || interaction.connectionGeneration !== out.connectionGeneration) return;
+      restoreClaim();
+      this.acceptResponseSubmission(id);
+    } else if (out.kind === 'interruptTurn' || out.kind === 'archiveSession') {
+      if (op.status === 'accepted') return;
+      restoreClaim();
+      this.acceptSubmission(id, receipt.nativeReference ?? null);
+    } else if (out.kind === 'requestControl' || out.kind === 'releaseControl') {
+      const current = this.session(sessionId);
+      const acquired = out.kind === 'requestControl';
+      const confirmed = acquired ? receipt.nativeReference === current.native.nativeSessionId
+        : ['unsubscribed', 'notSubscribed', 'notLoaded'].includes(receipt.nativeReference ?? '');
+      if (!confirmed || (!snapshot?.session && current.control.generation <= out.context.controlGeneration) ||
+          current.control.input !== (acquired ? 'available' : 'unavailable') ||
+          current.control.owner !== (acquired ? current.native.serviceId : null)) return;
+      if (acquired) this.run('INSERT OR IGNORE INTO interactive_intent(session_id) VALUES(?)', sessionId);
+      else this.run('DELETE FROM interactive_intent WHERE session_id=?', sessionId);
+      this.reconcileOperation(id, 'completed');
+    }
+  }
+  private mergeHostedSnapshot(current: Session, generation: number, snapshot: HostedLiveSnapshot): void {
+    const { sessionId } = current;
+    const native = snapshot.session;
+    const nextGeneration = snapshot.connectionGeneration;
+    if (!native || payloadDigest(native.native) !== payloadDigest(current.native) || native.project !== current.project ||
+        nextGeneration === null || !Number.isSafeInteger(nextGeneration) || nextGeneration < generation) return fail('control_conflict', 'hosted native connection changed');
+    if (nextGeneration > generation) this.setConnectionGenerationInTransaction(sessionId, generation, nextGeneration);
+    const control = { ...native.control, generation: nextGeneration === generation
+      ? current.control.generation : Math.max(current.control.generation + 1, native.control.generation) };
+    const session = { ...native, sessionId, revision: current.revision, control };
+    if (session.archived === undefined && current.archived !== undefined) session.archived = current.archived;
+    if (payloadDigest(session) !== payloadDigest(current)) this.updateSessionInTransaction({ ...session, revision: current.revision + 1 }, current);
+    const assertNamespace = (id: string) => {
+      if (id !== current.native.nativeSessionId && id !== sessionId) return fail('invalid_request', 'hosted snapshot session mismatch');
+    };
+    for (const turn of snapshot.turns) {
+      assertNamespace(turn.sessionId);
+      this.putTurnInTransaction({ ...turn, sessionId });
+    }
+    let sequence = this.nextMessageSequence(sessionId);
+    for (const message of snapshot.messages) {
+      assertNamespace(message.sessionId);
+      const old = this.findMessage(sessionId, message.messageId);
+      const value = { ...message, sessionId, sequence: old?.sequence ?? sequence++, revision: old?.revision ?? message.revision };
+      if (old && (old.final && !message.final || payloadDigest(old) === payloadDigest(value))) continue;
+      this.putMessageInTransaction(old ? { ...value, revision: old.revision + 1 } : value, old?.revision ?? null);
+    }
+    for (const interaction of snapshot.interactions) {
+      assertNamespace(interaction.sessionId);
+      const old = this.findInteraction(interaction.interactionId);
+      const value = { ...interaction, sessionId };
+      if (old) {
+        if (old.status === 'expired' && value.status === 'expired' && old.sessionId === sessionId &&
+            old.nativeRequestId === value.nativeRequestId && value.connectionGeneration !== nextGeneration) continue;
+        if (old.sessionId !== sessionId || old.turnId !== value.turnId || old.nativeRequestId !== value.nativeRequestId ||
+            old.connectionGeneration !== value.connectionGeneration || old.toolInputDigest !== value.toolInputDigest) return fail('invalid_request', 'hosted request identity changed');
+        if (old.status === 'awaiting_answer' || old.status === 'answer_pending_delivery') {
+          if (interaction.status === 'awaiting_answer') {
+            this.run('INSERT OR IGNORE INTO native_interactions(id,value) VALUES(?,?)', value.interactionId, JSON.stringify(interaction));
+          }
+          if (value.status === 'resolved' || value.status === 'expired' || value.status === 'cancelled') {
+            const delivery = this.responseDelivery(value.interactionId);
+            // Keep the operation for the journal's ResponseEvidence to settle, even if the native request is already closed.
+            const result = this.weakNativeResult(value.nativeResult, delivery);
+            this.updateInteractionInTransaction(old, value.status, result, 'interaction.native_result');
+            this.closeResponseDelivery(delivery);
+          }
+        }
+      } else if (value.status === 'awaiting_answer' && value.connectionGeneration === nextGeneration) {
+        this.insertInteraction(value, interaction);
+      } else if (value.status !== 'awaiting_answer' && value.status !== 'answer_pending_delivery') {
+        this.run('INSERT INTO interactions(id,session_id,value) VALUES(?,?,?)', value.interactionId, sessionId, JSON.stringify(value));
+        this.eventFor(sessionId, value.interactionId, value.revision, 'interaction.created', null, value);
+      }
+    }
+  }
+  abandonHostedSession(sessionId: string): void {
+    this.transaction(() => {
+      this.clearHostedCursor(sessionId);
+      this.run('DELETE FROM hosted_generation_offsets WHERE session_id=?', sessionId);
+    });
+  }
   hasInteractiveIntent(id:string):boolean { return !!this.row('SELECT session_id FROM interactive_intent WHERE session_id=?',id); }
   maxConnectionGeneration(): number {
     const row = this.row(`SELECT MAX(value) AS value FROM (
@@ -209,7 +456,7 @@ export class UnifiedStore {
     return Number(row?.value ?? 0);
   }
   /** Attach a native mapping and an idempotent bootstrap receipt in one transaction. */
-  attachSession(context: WriteContext, session: Session, payload: unknown, connectionGeneration: number | null = null, observed?: {messages:Message[];interactions:Interaction[];turns?:Turn[]}, recoverQuarantine = false): Operation { return this.transaction(() => {
+  attachSession(context: WriteContext, session: Session, payload: unknown, connectionGeneration: number | null = null, observed?: {messages:Message[];interactions:Interaction[];turns?:Turn[]}, recoverQuarantine = false, hostedOffset?: HostedGenerationOffset): Operation { return this.transaction(() => {
     const old = this.existing(context, 'attachSession', payload); if (old.operation) return old.operation;
     if (connectionGeneration !== null && (!Number.isSafeInteger(connectionGeneration) || connectionGeneration < 0)) return fail('invalid_request','invalid connection generation');
     const existing = this.findSession(session.native); const mapped = existing ?? session;
@@ -236,13 +483,14 @@ export class UnifiedStore {
       }
       for (const native of observed.turns ?? []) this.putTurnInTransaction({...native,sessionId:mapped.sessionId});
       for (const native of observed.messages) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM messages WHERE id=?',value.messageId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','message id belongs to another session'); if(!prior) { this.run('INSERT INTO messages(id,session_id,value) VALUES(?,?,?)',value.messageId,mapped.sessionId,JSON.stringify(value)); this.eventFor(mapped.sessionId,value.messageId,value.revision,'message.updated',null,value); } }
-      for (const native of observed.interactions) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM interactions WHERE id=?',value.interactionId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','interaction id belongs to another session'); if(!prior) { if(value.connectionGeneration !== this.connectionGeneration(mapped.sessionId)) return fail('interaction_expired'); this.run('INSERT INTO interactions(id,session_id,value) VALUES(?,?,?)',value.interactionId,mapped.sessionId,JSON.stringify(value)); if(native.status === 'awaiting_answer') this.run('INSERT INTO native_interactions(id,value) VALUES(?,?)',value.interactionId,JSON.stringify(native)); this.eventFor(mapped.sessionId,value.interactionId,value.revision,'interaction.created',null,value); } }
+      for (const native of observed.interactions) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM interactions WHERE id=?',value.interactionId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','interaction id belongs to another session'); if(!prior) { if(value.connectionGeneration !== this.connectionGeneration(mapped.sessionId)) { if(hostedOffset && native.status !== 'awaiting_answer') continue; return fail('interaction_expired'); } this.run('INSERT INTO interactions(id,session_id,value) VALUES(?,?,?)',value.interactionId,mapped.sessionId,JSON.stringify(value)); if(native.status === 'awaiting_answer') this.run('INSERT INTO native_interactions(id,value) VALUES(?,?)',value.interactionId,JSON.stringify(native)); this.eventFor(mapped.sessionId,value.interactionId,value.revision,'interaction.created',null,value); } }
     }
     if ((payload as {mode?:string}).mode === 'interactive') this.run('INSERT OR IGNORE INTO interactive_intent(session_id) VALUES(?)',mapped.sessionId);
     const op: Operation = {operationId:context.operationId,idempotencyKey:context.idempotencyKey,targetId:context.targetId,action:'attachSession',payloadDigest:old.digest,status:'completed',revision:1,error:null,result:{kind:'session',sessionId:mapped.sessionId}};
     this.run('INSERT INTO operations(id,idem,digest,value) VALUES(?,?,?,?)',op.operationId,op.idempotencyKey,old.digest,JSON.stringify(op));
     this.run('INSERT INTO outbox(operation_id,kind,payload,context,connection_generation,state) VALUES(?,?,?,?,?,?)',op.operationId,'attachSession',JSON.stringify(payload),JSON.stringify(context),connectionGeneration ?? 0,'done');
     if (recoverQuarantine) this.run('DELETE FROM recovery_quarantine WHERE session_id=?',mapped.sessionId);
+    if (hostedOffset) this.setHostedGenerationOffset(mapped.sessionId, hostedOffset);
     this.eventFor(mapped.sessionId,op.operationId,1,'operation.completed',op.operationId,op);return op;
   }); }
   /** Record a new attach receipt for an already-authorized unchanged session. */
@@ -307,16 +555,20 @@ export class UnifiedStore {
     return rows.some(row => row.state === 'unknown') ? 'unknown' : rows.length ? 'pending' : null;
   }
   confirmSettings(id: string, value: {model:string|null;preferences:Record<string,string>}): Operation { return this.transaction(()=>{
-    const op=this.getOperation(id), out=this.getOutbox(id); if(op.action!=='updateSessionSettings'||out.state!=='in_flight'||op.status!=='received'||payloadDigest(out.payload)!==payloadDigest(value)) return fail('invalid_request');
+    const op=this.getOperation(id), out=this.getOutbox(id); if(op.action!=='updateSessionSettings'||out.state!=='in_flight'||!canTransitionOperation(op.status,'accepted')||payloadDigest(out.payload)!==payloadDigest(value)) return fail('invalid_request');
     this.run('INSERT INTO session_settings(session_id,value,revision,operation_id) VALUES(?,?,1,?) ON CONFLICT(session_id) DO UPDATE SET value=excluded.value,revision=session_settings.revision+1,operation_id=excluded.operation_id',op.targetId,JSON.stringify(value),id);
-    const accepted:Operation={...op,status:'accepted',revision:op.revision+1};this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(accepted),id);this.eventFor(op.targetId,id,accepted.revision,'operation.accepted',id,accepted);
+    const accepted=this.updateOperationInTransaction(op,'accepted');
     const done:Operation={...accepted,status:'completed',revision:accepted.revision+1};this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(done),id);this.run("UPDATE outbox SET state='done' WHERE operation_id=?",id);this.eventFor(op.targetId,id,done.revision,'operation.completed',id,done);return done;
   }); }
   /** Persist the actual native turn reference and handle observations that arrived before the acknowledgement. */
   acceptSubmission(id: string, nativeReference: string | null, mergedIds: readonly string[] = []): Operation { return this.transaction(() => {
-    const op=this.getOperation(id); const out=this.getOutbox(id); if (out.kind === 'resolveInteraction' || out.state !== 'in_flight' || !canTransitionOperation(op.status,'accepted')) return fail('invalid_request');
-    if (op.action === 'submitInput' && nativeReference) this.run('INSERT INTO operation_turns(operation_id,session_id,turn_id) VALUES(?,?,?)',id,op.targetId,nativeReference);
-    const next: Operation = {...op,status:'accepted',revision:op.revision+1,error:null}; this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(next),id); this.eventFor(op.targetId,id,next.revision,'operation.accepted',id,next);
+    const op=this.getOperation(id); const out=this.getOutbox(id); if (out.kind === 'resolveInteraction' || out.state !== 'in_flight' || (op.status !== 'accepted' && !canTransitionOperation(op.status,'accepted'))) return fail('invalid_request');
+    if (op.action === 'submitInput' && nativeReference) {
+      const linked = this.operationTurn(id);
+      if (linked && linked.turnId !== nativeReference) return fail('idempotency_conflict');
+      if (!linked) this.run('INSERT INTO operation_turns(operation_id,session_id,turn_id) VALUES(?,?,?)',id,op.targetId,nativeReference);
+    }
+    if (op.status !== 'accepted') this.updateOperationInTransaction(op,'accepted');
     for (const mergedId of mergedIds) {
       const mergedOp = this.getOperation(mergedId);
       const mergedOut = this.getOutbox(mergedId);
@@ -353,7 +605,7 @@ export class UnifiedStore {
     this.eventFor(op.targetId, op.operationId, next.revision, `operation.${status}`, op.operationId, next);
     return next;
   }
-  completeControl(id: string, observed: Session, connectionGeneration?: number): Operation { return this.transaction(() => {
+  completeControl(id: string, observed: Session, connectionGeneration?: number, offset?: HostedGenerationOffset): Operation { return this.transaction(() => {
     const op = this.getOperation(id), out = this.getOutbox(id), current = this.session(op.targetId);
     if (out.state !== 'in_flight' || !['requestControl','releaseControl'].includes(out.kind) ||
         current.control.generation !== out.context.controlGeneration || this.connectionGeneration(current.sessionId) !== out.connectionGeneration) return fail('control_conflict');
@@ -365,6 +617,7 @@ export class UnifiedStore {
       this.setConnectionGenerationInTransaction(current.sessionId,out.connectionGeneration,connectionGeneration);
     }
     this.updateSessionInTransaction({...observed,revision:current.revision+1},current);
+    if (offset) this.setHostedGenerationOffset(current.sessionId, offset);
     return done;
   }); }
   private putTurnInTransaction(turn: Turn, observedAt?: number): boolean {
@@ -529,6 +782,10 @@ export class UnifiedStore {
     JOIN operations ON operations.id=outbox.operation_id WHERE kind='interruptTurn'
     AND (state IN ('in_flight','unknown') OR (state='done' AND json_extract(value,'$.status')='completed'))
     AND json_extract(context,'$.targetId')=? AND json_extract(payload,'$.turnId')=? LIMIT 1`).get(sessionId,turnId);}
+  hasRestartStopIntent(sessionId: string, turnId: string): boolean {
+    return !!this.row(`SELECT 1 FROM outbox WHERE kind='interruptTurn'
+      AND json_extract(context,'$.targetId')=? AND json_extract(payload,'$.turnId')=? LIMIT 1`, sessionId, turnId);
+  }
   wasQueuedInputCancelled(sessionId:string,inputId:string):boolean {
     return !!this.row(`SELECT 1 FROM outbox JOIN operations ON operations.id=outbox.operation_id
       WHERE json_extract(context,'$.targetId')=? AND (
@@ -834,7 +1091,7 @@ export class UnifiedStore {
     this.run("INSERT INTO steer_outbox_v1 VALUES(?,?,?,?,?,'pending')",operation.operationId,'submitInput',JSON.stringify(request),JSON.stringify(context),expectedConnectionGeneration!);
     this.eventFor(context.targetId,operation.operationId,0,'operation.received',operation.operationId,operation);return operation;
   }); }
-  completeSteer(id:string):Operation {return this.transaction(()=>{const out=this.getOutbox(id),op=this.getOperation(id);if(this.outboxTable(id)!=='steer_outbox_v1'||out.state!=='in_flight'||op.status!=='received')return fail('invalid_request');const accepted:Operation={...op,status:'accepted',revision:op.revision+1,error:null};this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(accepted),id);this.eventFor(op.targetId,id,accepted.revision,'operation.accepted',id,accepted);const done:Operation={...accepted,status:'completed',revision:accepted.revision+1};this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(done),id);this.run("UPDATE steer_outbox_v1 SET state='done' WHERE operation_id=?",id);this.eventFor(op.targetId,id,done.revision,'operation.completed',id,done);return done;});}
+  completeSteer(id:string):Operation {return this.transaction(()=>{const out=this.getOutbox(id),op=this.getOperation(id);if(this.outboxTable(id)!=='steer_outbox_v1'||out.state!=='in_flight'||!canTransitionOperation(op.status,'accepted'))return fail('invalid_request');const done=this.updateOperationInTransaction(this.updateOperationInTransaction(op,'accepted'),'completed');this.run("UPDATE steer_outbox_v1 SET state='done' WHERE operation_id=?",id);return done;});}
   /** The bridge CAS registers an intent, not a claim that the native request accepted it. */
   resolveInteraction(request: ResolveInteraction, now = Date.now()): Operation { return this.transaction(() => {
     const { context } = request; const existing = this.existing(context, 'resolveInteraction', request); if (existing.operation) return existing.operation;
@@ -1000,18 +1257,35 @@ export class UnifiedStore {
     }
   }
   /** Settle recorded stop outcomes, then recover uncertain work whose dispatch lease has expired. */
-  recoverAbandonedInFlight(now = Date.now()): Operation[] { return this.transaction(() => {
+  recoverAbandonedInFlightForSession(sessionId: string, now = Date.now()): void {
+    this.recoverAbandonedInFlight(now, undefined, undefined, sessionId);
+  }
+  recoverAbandonedInFlight(now = Date.now(), protectedSessions: ReadonlySet<string> = new Set(), hostedProviders: ReadonlySet<Session['native']['provider']> = new Set(), sessionId?: string): Operation[] { return this.transaction(() => {
+    const scope = sessionId === undefined ? '' : " AND json_extract(context,'$.targetId')=?";
+    const bindings = sessionId === undefined ? [] : [sessionId];
     const stoppedTurns = this.db.prepare(`SELECT DISTINCT turns.value FROM outbox
       JOIN turns ON turns.session_id=json_extract(outbox.context,'$.targetId')
         AND turns.id=json_extract(outbox.payload,'$.turnId')
       WHERE kind='interruptTurn' AND state IN ('pending','in_flight','unknown')
-        AND json_extract(turns.value,'$.status') IN ('completed','failed','interrupted')`).all();
-    for (const row of stoppedTurns) this.settleInterruptsInTransaction(parse<Turn>(row.value));
-    const rows = this.db.prepare("SELECT operation_id,context FROM outbox WHERE state='in_flight' UNION ALL SELECT operation_id,context FROM steer_outbox_v1 WHERE state='in_flight'").all() as Record<string,unknown>[]; const recovered: Operation[] = [];
+        AND json_extract(turns.value,'$.status') IN ('completed','failed','interrupted')${scope}`).all(...bindings);
+    for (const row of stoppedTurns) {
+      const turn = parse<Turn>(row.value);
+      if (!protectedSessions.has(turn.sessionId)) this.settleInterruptsInTransaction(turn);
+    }
+    const rows = this.db.prepare(`SELECT operation_id,context FROM outbox WHERE state='in_flight'${scope}
+      UNION ALL SELECT operation_id,context FROM steer_outbox_v1 WHERE state='in_flight'${scope}`).all(...bindings, ...bindings);
+    const recovered: Operation[] = [];
     for (const row of rows) {
       const op = this.getOperation(String(row.operation_id));
-      if (op.status === 'accepted') continue;
       const context = parse<WriteContext>(row.context), out = this.getOutbox(op.operationId);
+      if (op.status === 'accepted' && (sessionId === undefined || this.operationTurn(op.operationId) || out.kind === 'interruptTurn')) continue;
+      if (protectedSessions.has(context.targetId)) continue;
+      if (out.kind === 'createSession' && hostedProviders.has((out.payload as { provider: Session['native']['provider'] }).provider)) {
+        // The host journal and create registry fence this operation ID across bridge epochs.
+        this.run("UPDATE outbox SET state='pending' WHERE operation_id=?", op.operationId);
+        this.run('UPDATE dispatch_leases SET expires=0 WHERE session_id=?', context.targetId);
+        continue;
+      }
       const responseLease = out.kind === 'resolveInteraction' ? this.row('SELECT expires FROM dispatch_leases WHERE session_id=?',responseLeaseKey((out.payload as ResolveInteraction).interactionId)) : undefined;
       const lease = responseLease ?? this.row('SELECT expires FROM dispatch_leases WHERE session_id=?',context.targetId);
       if (!lease || Number(lease.expires) <= now) recovered.push(this.markUnknownInTransaction(op.operationId));

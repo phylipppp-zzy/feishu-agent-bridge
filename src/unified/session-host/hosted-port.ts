@@ -66,6 +66,7 @@ export interface HostedPlatformPortOptions extends LauncherOptions {
   /** Provider-only bootstrap settings, persisted in a private file. */
   config?: Fields;
   requestTimeoutMs?: number;
+  onLinkDropped?: (ref: NativeSessionRef) => void;
 }
 
 const hostRef = (ref: NativeSessionRef): HostRef => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId];
@@ -111,6 +112,7 @@ type Method = Exclude<keyof PlatformPort, 'provider'>;
 type Result<K extends Method> = Awaited<ReturnType<NonNullable<PlatformPort[K]>>>;
 type Link = {
   client: SessionHostClient;
+  ref: HostRef | null;
   pending: HostEvent[];
   draining: boolean;
   detaching?: Promise<void>;
@@ -127,6 +129,7 @@ const localMethods = [
 ] as const;
 
 export class HostedPlatformPort implements PlatformPort {
+  readonly hostedContinuity = true;
   readonly provider: PlatformPort['provider'];
   private readonly launcher: SessionHostLauncher;
   private readonly clientId: string;
@@ -135,7 +138,7 @@ export class HostedPlatformPort implements PlatformPort {
   private readonly opening = new Map<string, Promise<Link>>();
   private readonly attaching = new Map<string, Promise<Link>>();
   private readonly listeners = new Set<(observation: PlatformObservation) => void>();
-  private handler?: HostedObservationHandler;
+  private handler: HostedObservationHandler | undefined;
   private closed = false;
   private closing?: Promise<void>;
   declare readonly discoverExisting?: NonNullable<PlatformPort['discoverExisting']>;
@@ -210,7 +213,7 @@ export class HostedPlatformPort implements PlatformPort {
     } : {}) };
   }
 
-  setHostedObservationHandler(handler: HostedObservationHandler): void {
+  setHostedObservationHandler(handler: HostedObservationHandler | undefined): void {
     this.handler = handler;
   }
 
@@ -264,6 +267,7 @@ export class HostedPlatformPort implements PlatformPort {
       ...this.clientOptions(key, expectedRef), cursor,
       onEvent: event => {
         if (link?.closing) return;
+        if (link && event.ref) link.ref ??= event.ref;
         if (pending.length >= 65_536) throw new HostError('snapshot_required', 'hosted observation backlog exceeded');
         pending.push(event);
         if (replayWait && event.seq === replayWait.barrier) replayWait.finish();
@@ -272,10 +276,7 @@ export class HostedPlatformPort implements PlatformPort {
       onError: error => {
         failure = error;
         replayWait?.finish(error);
-        if (link) {
-          link.closing = true;
-          if (this.links.get(key) === link) this.links.delete(key);
-        }
+        if (link) this.dropLink(link);
       },
     });
     try {
@@ -297,6 +298,7 @@ export class HostedPlatformPort implements PlatformPort {
       }
       if (failure) throw failure;
       const snapshot = attached.mode === 'snapshot' ? await client.snapshot() : undefined;
+      if (failure) throw failure;
       const replayedEvents = pending.filter(event => event.seq <= attached.barrierSeq);
       if (attached.mode === 'replay' && replayedEvents.length !== attached.barrierSeq - (cursor?.seq ?? -1)) {
         throw new HostError('snapshot_required', 'incomplete event replay');
@@ -309,7 +311,8 @@ export class HostedPlatformPort implements PlatformPort {
       };
       const continuity = (client.hello.capabilities as { continuity?: ContinuitySummary } | null)?.continuity;
       const data = snapshot?.state.data as HostedLiveSnapshot | null | undefined;
-      link = { client, attachment, pending, draining: false, waitingForCommit: waitForCommit,
+      link = { client, ref: expectedRef ?? snapshot?.ref ?? pending.find(event => event.ref)?.ref ?? null,
+        attachment, pending, draining: false, waitingForCommit: waitForCommit,
         closing: false, nativeActive: data ? data.session?.control.owner === this.options.serviceId : continuity?.nativeActive === true };
       for (const event of replayedEvents) this.trackNativeControl(link, event.observation as PlatformObservation);
       this.links.set(key, link);
@@ -343,11 +346,7 @@ export class HostedPlatformPort implements PlatformPort {
           if (!link.closing) for (const listener of this.listeners) listener(observation);
         }
       }
-    }).catch(() => {
-      link.closing = true;
-      this.forgetLink(link);
-      link.client.close();
-    }).finally(() => {
+    }).catch(() => this.dropLink(link)).finally(() => {
       link.draining = false;
       this.deliver(link);
     });
@@ -355,6 +354,14 @@ export class HostedPlatformPort implements PlatformPort {
 
   private forgetLink(link: Link): void {
     for (const [key, candidate] of this.links) if (candidate === link) this.links.delete(key);
+  }
+
+  private dropLink(link: Link): void {
+    if (link.closing) return;
+    link.closing = true;
+    this.forgetLink(link);
+    link.client.close();
+    if (link.ref) this.options.onLinkDropped?.(nativeRef(link.ref));
   }
 
   private connected(tuple: HostRef): Link | undefined {
@@ -435,9 +442,10 @@ export class HostedPlatformPort implements PlatformPort {
   ): Promise<Result<K>> {
     const tuple = this.verifyRef(ref);
     guard?.assertCurrent();
-    const connected = this.connected(tuple);
-    const link = connected ?? await this.open(tuple, null, false);
-    if (!connected) guard?.assertCurrent();
+    const link = this.connected(tuple);
+    if (!link || (link.waitingForCommit && kind !== 'resume' && kind !== 'control')) {
+      throw contractError('temporarily_unavailable', 'hosted session is detached or awaiting commit');
+    }
     return this.invoke<Result<K>>(link, guard?.operationId ?? randomUUID(), kind, { ...args, ...(guard ? dispatchArgs(guard) : {}) }, attachment);
   }
 
@@ -451,6 +459,7 @@ export class HostedPlatformPort implements PlatformPort {
     const result = await this.invoke<PlatformAcknowledgement>(link, operationId, 'create', { cwd, model });
     const receipt = this.withRegistry(registry => registry.getCreateReceipt(operationId));
     if (!receipt?.ref || receipt.ref[3] !== result.nativeReference) throw contractError('outcome_unknown', 'host did not bind created session');
+    link.ref = receipt.ref;
     if (!existing?.ref && result.createdSession?.control.owner === this.options.serviceId) link.nativeActive = true;
     return result;
   }
@@ -477,7 +486,8 @@ export class HostedPlatformPort implements PlatformPort {
       return { ...metadata, byteLength: bytes.byteLength };
     });
     if (size > MAX_PAYLOAD_BYTES) throw contractError('invalid_request', 'input attachments too large');
-    return this.route(ref, 'input', { mode, blocks: wire, ...(turnId === undefined ? {} : { turnId }) },
+    return this.route(ref, 'input', { mode, blocks: wire, ...(turnId === undefined ? {} : { turnId }),
+      ...(guard.mergedOperationIds?.length ? { mergedOperationIds: guard.mergedOperationIds } : {}) },
       guard, content.length ? Buffer.concat(content, size) : null);
   }
   interrupt(ref: NativeSessionRef, turnId: string, guard: DispatchGuard) {
@@ -496,17 +506,30 @@ export class HostedPlatformPort implements PlatformPort {
     return this.route(ref, 'archive', { archived }, guard);
   }
   inspectTurnResidual(ref: NativeSessionRef, turnId: string) { return this.route(ref, 'inspectTurnResidual', { turnId }); }
-  listModels(ref: NativeSessionRef) { return this.route(ref, 'listModels'); }
-  getContextUsage(ref: NativeSessionRef) { return this.route(ref, 'getContextUsage'); }
-  listArtifacts(ref: NativeSessionRef) { return this.route(ref, 'listArtifacts'); }
+  private readableLink(ref: NativeSessionRef): Link | undefined {
+    const link = this.connected(this.verifyRef(ref));
+    return link?.waitingForCommit ? undefined : link;
+  }
+  listModels(ref: NativeSessionRef) {
+    return this.readableLink(ref) ? this.route(ref, 'listModels') : this.local.listModels(ref);
+  }
+  getContextUsage(ref: NativeSessionRef) {
+    return this.readableLink(ref) ? this.route(ref, 'getContextUsage') : this.local.getContextUsage?.(ref) ?? Promise.resolve(null);
+  }
+  listArtifacts(ref: NativeSessionRef) {
+    return this.readableLink(ref) ? this.route(ref, 'listArtifacts') : this.local.listArtifacts(ref);
+  }
   async readArtifact(ref: NativeSessionRef, artifactId: string, contentVersion: string): Promise<Uint8Array> {
-    const tuple = this.verifyRef(ref);
-    const link = this.connected(tuple) ?? await this.open(tuple, null, false);
+    const link = this.readableLink(ref);
+    if (!link) return this.local.readArtifact(ref, artifactId, contentVersion);
     const data = await this.invoke<string>(link, randomUUID(), 'readArtifact', { artifactId, contentVersion });
     return Buffer.from(data, 'base64');
   }
   hasActiveNativeSession(ref: NativeSessionRef): boolean {
-    return this.connected(this.verifyRef(ref))?.nativeActive === true;
+    return this.readableLink(ref)?.nativeActive === true;
+  }
+  hostedInstanceId(ref: NativeSessionRef): string | undefined {
+    return this.connected(this.verifyRef(ref))?.attachment.instanceId;
   }
 }
 
@@ -706,6 +729,10 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       case 'input':
         if (value.mode !== 'new' && value.mode !== 'steer') throw new HostError('invalid_request', 'invalid input mode');
         if (value.turnId !== undefined) string(value.turnId, 'turnId');
+        if (value.mergedOperationIds !== undefined) {
+          if (value.mode !== 'new' || !Array.isArray(value.mergedOperationIds)) throw new HostError('invalid_request', 'invalid merged input IDs');
+          for (const id of value.mergedOperationIds) string(id, 'merged operation ID');
+        }
         decodeBlocks(value.blocks, attachment);
         break;
       case 'inspectTurnResidual':
@@ -821,7 +848,10 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
     if (kind === 'input' && args.mode === 'steer' && this.steer === 'unsupported') throw contractError('unsupported');
     if (guardedCommands.has(kind)) guard.assertCurrent();
     switch (kind) {
-      case 'input': return adapter.input(ref, args.mode as 'new' | 'steer', decodeBlocks(args.blocks, command.attachment), guard, args.turnId as string | undefined);
+      case 'input': {
+        const receipt = await adapter.input(ref, args.mode as 'new' | 'steer', decodeBlocks(args.blocks, command.attachment), guard, args.turnId as string | undefined);
+        return args.mergedOperationIds === undefined ? receipt : { ...receipt, mergedOperationIds: args.mergedOperationIds };
+      }
       case 'interrupt': return adapter.interrupt(ref, args.turnId as string, guard);
       case 'respond': return adapter.respond(ref, args.interaction as Interaction, args.answer as Answer, guard);
       case 'updateSettings': return adapter.updateSettings(ref, args.settings as Parameters<PlatformPort['updateSettings']>[1], guard);

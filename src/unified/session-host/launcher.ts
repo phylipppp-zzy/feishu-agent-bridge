@@ -13,6 +13,7 @@ import {
 import { hostPinId, SessionHostRegistry, type RegisteredInstance, type ReservedIdentity } from './registry.js';
 
 const run = promisify(execFile);
+type SystemdExecutor = (file: string, args: string[], options: { timeout: number; env: NodeJS.ProcessEnv }) => Promise<{ stdout: string }>;
 const SYSTEMD_RUN = '/usr/bin/systemd-run';
 const SYSTEMCTL = '/usr/bin/systemctl';
 const FLOCK = '/usr/bin/flock';
@@ -119,10 +120,10 @@ function socketIsLive(path: string): Promise<boolean> {
   });
 }
 
-async function unitIsLive(unit: string, currentPid?: number): Promise<boolean> {
+async function unitIsLive(unit: string, currentPid?: number, execute: SystemdExecutor = run): Promise<boolean> {
   let stdout: string;
   try {
-    ({ stdout } = await run(SYSTEMCTL, [
+    ({ stdout } = await execute(SYSTEMCTL, [
       '--user', 'show', '--property=LoadState', '--property=ActiveState', '--property=MainPID', unit,
     ], { timeout: 1500, env: baseEnvironment() }));
   } catch (error) {
@@ -134,6 +135,7 @@ async function unitIsLive(unit: string, currentPid?: number): Promise<boolean> {
     const equal = line.indexOf('=');
     return [line.slice(0, equal), line.slice(equal + 1)];
   }));
+  if (values.get('LoadState') === 'not-found') return false;
   if (currentPid !== undefined && values.get('MainPID') === String(currentPid)) return false;
   const active = values.get('ActiveState');
   if (active === 'inactive' || active === 'failed') return false;
@@ -147,6 +149,16 @@ function removeIfPresent(path: string): void {
     unlinkSync(path);
   } catch (error) {
     if (!errno(error, 'ENOENT')) throw error;
+  }
+}
+
+async function resetFailedUnit(unit: string, execute: SystemdExecutor = run): Promise<void> {
+  try {
+    await execute(SYSTEMCTL, ['--user', 'reset-failed', unit], { timeout: 1500, env: baseEnvironment() });
+  } catch (error) {
+    if (busUnavailable(error) || (error instanceof Error && 'stderr' in error && typeof error.stderr === 'string' &&
+        /not found|not loaded|does not exist/i.test(error.stderr))) return;
+    throw error;
   }
 }
 
@@ -167,7 +179,9 @@ export async function clearStaleHost(
   }
   if (await socketIsLive(paths.socket)) throw new HostError('busy', 'socket is still live');
   for (const unit of new Set(records.map(record => record.unit))) {
-    if (unit && await unitIsLive(unit, currentPid)) throw new HostError('busy', 'session host unit is still active');
+    if (!unit) continue;
+    if (await unitIsLive(unit, currentPid)) throw new HostError('busy', 'session host unit is still active');
+    await resetFailedUnit(unit);
   }
   // Recheck after asynchronous unit probes. The flock prevents another conforming binder.
   if (records.some(isStampedProcessAlive) || await socketIsLive(paths.socket)) {
@@ -184,16 +198,20 @@ export async function clearStaleHost(
 }
 
 function baseEnvironment(): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
     XDG_RUNTIME_DIR: '/run/user/' + currentUid(),
     NODE_OPTIONS: '--no-warnings',
   };
+  for (const name of ['LANG', 'LC_ALL', 'LC_CTYPE', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TERM']) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
+  }
+  return env;
 }
 
 const providerEnv: Readonly<Record<string, readonly string[]>> = {
-  agy: ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME'],
-  claude: ['HOME', 'CLAUDE_CONFIG_DIR'],
+  agy: ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'FEISHU_AGY_STABLE_BIN_DIR', 'AGENT_DISPATCH_SCRATCH', 'CODEX_DISPATCH_SCRATCH'],
+  claude: ['HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_BIN'],
   codex: ['HOME', 'CODEX_HOME'],
   mock: ['FEISHU_SESSION_HOST_ALLOW_TEST_RUNNER'],
   echo: ['FEISHU_SESSION_HOST_ALLOW_TEST_RUNNER'],
@@ -259,6 +277,7 @@ export class SessionHostLauncher {
       args: [
         '--user', '--unit=' + sessionHostUnit(key), '--service-type=exec', '--property=KillMode=control-group',
         '--property=UMask=0077', '--working-directory=' + this.releaseDir, '--expand-environment=no',
+        '--property=CollectMode=inactive-or-failed',
         ...(unset.length ? ['--property=UnsetEnvironment=' + unset.join(' ')] : []),
         ...Object.entries(env).map(([name, value]) => '--setenv=' + name + '=' + value),
         '--', this.nodeBin, ...this.hostArgs(provider, key),
@@ -353,18 +372,26 @@ export class SessionHostLauncher {
       ...(this.options.configFile ? ['--config-file', resolve(this.options.configFile)] : [])];
   }
 
-  private async startSystemd(provider: string, key: string, deadline: number): Promise<boolean> {
+  private async startSystemd(provider: string, key: string, deadline: number, execute: SystemdExecutor = run): Promise<boolean> {
     const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
     try {
-      const { stdout } = await run(SYSTEMCTL, ['--user', 'show-environment'], { env: baseEnvironment(), timeout: remaining() });
+      const { stdout } = await execute(SYSTEMCTL, ['--user', 'show-environment'], { env: baseEnvironment(), timeout: remaining() });
       const names = stdout.split('\n').map(line => line.slice(0, line.indexOf('=')));
       const command = this.buildSystemdCommand(provider, key, names);
-      await run(command.executable, command.args, { env: command.env, timeout: remaining() });
+      const start = () => execute(command.executable, command.args, { env: command.env, timeout: remaining() });
+      try {
+        await start();
+      } catch (error) {
+        if (!(error instanceof Error && 'stderr' in error && typeof error.stderr === 'string' &&
+            /already exists|already loaded/i.test(error.stderr))) throw error;
+        const unit = sessionHostUnit(key) + '.service';
+        if (await unitIsLive(unit, undefined, execute)) return true;
+        await resetFailedUnit(unit, execute);
+        await start();
+      }
       return true;
     } catch (error) {
       if (this.fallback && busUnavailable(error)) return false;
-      if (error instanceof Error && 'stderr' in error && typeof error.stderr === 'string'
-          && /already exists|already loaded/i.test(error.stderr)) return true;
       throw new HostError('temporarily_unavailable', busUnavailable(error)
         ? 'systemd user bus is unavailable' : 'systemd session host start failed');
     }

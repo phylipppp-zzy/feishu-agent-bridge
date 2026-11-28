@@ -34,6 +34,7 @@ async function fixture(
   t: TestContext,
   overrides: Partial<Pick<SessionHostServerOptions, 'maxRingEntries' | 'maxRingBytes' | 'snapshotPageBytes' | 'heartbeatMs'>> = {},
   runner?: SessionHostRunner,
+  listen = true,
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'fshi-'));
   const runtimeDir = join(dir, 'run');
@@ -66,7 +67,7 @@ async function fixture(
     journal.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.listen();
+  if (listen) await server.listen();
   const connect = async (options: Partial<ClientOptions> = {}) => {
     const client = await SessionHostClient.connect({
       runtimeDir, key, clientId: 'bridge', bridgeEpoch: registry.allocateBridgeEpoch(), expectedRef: ref, ...options,
@@ -76,6 +77,98 @@ async function fixture(
   };
   return { dir, runtimeDir, paths, secret, journal, registry, server, connect };
 }
+
+function inProcessPeer(t: TestContext, server: SessionHostServer) {
+  const replies = new Map<number, RpcMessage>();
+  const socket = { destroyed: false, end() {}, destroy() { this.destroyed = true; } };
+  const handshakeTimer = setTimeout(() => socket.destroy(), 10_000);
+  t.after(() => clearTimeout(handshakeTimer));
+  const peer = { socket, handshakeTimer, challenged: false, revoked: false, queued: 0,
+    wire: { send(reply: RpcMessage) { if (typeof reply.id === 'number') replies.set(reply.id, reply); } },
+  } as unknown as Parameters<SessionHostServer['receive']>[0];
+  let id = 0;
+  return { peer, socket, replies, send(method: string, params: Fields) {
+    server['receive'](peer, rpcRequest(++id, method, params));
+    return id;
+  } };
+}
+
+test('validated higher-epoch takeover waits for one in-flight command and outlives the handshake timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let entered!: () => void;
+  let finish!: () => void;
+  const commandStarted = new Promise<void>(resolve => { entered = resolve; });
+  const finishCommand = new Promise<void>(resolve => { finish = resolve; });
+  t.after(() => finish());
+  const calls: string[] = [];
+  const { server, journal, secret } = await fixture(t, {}, {
+    capabilities: { steer: 'unsupported' },
+    async execute(command, context) {
+      calls.push(command.operationId);
+      if (command.operationId === 'slow') {
+        entered();
+        await finishCommand;
+      }
+      context.emit({ operationId: command.operationId });
+      return { ok: true };
+    },
+  }, false);
+  const setup = (clientId: string, bridgeEpoch: number) => {
+    const link = inProcessPeer(t, server);
+    const hello = { versions: [1], key, clientNonce: nonce(), clientId, bridgeEpoch };
+    const reply = link.replies.get(link.send('hello', hello));
+    assert.ok(reply && 'result' in reply);
+    const hostNonce = String(object(reply.result).hostNonce);
+    const params = { ...hello, instanceId, hostNonce };
+    return { ...link, attach: () => link.send('attach', { ...params, lastSeq: null, expectedRef: ref,
+      clientMac: handshakeMac(Buffer.from(secret, 'hex'), 'client', params) }) };
+  };
+  const first = setup('bridge-1', 1);
+  const attached = first.attach();
+  await server['serial'];
+  const lease = first.replies.get(attached);
+  assert.ok(lease && 'result' in lease);
+  const sendCommand = (operationId: string) => first.send('command', { ...object(lease.result), ref, operationId,
+    kind: 'work', args: {}, digest: commandDigest('work', {}, null) });
+  sendCommand('slow');
+  await commandStarted;
+  const queued = sendCommand('queued-before-takeover');
+  const second = setup('bridge-2', 2);
+  const takeover = second.attach();
+  try {
+    const rejected = sendCommand('queued-after-takeover');
+    const error = first.replies.get(rejected);
+    assert.ok(error && 'error' in error && error.error.code === 'fenced');
+    assert.equal(journal.getState('bridgeEpoch'), 1);
+    t.mock.timers.tick(10_001);
+    assert.equal(second.socket.destroyed, false);
+    assert.equal(second.replies.has(takeover), false);
+  } finally { finish(); }
+  await server['serial'];
+  assert.deepEqual(calls, ['slow']);
+  const queuedReply = first.replies.get(queued);
+  assert.ok(queuedReply && 'error' in queuedReply && queuedReply.error.code === 'fenced');
+  const takeoverReply = second.replies.get(takeover);
+  assert.ok(takeoverReply && 'result' in takeoverReply);
+  assert.equal(object(takeoverReply.result).barrierSeq, 1);
+  assert.equal(journal.getState('bridgeEpoch'), 2);
+});
+
+test('read-only hello probes cap the nonce cache and reject recent replays', async t => {
+  const { server } = await fixture(t, {}, undefined, false);
+  const link = inProcessPeer(t, server);
+  const params = { versions: [1], key, clientNonce: nonce(), clientId: 'probe', bridgeEpoch: 1 };
+  const firstNonce = params.clientNonce;
+  for (let attempt = 0; attempt < 4100; attempt++) {
+    link.peer.challenged = false;
+    server['hello'](link.peer, params);
+    if (attempt < 4099) params.clientNonce = nonce();
+  }
+  assert.equal(server['seenNonces'].size, 4096);
+  assert.equal(server['seenNonces'].has(firstNonce), false);
+  link.peer.challenged = false;
+  assert.throws(() => server['hello'](link.peer, params), hasCode('unauthorized'));
+});
 
 function rawPeer(t: TestContext, path: string) {
   const socket = createConnection(path);
