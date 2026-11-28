@@ -1,6 +1,7 @@
 {
   "sdkDb": "/home/<user>/.local/share/feishu-unified-bridge/state/sdk.sqlite",
   "runtime": {
+    "sessionHost": { "enabled": true },
     "coreDb": "/home/<user>/.local/share/feishu-unified-bridge/state/core.sqlite",
     "channelDb": "/home/<user>/.local/share/feishu-unified-bridge/state/channel.sqlite",
     "artifactStatePath": "/home/<user>/.local/share/feishu-unified-bridge/state/artifacts.json",

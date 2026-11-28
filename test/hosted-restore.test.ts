@@ -1,0 +1,1129 @@
+import assert from 'node:assert/strict';
+import { fork, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import type { ChannelAction, FeishuPort } from '../src/unified/feishu-channel.js';
+import { FeishuSdkPort, handleSdkCardCallback } from '../src/unified/feishu-sdk-port.js';
+import { AgyAcpTransport } from '../src/unified/agy-transport.js';
+import { AgyAdapter } from '../src/unified/agy-adapter.js';
+import { ClaudeAdapter } from '../src/unified/claude-adapter.js';
+import { CodexAdapter } from '../src/unified/codex-adapter.js';
+import { CodexTransport } from '../src/unified/codex-transport.js';
+import { AgyCatalog } from '../src/unified/agy-catalog.js';
+import { createHostedBridgePort } from '../src/unified/hosted-restore.js';
+import { createIntegratedRuntime, createLiveRuntime, liveRuntimeLifecycle, UnifiedRuntime, validateRuntimeConfig, type RuntimeConfig } from '../src/unified/runtime.js';
+import { isStampedProcessAlive, processStamp, SessionHostLauncher } from '../src/unified/session-host/launcher.js';
+import { SessionHostClient, type ClientOptions } from '../src/unified/session-host/client.js';
+import { SessionHostJournal } from '../src/unified/session-host/journal.js';
+import { SessionHostRegistry } from '../src/unified/session-host/registry.js';
+import { UnifiedStore } from '../src/unified/store.js';
+import { UnifiedCore } from '../src/unified/service.js';
+import { contractError } from '../src/unified/errors.js';
+import { AgyQuotaClient } from '../src/unified/agy-quota.js';
+import type { ChannelCard } from '../src/unified/feishu-cards.js';
+import type { HostedContinuityPort, PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
+import { answerDigest, type Interaction, type Provider, type Session, type Turn } from '../src/unified/contracts.js';
+import type { HostedLiveSnapshot, HostedObservationHandler, HostEvent } from '../src/unified/session-host/hosted-port.js';
+import { HostError, type Fields } from '../src/unified/session-host/protocol.js';
+import { idleRunnerState } from '../src/unified/session-host/server.js';
+
+const filename = fileURLToPath(import.meta.url);
+const releaseDir = resolve(dirname(filename), '../..');
+const identity = { source: 'feishu', subject: 'owner' };
+const destination = 'chat';
+const ref = { provider: 'agy', hostId: 'bridge-fixture', serviceId: 'agy-fixture', nativeSessionId: 'hosted-fixture' } as const;
+const hostRef = [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId] as const;
+const seedOperation = 'bridge-create';
+type OriginalCard = { messageId: string; action: Extract<ChannelAction, { action: 'answer' }> };
+
+function config(dir: string, provider: Provider = 'agy', codexEndpoint = 'codex-proxy://default'): RuntimeConfig {
+  return {
+    coreDb: join(dir, 'core.sqlite'), channelDb: join(dir, 'channel.sqlite'), artifactStatePath: join(dir, 'artifacts'),
+    hostId: ref.hostId, agy: { serviceId: ref.serviceId }, claudeServiceId: 'claude-fixture', codexServiceId: 'codex-fixture',
+    claudeStateDir: dir, codexEndpoint, ownerOpenId: identity.subject,
+    allowedDestinations: [destination], intervalMs: 100, autoResumeOnRestart: true,
+    allowedProjectRoots: [dir], outputRoots: [dir],
+    catalogSources: [{ provider, directory: join(dir, 'catalog'), hostId: ref.hostId, serviceId: `${provider}-fixture` }],
+    sessionHost: { enabled: true, drainTimeoutMs: 2_000 },
+  };
+}
+function lines<T>(path: string): T[] {
+  try { return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as T); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+}
+async function until<T>(read: () => T | undefined | false | Promise<T | undefined | false>, why: string): Promise<T> {
+  const limit = Date.now() + 8_000;
+  while (Date.now() < limit) {
+    const value = await read();
+    if (value !== false && value !== undefined) return value;
+    await sleep(15);
+  }
+  throw new Error(`timed out waiting for ${why}`);
+}
+
+function fakeAcp(dir: string): void {
+  writeFileSync(join(dir, 'acp.mjs'), `
+    import { createInterface } from 'node:readline';
+    import { appendFileSync, existsSync } from 'node:fs';
+    const sessionId = ${JSON.stringify(ref.nativeSessionId)};
+    const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+    const update = update => send({ method: 'session/update', params: { sessionId, update } });
+    const text = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    let prompt, sentOffline = false, offlineComplete = false;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const message = JSON.parse(line);
+      appendFileSync(${JSON.stringify(join(dir, 'native.log'))}, line + '\\n');
+      const { id, method, params } = message;
+      const reply = result => send({ id, result });
+      if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+      else if (method === 'session/new' || method === 'session/load') reply({ sessionId });
+      else if (method === 'session/prompt') {
+        prompt = id;
+        offlineComplete = params.prompt[0]?.text === 'complete offline';
+        text('First chunk.');
+        if (!offlineComplete) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'approve-tool', status: 'pending', kind: 'execute', title: 'Fixture' });
+          send({ id: 'approve-native', method: 'session/request_permission', params: {
+            sessionId, toolCall: { toolCallId: 'approve-tool', kind: 'execute', title: 'Fixture', rawInput: { CommandLine: 'true' } },
+            options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }],
+          } });
+        }
+      } else if (id === 'approve-native' && 'result' in message) {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'approve-tool', status: 'completed' });
+        text(' Original approval accepted.');
+        send({ id: prompt, result: { stopReason: 'end_turn' } });
+      } else if (id !== undefined) reply({});
+    });
+    setInterval(() => {
+      if (prompt === undefined || sentOffline || !existsSync(${JSON.stringify(join(dir, 'emit-offline'))})) return;
+      sentOffline = true;
+      text(' Offline continuation.');
+      if (offlineComplete) send({ id: prompt, result: { stopReason: 'end_turn' } });
+      appendFileSync(${JSON.stringify(join(dir, 'native.log'))}, JSON.stringify({ offline: true }) + '\\n');
+    }, 20).unref();
+  `);
+}
+
+function fakeClaude(dir: string, offlineCompletion: boolean): string {
+  const script = join(dir, 'claude-host.mjs');
+  writeFileSync(script, `
+    import { appendFileSync, existsSync } from 'node:fs';
+    import { setTimeout as sleep } from 'node:timers/promises';
+    import { FakeQuery } from ${JSON.stringify(new URL('./claude-fake-query.js', import.meta.url).href)};
+    import { ClaudeSessionHostRunner } from ${JSON.stringify(new URL('../src/unified/session-host/providers/claude-runner.js', import.meta.url).href)};
+    import { runSessionHost } from ${JSON.stringify(new URL('../src/unified/session-host/host-main.js', import.meta.url).href)};
+    const args = Object.fromEntries(Array.from({ length: (process.argv.length - 2) / 2 }, (_, i) =>
+      [process.argv[2 + 2*i], process.argv[3 + 2*i]]));
+    const log = value => appendFileSync(${JSON.stringify(join(dir, 'native.log'))}, JSON.stringify(value) + '\\n');
+    const sdk = {
+      listSessions: async () => [], getSessionMessages: async () => [],
+      query: ({ prompt, options }) => {
+        const fake = new FakeQuery(options, prompt);
+        const emit = event => fake.emit({ type: 'stream_event', event, session_id: fake.sessionId, parent_tool_use_id: null });
+        const delta = text => emit({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } });
+        void (async () => {
+          const input = await fake.nextMessage(1, 5000);
+          log({ method: 'session/prompt' });
+          emit({ type: 'message_start', message: { id: 'claude-stream' } });
+          emit({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+          delta('First chunk.');
+          const toolId = 'claude-tool-id';
+          const answer = ${offlineCompletion} ? null : options.canUseTool('AskUserQuestion', {
+            questions: [{ question: 'Which option?', options: [{ label: 'A' }] }],
+          }, { signal: new AbortController().signal, suggestions: [], toolUseID: toolId, requestId: 'request' });
+          while (!existsSync(${JSON.stringify(join(dir, 'emit-offline'))})) await sleep(20);
+          delta(' Offline continuation.');
+          log({ offline: true });
+          if (answer) {
+            log({ id: 'approve-native', decision: await answer });
+            fake.emit({ type: 'user', session_id: fake.sessionId, message: { content: [
+              { type: 'tool_result', tool_use_id: toolId, content: 'answered' },
+            ] } });
+          }
+          emit({ type: 'message_stop' });
+          fake.result([input.uuid]);
+        })().catch(error => log({ error: String(error) }));
+        return fake;
+      },
+    };
+    await runSessionHost({
+      provider: args['--provider'], key: args['--key'], stateDir: args['--state-dir'], runtimeDir: args['--runtime-dir'],
+      releaseDir: args['--release-dir'], configFile: args['--config-file'],
+    }, (_provider, config, bootstrap) => new ClaudeSessionHostRunner({
+      ...bootstrap, stateDir: config.claudeStateDir, sdk, approvalPolicy: { enabled: false },
+    }));
+  `);
+  return script;
+}
+
+async function fakeCodex(t: TestContext, dir: string, offlineCompletion: boolean): Promise<string> {
+  type Socket = { on(event: 'message', handle: (data: Buffer) => void): void; send(data: string): void; terminate(): void };
+  const { WebSocketServer } = createRequire(import.meta.url)('ws') as {
+    WebSocketServer: new (options: { host: string; port: number }) => NodeJS.EventEmitter & {
+      address(): { port: number }; clients: Set<Socket>; close(done: () => void): void;
+    };
+  };
+  const ws = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const threadId = 'codex-hosted-fixture';
+  const turn = { id: 'codex-turn', status: 'inProgress', items: [] as Fields[] };
+  const thread = () => ({ id: threadId, cwd: dir, name: 'Fixture', status: { type: 'idle' }, turns: [] });
+  const log = (value: Fields) => appendFileSync(join(dir, 'native.log'), JSON.stringify(value) + '\n');
+  let offline: NodeJS.Timeout | undefined;
+  t.after(async () => {
+    if (offline) clearInterval(offline);
+    for (const socket of ws.clients) socket.terminate();
+    await new Promise<void>(done => ws.close(done));
+  });
+  ws.on('connection', (socket: Socket) => socket.on('message', data => {
+    const { id, method } = JSON.parse(data.toString()) as Fields;
+    const send = (value: Fields) => socket.send(JSON.stringify(value));
+    const reply = (result: Fields) => send({ id, result });
+    const notify = (method: string, data: Fields) => send({ method, params: { threadId, turnId: turn.id, ...data } });
+    const delta = (delta: string) => notify('item/agentMessage/delta', { itemId: 'message', delta });
+    const complete = () => {
+      notify('item/completed', { item: { id: 'message', type: 'agentMessage', text: 'First chunk. Offline continuation.' } });
+      notify('turn/completed', { turn: { ...turn, status: 'completed' } });
+    };
+    if (method === 'initialize') reply({});
+    else if (method === 'thread/start' || method === 'thread/read') reply({ thread: thread() });
+    else if (method === 'turn/start') {
+      log({ method: 'session/prompt' });
+      notify('turn/started', { turn });
+      reply({ turn });
+      delta('First chunk.');
+      if (!offlineCompletion) send({ id: 'approve-native', method: 'item/commandExecution/requestApproval',
+        params: { threadId, turnId: turn.id, itemId: 'approval', command: 'true', availableDecisions: ['accept', 'decline'] } });
+      offline = setInterval(() => {
+        try { readFileSync(join(dir, 'emit-offline')); } catch { return; }
+        clearInterval(offline);
+        delta(' Offline continuation.');
+        log({ offline: true });
+        if (offlineCompletion) complete();
+      }, 20);
+    } else if (id === 'approve-native') {
+      log({ id });
+      notify('serverRequest/resolved', { requestId: id });
+      complete();
+    }
+  }));
+  await once(ws, 'listening');
+  return `ws://127.0.0.1:${ws.address().port}`;
+}
+
+async function bridgeWorker(dir: string): Promise<void> {
+  const { provider, codexEndpoint, hostEntryScript } = JSON.parse(readFileSync(join(dir, 'providers.json'), 'utf8')) as {
+    provider: Provider; codexEndpoint?: string; hostEntryScript?: string;
+  };
+  const runtimeConfig = config(dir, provider, codexEndpoint);
+  const serviceId = `${provider}-fixture`;
+  const catalog = { brainDir: join(dir, 'brain'), dbPath: join(dir, 'summaries.sqlite') };
+  const local = provider === 'claude' ? new ClaudeAdapter(ref.hostId, serviceId, dir) :
+    provider === 'codex' ? new CodexAdapter(new CodexTransport(runtimeConfig.codexEndpoint), ref.hostId, serviceId) :
+      new AgyAdapter(new AgyAcpTransport(), new AgyCatalog(catalog), ref.hostId, serviceId);
+  const approvalPolicy = { enabled: false };
+  const bootstrap = provider === 'claude' ? { claudeStateDir: dir, approvalPolicy } :
+    provider === 'codex' ? { codexEndpoint: runtimeConfig.codexEndpoint, approvalPolicy } :
+      { catalog, approvalPolicy, transport: { agyBin: process.execPath, prependArgs: [join(dir, 'acp.mjs')], sandbox: false } };
+  const registry = new SessionHostRegistry(dir);
+  const bridgeEpoch = registry.allocateBridgeEpoch();
+  registry.close();
+  const hosted = createHostedBridgePort({
+    local, hostId: ref.hostId, serviceId, releaseDir, stateDir: dir, runtimeDir: join(dir, 'run'),
+    bridgeEpoch, detachedOnly: true, allowDetachedFallback: true, requestTimeoutMs: 3_000,
+    config: bootstrap, ...(hostEntryScript ? { hostEntryScript } : {}),
+  });
+  let crashBeforeAck = false;
+  const base = new Proxy(hosted, { get(target, key) {
+    if (key === 'commitAck') return async (...args: Parameters<NonNullable<HostedContinuityPort['commitAck']>>) => {
+      if (crashBeforeAck) {
+        writeFileSync(join(dir, 'committed-without-ack'), String(args[1]));
+        await new Promise<never>(() => {});
+      }
+      return target.commitAck!(...args);
+    };
+    return Reflect.get(target, key);
+  } });
+  let receivingStopped = false;
+  const deliveryLog = join(dir, 'feishu.log');
+  const record = (kind: 'send' | 'update', messageId: string, card: ChannelCard, deliveryId: string) => {
+    appendFileSync(deliveryLog, JSON.stringify({ kind, messageId, card, deliveryId, receivingStopped }) + '\n');
+  };
+  const feishu: FeishuPort = {
+    stopReceiving: () => { receivingStopped = true; },
+    async send(_destination, card, deliveryId, guard) {
+      await guard?.();
+      const messageId = `feishu-${deliveryId}`;
+      record('send', messageId, card, deliveryId);
+      return messageId;
+    },
+    async update(_destination, messageId, card, deliveryId, guard) {
+      await guard?.();
+      record('update', messageId, card, deliveryId);
+    },
+    async sendFile() {},
+  };
+  const runtime = await createIntegratedRuntime(runtimeConfig, feishu, [base]);
+  const mappedSession = () => runtime.store.listSessions().find(session => session.native.provider === provider);
+  const snapshot = () => {
+    const mapped = mappedSession();
+    if (!mapped) return null;
+    return { ...runtime.store.snapshot(mapped.sessionId).value, cursor: runtime.store.getHostedCursor(mapped.sessionId),
+      pendingVerification: runtime.core.isPendingHostedVerification(mapped.sessionId),
+      survived: runtime.core.didHostedSessionSurvive(mapped.sessionId), cards: runtime.channel.listInteractionCards(),
+      candidate: runtime.channel.peekRestartResumeCandidate(mapped.sessionId) };
+  };
+  const send = (message: object) => new Promise<void>((resolve, reject) => {
+    process.send!(message, (error: Error | null) => { if (error) reject(error); else resolve(); });
+  });
+  async function handle(command: string, input: string | OriginalCard | undefined): Promise<unknown> {
+    switch (command) {
+      case 'seed': {
+        await runtime.core.createSession({ context: { operationId: seedOperation, idempotencyKey: seedOperation,
+          targetId: 'new:chat', expectedRevision: 0, controlGeneration: 0, identity },
+        payload: { provider, project: dir, model: null } });
+        const op = await runtime.core.dispatch(seedOperation);
+        assert.equal(op.status, 'completed');
+        const session = mappedSession()!;
+        assert.ok(runtime.store.getHostedCursor(session.sessionId), JSON.stringify(await runtime.core.health()));
+        await runtime.channel.handle({ eventId: 'bridge-attach', destination, identity }, { action: 'attach', ...session.native, mode: 'interactive' });
+        const binding = runtime.channel.bindingsForRestore().find(value => value.sessionId === session.sessionId);
+        if (!binding) {
+          const operation = runtime.channel.operationForEvent('bridge-attach');
+          assert.ok(operation);
+          await runtime.channel.advanceOperation(operation.operationId);
+        }
+        assert.equal(runtime.channel.accessMode(destination), 'interactive');
+        await runtime.handleTrusted({ eventId: 'initial-input', destination, identity },
+          { action: 'input', text: String(input), mode: 'new' });
+        await runtime.flushInteractive();
+        return snapshot();
+      }
+      case 'snapshot': await runtime.flushInteractive(); return snapshot();
+      case 'restore': await runtime.restoreBindings(); await runtime.flushInteractive(); return snapshot();
+      case 'answer': {
+        const card = input as OriginalCard;
+        await runtime.handleTrusted({ eventId: 'old-feishu-card', destination, identity, cardMessageId: card.messageId }, card.action);
+        await runtime.flushInteractive();
+        return snapshot();
+      }
+      case 'fault': crashBeforeAck = true; return true;
+      case 'close': await runtime.close(); return true;
+      default: throw new Error('unknown bridge command');
+    }
+  }
+  process.on('message', ({ command, input }: { command: string; input?: string | OriginalCard }) => {
+    void (async () => {
+      try {
+        await send({ value: await handle(command, input) });
+        if (command === 'close') process.disconnect();
+      } catch (error) {
+        await send({ error: error instanceof Error ? error.stack : JSON.stringify(error) });
+      }
+    })();
+  });
+  process.once('SIGTERM', () => { void runtime.close().then(() => process.disconnect()); });
+  await send({ value: bridgeEpoch });
+}
+
+type WorkerState = NonNullable<ReturnType<UnifiedStore['snapshot']>['value']> & {
+  cursor: ReturnType<UnifiedStore['getHostedCursor']>;
+  pendingVerification: boolean;
+  survived: boolean;
+  cards: Array<{ messageId: string; interactionId: string; revision: number }>;
+  candidate: unknown;
+};
+function nextReply<T>(child: ChildProcess): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const exited = (code: number | null, signal: string | null) => reject(new Error(`bridge exited: ${code ?? signal}`));
+    child.once('exit', exited);
+    child.once('message', ({ error, value }: { error?: string; value: T }) => {
+      child.off('exit', exited);
+      if (error) reject(new Error(error)); else resolve(value);
+    });
+  });
+}
+
+async function startBridge(t: TestContext, dir: string) {
+  const child = fork(filename, [], { cwd: dir, env: { ...process.env, HOSTED_RESTORE_TEST_WORKER: dir }, execArgv: ['--no-warnings'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  const epoch = await nextReply<number>(child);
+  return {
+    child, epoch,
+    async call<T>(command: string, input?: string | OriginalCard): Promise<T> {
+      const reply = nextReply<T>(child);
+      child.send({ command, input });
+      return reply;
+    },
+    async stop(signal: 'SIGTERM' | 'SIGKILL') {
+      const exit = once(child, 'exit');
+      child.kill(signal);
+      const [code, actualSignal] = await exit;
+      if (signal === 'SIGTERM') assert.equal(code, 0);
+      else assert.equal(actualSignal, signal);
+    },
+  };
+}
+
+type Delivery = { kind: 'send' | 'update'; messageId: string; card: ChannelCard; deliveryId: string };
+
+async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send() { return 'card'; }, async update() {}, async sendFile() {} }) {
+  const dir = mkdtempSync(join(tmpdir(), 'hr-projection-'));
+  mkdirSync(join(dir, 'catalog'));
+  const cfg = config(dir);
+  const available = { status: 'available' } as const;
+  const nativeSession: Session = { native: ref, project: dir, title: 'Fixture', status: 'waiting_approval', revision: 8,
+    sessionId: ref.nativeSessionId,
+    control: { serviceId: ref.serviceId, owner: ref.serviceId, generation: 9, input: 'available', operationId: null, reason: null },
+    capabilities: { view: available, send: available, queue: available, answer: available, approve: available,
+      steer: { status: 'unsupported', reason: 'ACP' }, interrupt: available, handoff: available, files: available, config: available },
+  };
+  const nativeInteraction: Interaction = { interactionId: 'original-approval', sessionId: ref.nativeSessionId, turnId: 'turn',
+    nativeRequestId: 'native-request', connectionGeneration: 5, revision: 4, status: 'awaiting_answer', expiresAt: null,
+    kind: 'approval', tool: 'Bash', action: 'Run tool', scope: 'this_request', toolInputDigest: 'digest', nativeResult: null };
+  const nativeTurn: Turn = { turnId: 'turn', sessionId: ref.nativeSessionId, status: 'running', inputId: null,
+    startedAt: new Date().toISOString(), endedAt: null, model: null, outputIds: [] };
+  const session = { ...nativeSession, sessionId: 'mapped-session' };
+  const store = new UnifiedStore(cfg.coreDb);
+  store.attachSession({ operationId: 'hosted-attach', idempotencyKey: 'hosted-attach', targetId: session.sessionId,
+    expectedRevision: 0, controlGeneration: 0, identity }, session, { mode: 'interactive' }, 5,
+  { messages: [], turns: [nativeTurn], interactions: [nativeInteraction] });
+  store.setHostedCursor(session.sessionId, { instanceId: 'original-host', lastSeq: 5, releaseDir });
+  store.close();
+  let handler: HostedObservationHandler | undefined;
+  let acks: number[] = [];
+  let attachCalls = 0;
+  let detachCalls = 0;
+  let closeOptions: { detachOnly?: boolean } | undefined;
+  const inputReceipts = new Map<string, string>();
+  const journalReceipts = new Map<string, unknown>();
+  const offsets: Array<{ connection: number; control: number } | null> = [];
+  let instanceId = 'original-host';
+  let attachedInstance: string | undefined;
+  const live: HostedLiveSnapshot = { session: nativeSession, turns: [nativeTurn], messages: [], interactions: [nativeInteraction],
+    activeTurnId: nativeTurn.turnId, connectionGeneration: 5, controlGeneration: 9, toolProgress: [], hasResidual: false, residualUnknown: false };
+  let mutateBeforeCommit: (() => void) | undefined;
+  const base = new AgyAdapter(new AgyAcpTransport(), new AgyCatalog({ brainDir: dir }), ref.hostId, ref.serviceId);
+  const port: HostedContinuityPort = Object.assign(base, {
+    hostedContinuity: true,
+    probe: async () => ({ status: 'alive' as const, instanceId, releaseDir }),
+    hostedInstanceId: () => attachedInstance,
+    hasActiveNativeSession: () => !!attachedInstance && live.session?.control.input === 'available',
+    async attachHosted() {
+      attachCalls++;
+      mutateBeforeCommit?.();
+      attachedInstance = instanceId;
+      return { mode: 'snapshot' as const, instanceId, releaseDir, barrierSeq: 6, connectionGeneration: 17,
+        controlGeneration: 18, replayedEvents: [], snapshot: { snapshotId: 'snapshot', barrierSeq: 6, ref: hostRef,
+          events: [], state: { ...idleRunnerState, data: live } } };
+    },
+    async commitAck(_ref: typeof ref, seq: number) {
+      assert.equal(runtime.store.getHostedCursor(session.sessionId)?.lastSeq, seq);
+      acks.push(seq);
+    },
+    async detachHosted() { detachCalls++; attachedInstance = undefined; },
+    setHostedGenerationOffset(_ref: typeof ref, offset: { connection: number; control: number } | null) { offsets.push(offset); },
+    readHostedInputReceipt(_ref: typeof ref, _instanceId: string, operationId: string) {
+      return inputReceipts.get(operationId) ?? null;
+    },
+    readHostedReceipt(_ref: typeof ref, _instanceId: string, operationId: string) {
+      const input = inputReceipts.get(operationId);
+      const receipt = journalReceipts.get(operationId) ?? (input ? { status: 'submitted', nativeReference: input } : undefined);
+      return receipt ? { state: 'terminal' as const, digest: 'fixture-digest', receipt } : undefined;
+    },
+    setHostedObservationHandler(value: HostedObservationHandler | undefined) { handler = value; },
+    async close(options?: { detachOnly?: boolean }) { closeOptions = options; },
+  });
+  const runtime = await createIntegratedRuntime(cfg, feishu, [port]);
+  t.after(async () => {
+    try { await runtime.close(); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  const emit = (seq: number, observation: PlatformObservation) => handler!(observation, {
+    instanceId: 'original-host', seq, ref: hostRef, connectionGeneration: 17, lease: 'lease', observation,
+  } satisfies HostEvent);
+  return {
+    runtime, session, nativeInteraction, emit, inputReceipts, journalReceipts, live, port, offsets,
+    setInstance(value: string) { instanceId = value; },
+    setBeforeCommit(callback: () => void) { mutateBeforeCommit = callback; },
+    get acks() { return acks; }, get attaches() { return attachCalls; }, get detaches() { return detachCalls; },
+    get closeOptions() { return closeOptions; },
+    resetAcks() { acks = []; },
+  };
+}
+
+function e2e(mode: 'graceful' | 'kill' | 'commit-before-ack', provider: Provider = 'agy') {
+  test(`Bridge B restores a live ${provider} UDS host after ${mode}`, { timeout: 25_000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'hr-'));
+    mkdirSync(join(dir, 'catalog'));
+    const registry = new SessionHostRegistry(dir);
+    t.after(async () => {
+      const host = registry.listActiveInstances()[0];
+      if (host && isStampedProcessAlive(host)) {
+        process.kill(host.pid, 'SIGTERM');
+        await until(() => !isStampedProcessAlive(host), 'host cleanup');
+      }
+      registry.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const offlineCompletion = mode === 'kill';
+    const peer = provider === 'codex' ? { codexEndpoint: await fakeCodex(t, dir, offlineCompletion) } :
+      provider === 'claude' ? { hostEntryScript: fakeClaude(dir, offlineCompletion) } : (fakeAcp(dir), {});
+    writeFileSync(join(dir, 'providers.json'), JSON.stringify({ provider, ...peer }));
+    const first = await startBridge(t, dir);
+    await first.call('seed', offlineCompletion ? 'complete offline' : 'wait for approval');
+    const before = await until(async () => {
+      const state = await first.call<WorkerState>('snapshot');
+      return !!state.cursor && state.turns.some(turn => turn.status === 'running') &&
+        (offlineCompletion || state.cards.length === 1) && state;
+    }, 'running turn and original card');
+    const nativeRef = before.session.native;
+    const tuple = [nativeRef.provider, nativeRef.hostId, nativeRef.serviceId, nativeRef.nativeSessionId] as const;
+    const host = registry.getInstanceByRef(tuple)!;
+    const original = before.interactions.find(interaction => interaction.status === 'awaiting_answer');
+    const card = before.cards[0];
+    if (mode === 'commit-before-ack') {
+      await first.call('fault');
+      writeFileSync(join(dir, 'emit-offline'), '');
+      const seq = await until(() => {
+        try { return Number(readFileSync(join(dir, 'committed-without-ack'), 'utf8')); } catch { return false; }
+      }, 'SQLite commit before ACK');
+      const journal = new SessionHostJournal(dir, host.key);
+      try { assert.ok(journal.listUnackedEvents(host.instanceId).some(event => event.seq === seq)); }
+      finally { journal.close(); }
+      const core = new DatabaseSync(config(dir).coreDb, { readOnly: true });
+      try { assert.equal(core.prepare('SELECT last_seq FROM hosted_cursors').get()?.last_seq, seq); } finally { core.close(); }
+    }
+    await first.stop(mode === 'graceful' ? 'SIGTERM' : 'SIGKILL');
+    assert.ok(isStampedProcessAlive(host));
+    writeFileSync(join(dir, 'emit-offline'), '');
+    await sleep(2_000);
+    assert.ok(lines<{ offline?: boolean }>(join(dir, 'native.log')).some(message => message.offline));
+    const second = await startBridge(t, dir);
+    assert.ok(second.epoch > first.epoch);
+    const beforeVerification = await second.call<WorkerState>('snapshot');
+    assert.equal(beforeVerification.pendingVerification, true);
+    assert.equal(beforeVerification.session.control.generation, before.session.control.generation);
+    if (!offlineCompletion) assert.deepEqual(beforeVerification.interactions[0], original);
+    const restored = await second.call<WorkerState>('restore');
+    assert.equal(restored.survived, true);
+    assert.equal(restored.pendingVerification, false);
+    assert.equal(restored.session.control.generation, before.session.control.generation);
+    assert.equal(restored.cursor?.instanceId, host.instanceId);
+    assert.equal(restored.candidate, null);
+    const reused = registry.getInstanceByRef(tuple)!;
+    assert.deepEqual([reused.pid, reused.startTicks], [host.pid, host.startTicks]);
+    if (!offlineCompletion) {
+      assert.deepEqual(restored.interactions[0], original);
+      assert.deepEqual(restored.cards[0], card);
+      const answer: OriginalCard = { messageId: card!.messageId, action: {
+        action: 'answer', interactionId: original!.interactionId, revision: original!.revision, connectionGeneration: original!.connectionGeneration,
+        toolInputDigest: original!.toolInputDigest, answer: original!.kind === 'question_group'
+          ? { kind: 'question_group', answers: { '0': ['A'] } }
+          : { kind: 'approval', decision: 'allow', scope: 'this_request' },
+      } };
+      await second.call('answer', answer);
+      await second.call('answer', answer).catch(error => {
+        assert.match(String(error), /approval already resolved|interaction_expired/);
+      });
+    }
+    const complete = await until(async () => {
+      const state = await second.call<WorkerState>('snapshot');
+      const projected = lines<Delivery>(join(dir, 'feishu.log')).some(delivery =>
+        delivery.deliveryId.startsWith('turn-reply:') && delivery.card.text.includes('Offline continuation.'));
+      return state.turns.some(turn => turn.status === 'completed') && projected && state;
+    }, 'completion projected after restoration');
+    assert.equal(complete.turns.length, 1);
+    const assistant = complete.messages.filter(message => message.role === 'assistant');
+    assert.equal(assistant.length, 1);
+    assert.match(JSON.stringify(assistant), /First chunk\.(?:\\n|\s)+Offline continuation\./);
+    if (!offlineCompletion) {
+      assert.equal(complete.interactions[0]?.status, 'resolved');
+      if (provider === 'claude') assert.deepEqual(complete.interactions[0]?.nativeResult, { status: 'unknown', source: 'claude_tool_result' });
+      else if (provider === 'codex') assert.deepEqual(complete.interactions[0]?.nativeResult, { status: 'unknown', source: 'unknown' });
+      else assert.equal(complete.interactions[0]?.nativeResult?.status, 'accepted');
+    }
+    const native = lines<{ id?: string; method?: string }>(join(dir, 'native.log'));
+    assert.equal(native.filter(message => message.id === 'approve-native').length, offlineCompletion ? 0 : 1);
+    assert.equal(native.filter(message => message.method === 'session/prompt').length, 1);
+    assert.equal(native.filter(message => message.method === 'session/load').length, 0);
+    const cards = lines<Delivery>(join(dir, 'feishu.log'));
+    assert.ok(cards.filter(delivery => delivery.kind === 'send' && delivery.deliveryId.startsWith('stream:')).length <= 1);
+    assert.equal(cards.filter(delivery => delivery.kind === 'send' && delivery.deliveryId.startsWith('turn-reply:')).length, 1);
+    assert.ok(!JSON.stringify(cards).includes('服务刚刚完成重启恢复'));
+    await second.stop('SIGTERM');
+  });
+}
+
+if (process.env.HOSTED_RESTORE_TEST_WORKER) {
+  await bridgeWorker(process.env.HOSTED_RESTORE_TEST_WORKER);
+} else {
+  e2e('graceful');
+  e2e('kill');
+  e2e('commit-before-ack');
+  e2e('graceful', 'claude');
+  e2e('kill', 'claude');
+  e2e('graceful', 'codex');
+  e2e('kill', 'codex');
+
+  test('integrated scope wrapper keeps the hosted barrier, native approval and detach semantics', async t => {
+    const f = await sessionFixture(t);
+    const { core, store } = f.runtime;
+    const id = f.session.sessionId;
+    assert.equal(core.isPendingHostedVerification(id), true);
+    const original = await core.getInteraction(f.nativeInteraction.interactionId);
+    assert.equal(original.status, 'awaiting_answer');
+    assert.equal((await core.getSnapshot(id)).value.session.control.generation, 9);
+    const answer = { kind: 'approval', decision: 'allow', scope: 'this_request' } as const;
+    const request = { context: { operationId: 'old-real-answer', idempotencyKey: 'old-real-answer', targetId: id,
+      expectedRevision: original.revision, controlGeneration: 9, identity },
+      interactionId: original.interactionId, expectedConnectionGeneration: original.connectionGeneration,
+      toolInputDigest: original.toolInputDigest, answer };
+    await assert.rejects(core.resolveInteraction(request), /hosted continuity verification pending/);
+    f.setBeforeCommit(() => {
+      assert.equal(store.getHostedCursor(id)?.lastSeq, 5);
+      assert.deepEqual(f.acks, []);
+    });
+    assert.equal(await core.restoreInteractiveWithOutcome(id, identity, async () => true), 'restored');
+    assert.equal(f.attaches, 1);
+    assert.deepEqual(f.acks, [6]);
+    assert.deepEqual(store.getInteraction(original.interactionId), original);
+    assert.deepEqual(store.getNativeInteraction(original.interactionId), f.nativeInteraction);
+    assert.equal(store.connectionGeneration(id), 5);
+    assert.equal(store.getSession(id).control.generation, 9);
+    await core.resolveInteraction(request);
+    assert.equal(store.claimOutbox(request.context.operationId), true);
+    f.resetAcks();
+    const observation = { type: 'interaction', ref, interaction: { ...f.nativeInteraction, status: 'resolved',
+      nativeResult: { status: 'accepted', answer, source: 'fixture' } },
+      responseEvidence: { operationId: request.context.operationId, interactionId: original.interactionId,
+        nativeRequestId: original.nativeRequestId, connectionGeneration: 5, answerDigest: answerDigest(answer) } } as const;
+    await f.emit(7, observation);
+    const revision = store.getInteraction(original.interactionId).revision;
+    await f.emit(7, observation);
+    assert.equal(store.getOperation(request.context.operationId).status, 'completed');
+    assert.equal(store.getInteraction(original.interactionId).revision, revision);
+    assert.deepEqual(f.acks, [7, 7]);
+    await f.runtime.close();
+    assert.deepEqual(f.closeOptions, { detachOnly: true });
+  });
+
+  test('authorization changes after attach detach only that lease and keep the cursor fenced', async t => {
+    const f = await sessionFixture(t);
+    let authorized = true;
+    f.setBeforeCommit(() => { authorized = false; });
+    await assert.rejects(f.runtime.core.restoreInteractive(f.session.sessionId, identity, async () => authorized),
+      /hosted restore authorization changed/);
+    assert.deepEqual(f.acks, []);
+    assert.equal(f.detaches, 1);
+    assert.equal(f.runtime.core.isPendingHostedVerification(f.session.sessionId), true);
+    assert.equal(f.runtime.store.getHostedCursor(f.session.sessionId)?.lastSeq, 5);
+    assert.equal(f.runtime.store.getInteraction(f.nativeInteraction.interactionId).status, 'awaiting_answer');
+  });
+
+  test('a durable hosted input receipt links an unacknowledged bridge operation to its turn', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const session = store.getSession(f.session.sessionId);
+    const context = { operationId: 'unacknowledged-input', idempotencyKey: 'unacknowledged-input', targetId: session.sessionId,
+      expectedRevision: session.revision, controlGeneration: session.control.generation, identity };
+    store.registerOperation(context, 'submitInput', { context, mode: 'new', blocks: [{ type: 'text', text: 'original' }] });
+    assert.equal(store.claimOutbox(context.operationId), true);
+    f.inputReceipts.set(context.operationId, 'turn');
+    await core.restoreInteractive(session.sessionId, identity, async () => true);
+    assert.deepEqual(store.operationTurn(context.operationId), { sessionId: session.sessionId, turnId: 'turn' });
+    assert.equal(store.getOperation(context.operationId).status, 'accepted');
+    assert.deepEqual(f.acks, [6]);
+    const turn = store.listTurns(session.sessionId)[0]!;
+    await f.emit(7, { type: 'turn', ref, connectionGeneration: 5,
+      turn: { ...turn, sessionId: ref.nativeSessionId, status: 'completed', endedAt: new Date().toISOString() } });
+    assert.equal(store.getOperation(context.operationId).status, 'completed');
+    assert.equal(store.hasUnsettledInput(session.sessionId, []), false);
+  });
+
+  test('explicit quarantine recovery offsets both fresh-host generations before checking the quarantine fence', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const { sessionId: id, native } = f.session;
+    store.quarantineRecovery(id, 'unknown release', 12);
+    const staged = new DatabaseSync(f.runtime.config.coreDb);
+    staged.prepare('INSERT INTO hosted_generation_offsets VALUES(?,?,?)').run(id, 40, 30);
+    staged.close();
+    f.setInstance('replacement-host');
+    f.live.session = { ...f.live.session!, status: 'idle', control: { ...f.live.session!.control, generation: 1 } };
+    f.live.connectionGeneration = 1;
+    f.live.controlGeneration = 1;
+    f.live.turns = [];
+    f.live.activeTurnId = null;
+    f.live.interactions = [];
+    t.mock.method(f.port, 'read', async () => ({
+      session: f.live.session!, connectionGeneration: 1, turns: [], interactions: [], messages: [],
+    }));
+    t.mock.method(f.port, 'resume', async () => {
+      assert.equal(store.getHostedCursor(id), null);
+      assert.equal(store.getHostedGenerationOffset(id), null);
+      assert.equal(store.getRecoveryQuarantine(id)?.generation, 12);
+      assert.deepEqual(f.offsets, [null]);
+      return { status: 'submitted', nativeReference: native.nativeSessionId, connectionGeneration: 1 };
+    });
+    const op = await core.attachSession({
+      context: { operationId: 'recover-quarantine', idempotencyKey: 'recover-quarantine', targetId: id,
+        expectedRevision: f.session.revision, controlGeneration: f.session.control.generation, identity },
+      payload: { ...native, mode: 'interactive' },
+    }, { allowQuarantineRecovery: true });
+    assert.equal(op.status, 'completed');
+    assert.equal(store.recoveryQuarantined(id), false);
+    assert.equal(store.connectionGeneration(id), 13);
+    assert.equal(store.getSession(id).control.generation, 10);
+    assert.deepEqual(store.getHostedGenerationOffset(id), { connection: 12, control: 9 });
+    assert.deepEqual(f.offsets.at(-1), { connection: 12, control: 9 });
+    assert.equal(store.getHostedCursor(id)?.instanceId, 'replacement-host');
+    assert.equal(core.isPendingHostedVerification(id), false);
+  });
+
+  test('a verified replacement clears its stale offset when the snapshot needs no new translation', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const id = f.session.sessionId;
+    const db = new DatabaseSync(f.runtime.config.coreDb);
+    db.prepare('INSERT INTO hosted_generation_offsets VALUES(?,?,?)').run(id, 40, 30);
+    db.close();
+    f.setInstance('replacement-host');
+    f.live.session = { ...f.live.session!, status: 'read_only',
+      control: { ...f.live.session!.control, generation: 12, owner: null, input: 'unavailable' } };
+    f.live.connectionGeneration = 7;
+    f.live.controlGeneration = 12;
+    f.live.interactions = [];
+    await core.restoreInteractive(id, identity, async () => true);
+    assert.equal(store.getHostedCursor(id)?.instanceId, 'replacement-host');
+    assert.equal(store.getHostedGenerationOffset(id), null);
+    assert.deepEqual(f.offsets, [null]);
+  });
+
+  test('requestControl on a released session commits the new hosted barrier before returning', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const { sessionId: id, native } = f.session;
+    const original = store.getSession(id);
+    const context = { operationId: 'release', idempotencyKey: 'release', targetId: id,
+      identity, expectedRevision: original.revision, controlGeneration: original.control.generation };
+    store.registerOperation(context, 'releaseControl', {});
+    assert.equal(store.claimOutbox('release'), true);
+    store.completeControl('release', { ...original, status: 'read_only',
+      control: { ...original.control, owner: null, input: 'unavailable', generation: 10 } });
+    f.setInstance('acquired-host');
+    f.live.session = { ...f.live.session!, status: 'read_only',
+      control: { ...f.live.session!.control, owner: null, input: 'unavailable', generation: 0 } };
+    f.live.connectionGeneration = null;
+    f.live.controlGeneration = 0;
+    f.live.interactions = [];
+    f.live.turns = [];
+    f.live.activeTurnId = null;
+    t.mock.method(f.port, 'control', async (...[_ref, action, guard]: Parameters<PlatformPort['control']>) => {
+      assert.equal(action, 'acquire');
+      assert.equal(guard.expectedControlGeneration, 0);
+      assert.equal(guard.expectedConnectionGeneration, null);
+      guard.assertCurrent();
+      f.live.controlGeneration = 1;
+      f.live.connectionGeneration = 1;
+      f.live.session = { ...f.live.session!, status: 'idle',
+        control: { ...f.live.session!.control, owner: native.serviceId, input: 'available', generation: 1 } };
+      return { status: 'submitted', nativeReference: native.nativeSessionId, connectionGeneration: 1 };
+    });
+    t.mock.method(f.port, 'read', async () => ({
+      session: f.live.session!, connectionGeneration: 1, turns: [], interactions: [], messages: [],
+    }));
+    const request = await core.requestControl({
+      context: { ...context, operationId: 'acquire', idempotencyKey: 'acquire',
+        expectedRevision: store.getSession(id).revision, controlGeneration: 10 },
+      payload: { owner: native.serviceId, strategy: 'wait' },
+    });
+    assert.equal((await core.dispatch(request.operationId)).status, 'completed');
+    assert.equal(store.getHostedCursor(id)?.instanceId, 'acquired-host');
+    assert.deepEqual(f.acks, [6]);
+    assert.equal(core.isPendingHostedVerification(id), false);
+  });
+
+  test('restore settles journaled settings and merged inputs without colliding with an existing turn owner', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const id = f.session.sessionId;
+    const context = (operationId: string) => ({ operationId, idempotencyKey: operationId, targetId: id,
+      identity, expectedRevision: store.getSession(id).revision, controlGeneration: 9 });
+    const settings = { model: 'model', preferences: {} };
+    store.registerOperation(context('settings'), 'updateSessionSettings', settings);
+    const approval = store.getInteraction(f.nativeInteraction.interactionId);
+    store.resolveInteraction({ context: { ...context('answer'), expectedRevision: approval.revision },
+      interactionId: approval.interactionId, expectedConnectionGeneration: approval.connectionGeneration,
+      toolInputDigest: approval.toolInputDigest, answer: { kind: 'approval', decision: 'allow', scope: 'this_request' } });
+    store.registerSteer({ context: context('steer'), mode: 'steer', requiredTurnId: 'turn', expectedConnectionGeneration: 5,
+      blocks: [{ type: 'text', text: 'addition' }] });
+    for (const action of ['settings', 'answer', 'steer']) assert.equal(store.claimOutbox(action), true);
+    for (const operationId of ['original', 'collision', 'unsent']) {
+      const ctx = context(operationId);
+      store.registerOperation(ctx, 'submitInput', { context: ctx, mode: 'new', blocks: [{ type: 'text', text: operationId }] });
+      assert.equal(store.claimOutbox(operationId), true);
+    }
+    store.acceptSubmission('original', 'turn');
+    f.inputReceipts.set('collision', 'turn');
+    for (const operationId of ['batch-primary', 'batch-member']) {
+      const ctx = context(operationId);
+      store.registerOperation(ctx, 'submitInput', { context: ctx, mode: 'queue', blocks: [{ type: 'text', text: operationId }] });
+    }
+    assert.deepEqual(store.claimQueuedTextBatch('batch-primary').mergedIds, ['batch-member']);
+    f.live.turns.push({ ...f.live.turns[0]!, turnId: 'batch-turn', status: 'completed', endedAt: new Date().toISOString() });
+    f.journalReceipts.set('settings', { status: 'submitted', nativeReference: null, settingsApplied: true });
+    f.journalReceipts.set('batch-primary', { status: 'submitted', nativeReference: 'batch-turn', mergedOperationIds: ['batch-member'] });
+    await core.restoreInteractive(id, identity, async () => true);
+    assert.deepEqual(f.acks, [6]);
+    assert.equal(store.getOperation('settings').status, 'completed');
+    assert.equal(store.settingsBarrier(id), null);
+    for (const action of ['answer', 'steer', 'collision', 'unsent']) {
+      assert.equal(store.getOutbox(action).state, 'unknown', action);
+      assert.equal(store.getOperation(action).status, 'unknown', action);
+    }
+    for (const action of ['batch-primary', 'batch-member']) assert.equal(store.getOperation(action).status, 'completed');
+    assert.deepEqual(store.operationTurn('original'), { sessionId: id, turnId: 'turn' });
+    assert.equal(store.operationTurn('collision'), null);
+    assert.equal(store.getInteraction(approval.interactionId).status, 'answer_pending_delivery');
+    await core.submitInput({ context: context('next-prompt'), mode: 'queue', blocks: [{ type: 'text', text: 'next' }] });
+    assert.equal(store.getOutbox('next-prompt').state, 'pending');
+  });
+
+  test('hosted verification settles an approval callback and sends a Chinese retry card', async t => {
+    const cards: ChannelCard[] = [];
+    const f = await sessionFixture(t, { async send(_destination, card) { cards.push(card); return 'card'; }, async update() {}, async sendFile() {} });
+    const { runtime, session } = f;
+    runtime.channel.importMigrationBinding('bind-approval', { destination, sessionId: session.sessionId, bindingId: 'bind', owner: identity });
+    const db = new DatabaseSync(runtime.config.channelDb);
+    try {
+      db.prepare("UPDATE channel_bindings SET access_mode='interactive' WHERE destination=?").run(destination);
+      const approval = runtime.store.getInteraction(f.nativeInteraction.interactionId);
+      const value = { action: 'answer', bindingId: 'bind', interactionId: approval.interactionId, revision: approval.revision,
+        connectionGeneration: approval.connectionGeneration, toolInputDigest: approval.toolInputDigest,
+        answer: { kind: 'approval', decision: 'allow', scope: 'this_request' } };
+      const callback = { event_id: 'verification-click',
+        operator: { open_id: identity.subject }, context: { open_chat_id: destination, open_message_id: 'original-card' },
+        action: { tag: 'button', value },
+      } as Parameters<typeof handleSdkCardCallback>[0];
+      await handleSdkCardCallback(callback, identity.subject, new Set([destination]), chat => chat, (e, a) => runtime.handleTrusted(e, a));
+      await runtime.flushInteractive();
+      const eventId = 'card:verification-click';
+      assert.deepEqual(runtime.channel.unknownInbox(), []);
+      assert.equal(db.prepare('SELECT state FROM channel_inbox WHERE event_id=?').get(eventId)?.state, 'completed');
+      const row = db.prepare('SELECT state,result FROM channel_receipts WHERE event_id=?').get(eventId);
+      assert.equal(row?.state, 'completed');
+      assert.deepEqual(JSON.parse(String(row?.result)), { status: 'rejected', reason: 'temporarily_unavailable' });
+      assert.ok(cards.some(card => card.text === '会话正在重启恢复校验中，请稍后重试。'));
+      await runtime.handleTrusted({ eventId: 'verification-steer', destination, identity }, { action: 'input', mode: 'steer', text: 'add' });
+      await runtime.flushInteractive();
+      assert.equal(db.prepare('SELECT state FROM channel_steer_inbox_v1 WHERE event_id=?').get('verification-steer')?.state, 'rejected');
+      assert.ok(cards.some(card => card.title === '追加输入未提交' && card.text === '会话正在重启恢复校验中，请稍后重试。'));
+      const toast = await handleSdkCardCallback(callback, identity.subject, new Set([destination]), chat => chat, async () => {
+        throw contractError('temporarily_unavailable');
+      });
+      assert.deepEqual(toast, { toast: { type: 'info', content: '会话正在恢复校验中，请稍后再试。' } });
+    } finally { db.close(); }
+  });
+
+  test('a dropped host link immediately fences writes and model and context reads stay local', async t => {
+    const f = await sessionFixture(t);
+    const stateDir = dirname(f.runtime.config.coreDb);
+    const registry = new SessionHostRegistry(stateDir);
+    const key = registry.reserveKeyForRef(hostRef);
+    const instanceId = 'mock-link';
+    const metadata = { pid: process.pid, ...processStamp(process.pid)!, unit: null, releaseDir, protocolVersion: 1 as const,
+      provider: ref.provider, hostId: ref.hostId, serviceId: ref.serviceId, sessionId: ref.nativeSessionId,
+      instanceId, startedAt: new Date().toISOString(), keyId: '0'.repeat(64) };
+    registry.upsertInstance(key, metadata, 'attached');
+    registry.close();
+    const launch = t.mock.method(SessionHostLauncher.prototype, 'launch', async () => ({ key, metadata }));
+    const hello = { version: 1 as const, instanceId, ref: hostRef, releaseDir, capabilities: {}, state: {} };
+    t.mock.method(SessionHostClient, 'probe', async () => hello);
+    let loseConnection: ClientOptions['onError'];
+    t.mock.method(SessionHostClient, 'connect', async (options: ClientOptions) => {
+      loseConnection = options.onError;
+      return {
+        hello, attach: async () => ({ mode: 'snapshot', barrierSeq: 6, connectionGeneration: 12, controlGeneration: 12 }),
+        snapshot: async () => ({ snapshotId: 'snapshot', barrierSeq: 6, ref: hostRef, events: [],
+          state: { ...idleRunnerState, data: f.live } }),
+        async ack() {}, close() {}, async detach() {},
+      };
+    });
+    const local = new AgyAdapter(new AgyAcpTransport(), new AgyCatalog({ brainDir: stateDir }), ref.hostId, ref.serviceId);
+    const models = t.mock.method(local, 'listModels', async () => []);
+    const context = t.mock.method(local, 'getContextUsage', async () => null);
+    const port = createHostedBridgePort({ stateDir, runtimeDir: join(stateDir, 'run'), releaseDir,
+      local, hostId: ref.hostId, serviceId: ref.serviceId, bridgeEpoch: 2 });
+    const store = new UnifiedStore(':memory:');
+    const id = f.session.sessionId;
+    store.attachSession({ operationId: 'existing', idempotencyKey: 'existing', targetId: id,
+      expectedRevision: 0, controlGeneration: 0, identity }, f.session, { mode: 'interactive' }, 5);
+    store.setHostedCursor(id, { instanceId, lastSeq: 5 });
+    const core = new UnifiedCore(store, [port], () => true);
+    t.after(async () => { core.close(); store.close(); await port.close?.(); });
+    await core.restoreInteractive(id, identity, async () => true);
+    assert.equal(port.hasActiveNativeSession?.(ref), true);
+    assert.equal(core.isPendingHostedVerification(id), false);
+    const cursor = store.getHostedCursor(id);
+    loseConnection!(new HostError('temporarily_unavailable'));
+    assert.equal(core.isPendingHostedVerification(id), true);
+    assert.equal(port.hasActiveNativeSession?.(ref), false);
+    assert.deepEqual(await port.listModels(ref), []);
+    assert.equal(await port.getContextUsage?.(ref), null);
+    await assert.rejects(port.inspectTurnResidual!(ref, 'turn'), { code: 'temporarily_unavailable' });
+    assert.equal(models.mock.callCount(), 1);
+    assert.equal(context.mock.callCount(), 1);
+    assert.equal(launch.mock.callCount(), 1);
+    assert.equal(port.hasActiveNativeSession?.(ref), false);
+    assert.deepEqual(store.getHostedCursor(id), cursor);
+  });
+
+  test('hosted live runtime constructs offline, shares Claude ownership and keeps AGY health and quota independent', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'hr-live-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, 'catalog'));
+    const cfg = config(dir);
+    cfg.sessionHost = { enabled: true, stateDir: join(dir, 'host-state'), runtimeDir: join(dir, 'run'), drainTimeoutMs: 100 };
+    const claudeId = 'legacy-claude';
+    writeFileSync(join(dir, 'claude-owned.json'), JSON.stringify({
+      version: 1, hostId: cfg.hostId, serviceId: cfg.claudeServiceId, generation: 3,
+      sessions: { [claudeId]: { origin: 'bridge_sdk' } },
+    }));
+    const quota = t.mock.method(AgyQuotaClient.prototype, 'query', async () => {
+      throw new Error('fixture quota unavailable');
+    });
+    const agyConnect = t.mock.method(AgyAcpTransport.prototype, 'connect', async () => { assert.fail('hosted runtime started local AGY'); });
+    const agyHealth = t.mock.method(AgyAcpTransport.prototype, 'health', () => { assert.fail('unused AGY health overlaid hosted health'); });
+    const codexConnect = t.mock.method(CodexTransport.prototype, 'connect', async () => { throw new Error('fixture offline'); });
+    const sdkStart = t.mock.method(FeishuSdkPort.prototype, 'start', async () => {});
+    const closeClaude = ClaudeAdapter.prototype.close;
+    let closedClaude: ClaudeAdapter | undefined;
+    t.mock.method(ClaudeAdapter.prototype, 'close', async function (this: ClaudeAdapter) {
+      await closeClaude.call(this);
+      closedClaude = this;
+    });
+    const live = await createLiveRuntime(cfg, { appId: 'fixture', appSecret: 'fixture' }, join(dir, 'sdk.sqlite'));
+    try {
+      for (const provider of ['agy', 'claude', 'codex'] as const) assert.equal(live.runtime.core.isHostedProvider(provider), true);
+      const filename = join(cfg.sessionHost.stateDir!, 'session-host', 'registry.sqlite');
+      assert.equal(existsSync(filename), true);
+      const registry = new SessionHostRegistry(cfg.sessionHost.stateDir!);
+      try { assert.equal(registry.getClaudeOwnership(claudeId)?.origin, 'bridge_sdk'); } finally { registry.close(); }
+      assert.equal(codexConnect.mock.callCount(), 0);
+      assert.equal(agyConnect.mock.callCount(), 0);
+      assert.equal(sdkStart.mock.callCount(), 0);
+      live.runtime.recordProviderConnection('agy', true);
+      assert.equal((await live.runtime.core.health()).find(row => row.component === 'agy_connection')?.status, 'healthy');
+      assert.equal(agyHealth.mock.callCount(), 0);
+      await live.start();
+      assert.equal(quota.mock.callCount(), 1);
+      assert.equal(agyConnect.mock.callCount(), 0);
+    } finally { await live.close(); }
+    assert.ok(closedClaude);
+    assert.throws(() => closedClaude!['owned'].get(claudeId), /database is not open/i);
+    for (const value of [null, [], { enabled: 'true' }, { enabled: true, extra: true },
+      { enabled: true, runtimeDir: 'relative' }, { enabled: true, allowDetachedFallback: 1 },
+      { enabled: true, drainTimeoutMs: 22_001 }]) {
+      assert.throws(() => validateRuntimeConfig({ ...cfg, sessionHost: value as NonNullable<RuntimeConfig['sessionHost']> }),
+        /invalid session host configuration/);
+    }
+  });
+
+  test('live startup restores before Feishu intake and cancels the wait on close', async () => {
+    for (const closeDuringRestore of [false, true]) {
+      const steps: string[] = [];
+      let restore!: () => void;
+      const restored = new Promise<void>(resolve => { restore = resolve; });
+      const runtime = {
+        async handleTrusted() {}, async captureResourceScope() { return ''; }, startPolling() { steps.push('polling'); },
+        async restoreBindings() { steps.push('restore'); await restored; },
+        async close(options?: { closeSdk?: () => void }) { options?.closeSdk?.(); },
+      };
+      const port = { async start() { steps.push('receive'); }, stopReceiving() {}, close() {} };
+      const transport = { async connect() {}, close() {} };
+      const live = liveRuntimeLifecycle(runtime, transport, port, undefined, undefined, true);
+      const start = live.start();
+      assert.deepEqual(steps, ['restore']);
+      if (closeDuringRestore) {
+        const rejected = assert.rejects(start);
+        await live.close();
+        await rejected;
+        restore();
+        assert.deepEqual(steps, ['restore']);
+      } else {
+        restore();
+        await start;
+        assert.deepEqual(steps, ['restore', 'receive', 'polling']);
+        await live.close();
+      }
+    }
+  });
+
+  test('hosted cursor advancement rolls back the observation and rejects gaps', () => {
+    const store = new UnifiedStore(':memory:');
+    try {
+      store.setHostedCursor('session', { instanceId: 'instance', lastSeq: 6, releaseDir });
+      assert.throws(() => store.commitHostedObservation('session', 'instance', 8, () => assert.fail('gap applied')));
+      assert.throws(() => store.commitHostedObservation('session', 'instance', 7, () => {
+        store.setHostedCursor('other', { instanceId: 'nested', lastSeq: 0 });
+        throw new Error('injected rollback');
+      }), /injected rollback/);
+      assert.equal(store.getHostedCursor('other'), null);
+      assert.equal(store.getHostedCursor('session')?.lastSeq, 6);
+      assert.equal(store.commitHostedObservation('session', 'instance', 7, () => {}), true);
+      assert.equal(store.commitHostedObservation('session', 'instance', 7, () => assert.fail('duplicate applied')), false);
+    } finally { store.close(); }
+  });
+
+  test('SDK keeps turn-card deliveries available until the drain ends', async () => {
+    const sdk = new FeishuSdkPort({ appId: 'fixture', appSecret: 'fixture' }, ':memory:', new Set([destination]), identity.subject);
+    const injected = sdk as unknown as { client: unknown; ws: unknown };
+    const calls: string[] = [];
+    injected.ws = { close: () => calls.push('receiving stopped') };
+    injected.client = { im: { message: {
+      create: async () => ({ code: 0, data: { message_id: 'streaming-card' } }),
+      patch: async () => { calls.push('card patched'); return { code: 0 }; },
+    } } };
+    try {
+      const card = { title: 'Turn', text: 'First chunk.', actions: [] };
+      await sdk.send(destination, card, 'first-chunk');
+      sdk.stopReceiving({ keepOutbound: true });
+      await sdk.update(destination, 'streaming-card', { ...card, text: 'Final chunk.' }, 'last-chunk');
+      sdk.stopDeliveries();
+      await assert.rejects(sdk.update(destination, 'streaming-card', card, 'after-drain'), /SDK port closing/);
+      assert.deepEqual(calls, ['receiving stopped', 'card patched']);
+    } finally { sdk.close(); }
+  });
+
+  test('runtime drains a pending turn card before detaching and stopping deliveries', async t => {
+    const steps: string[] = [];
+    const receipts: string[] = [];
+    let release!: () => void;
+    const inboundClosed = new Promise<void>(resolve => { release = resolve; });
+    const feishu: FeishuPort = {
+      stopReceiving() { steps.push('stop receiving'); release(); },
+      stopDeliveries() { steps.push('stop deliveries'); },
+      async send(_destination, _card, id) { receipts.push(id); return id; },
+      async update(_destination, _id, card, _deliveryId, guard) {
+        if (card.text.includes('Final text')) {
+          await inboundClosed;
+          await guard?.();
+          steps.push('patch turn');
+        }
+      },
+      async sendFile() {},
+    };
+    const f = await sessionFixture(t, feishu);
+    const { runtime, session } = f;
+    runtime.channel.importMigrationBinding('bind-turn', { destination, sessionId: session.sessionId, bindingId: 'bind', owner: identity });
+    const channelDb = new DatabaseSync(runtime.config.channelDb);
+    try { channelDb.prepare("UPDATE channel_bindings SET access_mode='interactive' WHERE destination=?").run(destination); }
+    finally { channelDb.close(); }
+    await runtime.core.restoreInteractive(session.sessionId, identity, async () => true);
+    const message = { messageId: 'message', sessionId: ref.nativeSessionId, turnId: 'turn',
+      role: 'assistant', revision: 1, sequence: 1, source: 'fixture', final: false, blocks: [{ type: 'text', text: 'First text' }] } as const;
+    await f.emit(7, { type: 'message', ref, connectionGeneration: 5, message: { ...message, blocks: [...message.blocks] } });
+    const time = new Date().toISOString();
+    await f.emit(8, { type: 'event', ref, connectionGeneration: 5, event: {
+      schemaVersion: 1, eventId: 'fixture-tool', sessionId: ref.nativeSessionId, objectId: 'tool', objectRevision: 1,
+      sequence: 1, type: 'tool.updated', occurredAt: time, receivedAt: time, operationId: null, cursor: 'fixture-tool',
+      data: { turnId: 'turn', callId: 'tool', phase: 'running', tool: 'Read', summary: 'Read file' },
+    } });
+    await runtime.flushInteractive();
+    assert.ok(receipts.some(id => id.startsWith('stream:')));
+    const now = Date.now.bind(Date);
+    t.mock.method(Date, 'now', () => now() + 10_000);
+    await f.emit(9, { type: 'message', ref, connectionGeneration: 5,
+      message: { ...message, revision: 2, final: true, blocks: [{ type: 'text', text: 'Final text' }] } });
+    await runtime.close({ drainTimeoutMs: 1_000 });
+    assert.deepEqual(steps, ['stop receiving', 'patch turn', 'stop deliveries']);
+    assert.deepEqual(f.closeOptions, { detachOnly: true });
+  });
+
+  test('drain, detach, and cleanup consume one shutdown budget', async t => {
+    const f = await sessionFixture(t);
+    const { runtime } = f;
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const budgets: number[] = [];
+    const shutdown = runtime as unknown as { waitForShutdown(work: Promise<unknown>, timeoutMs: number): Promise<void> };
+    t.mock.method(shutdown, 'waitForShutdown', async (work: Promise<unknown>, timeoutMs: number) => {
+      budgets.push(timeoutMs);
+      now += Math.min(60, timeoutMs);
+      await work;
+    });
+    let cleaned = false;
+    await runtime.close({ drainTimeoutMs: 100, afterDetach: async () => { cleaned = true; } });
+    assert.deepEqual(budgets, [100, 40, 0]);
+    assert.deepEqual(f.closeOptions, { detachOnly: true });
+    assert.equal(cleaned, true);
+  });
+
+  test('hosted final messages synthesize artifact observations without advancing the host cursor', async t => {
+    const f = await sessionFixture(t);
+    const { core, store, config } = f.runtime;
+    const id = f.session.sessionId;
+    const output = join(dirname(config.coreDb), 'answer.txt');
+    writeFileSync(output, 'artifact fixture');
+    t.mock.method(f.port, 'read', async () => ({
+      session: f.live.session!, connectionGeneration: 5, turns: [], interactions: [], messages: [],
+    }));
+    await core.restoreInteractive(id, identity, async () => true);
+    const observed = new Promise<void>(resolve => {
+      const prior = core.onAcceptedObservation;
+      core.onAcceptedObservation = observation => {
+        prior?.(observation);
+        if (observation.type === 'event' && observation.event.type === 'artifact.available') resolve();
+      };
+    });
+    await f.emit(7, { type: 'message', ref, connectionGeneration: 5, message: {
+      messageId: 'file-reply', sessionId: ref.nativeSessionId, turnId: 'turn', role: 'assistant',
+      revision: 1, sequence: 1, source: 'fixture', final: true,
+      blocks: [{ type: 'text', text: `[answer](file://${output})` }],
+    } });
+    await Promise.race([observed, sleep(800).then(() => assert.fail('no hosted artifact event'))]);
+    assert.equal(store.getHostedCursor(id)?.lastSeq, 7);
+    assert.deepEqual(f.acks, [6, 7]);
+  });
+
+  test('pre-L3 SQLite schemas migrate without losing the legacy queue row', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'hr-migration-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const cfg = config(dir);
+    const feishu: FeishuPort = { async send() {}, async update() {}, async sendFile() {} };
+    await new UnifiedRuntime(cfg, feishu, []).close();
+    const core = new DatabaseSync(cfg.coreDb);
+    const channel = new DatabaseSync(cfg.channelDb);
+    core.exec('DROP TABLE hosted_cursors; DROP TABLE hosted_generation_offsets');
+    channel.exec(`DROP TABLE channel_restart_resume_queue;
+      CREATE TABLE channel_restart_resume_queue (session_id TEXT PRIMARY KEY, destination TEXT NOT NULL, owner_source TEXT NOT NULL, owner_subject TEXT NOT NULL, interrupted_at INTEGER NOT NULL);`);
+    const interruptedAt = Date.now();
+    channel.prepare('INSERT INTO channel_restart_resume_queue VALUES(?,?,?,?,?)')
+      .run('legacy', destination, identity.source, identity.subject, interruptedAt);
+    core.close();
+    channel.close();
+    const migrated = new UnifiedRuntime(cfg, feishu, []);
+    try {
+      assert.deepEqual(migrated.channel.peekRestartResumeCandidate('legacy'), { destination, owner: identity, interruptedAt });
+      migrated.channel.recordRestartResumeCandidate('legacy', destination, identity, interruptedAt, {
+        reason: 'restart_interrupted', turnId: 'turn', connectionGeneration: 3, bindingScope: 'scope', instanceId: 'host',
+      });
+      assert.equal(migrated.channel.peekRestartResumeCandidate('legacy')?.instanceId, 'host');
+      assert.deepEqual(migrated.store.listHostedSessionIds(), []);
+      for (const path of [cfg.coreDb, cfg.channelDb]) {
+        const db = new DatabaseSync(path, { readOnly: true });
+        try {
+          assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+          assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+        } finally { db.close(); }
+      }
+    } finally { await migrated.close(); }
+  });
+}

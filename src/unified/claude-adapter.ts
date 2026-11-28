@@ -86,9 +86,11 @@ export class ClaudeAdapter implements PlatformPort {
     stateDir: string,
     private readonly sdk: SDK = { query, listSessions, getSessionMessages },
     private readonly claudeBin: string = process.env.CLAUDE_BIN?.trim() || 'claude',
-    private readonly options: { approvalPolicy?: ApprovalScope } = {},
+    private readonly options: { approvalPolicy?: ApprovalScope; claudeStateRegistryPath?: string } = {},
   ) {
-    if (!hostId || !serviceId) throw contractError('invalid_request'); this.owned = new ClaudeState(stateDir, hostId, serviceId);
+    if (!hostId || !serviceId) throw contractError('invalid_request');
+    this.owned = new ClaudeState(stateDir, hostId, serviceId,
+      options.claudeStateRegistryPath ? { registryPath: options.claudeStateRegistryPath } : undefined);
   }
   private async boundedMetadata<T>(kind:string,call:()=>Promise<T>):Promise<T> {
     if(this.metadataPending.has(kind) || this.metadataPending.size>=32) throw contractError('temporarily_unavailable','previous metadata read still pending');
@@ -506,16 +508,21 @@ export class ClaudeAdapter implements PlatformPort {
   /** Stop owned SDK queries and settle outstanding requests before detaching observers. */
   async close(): Promise<void> {
     if (this.closed) return; this.closed = true;
-    for (const live of this.opening.values()) if (live) this.discard(live);
-    const lives = [...this.lives.values()];
-    for (const live of lives) {
-      for (const p of live.pending.values()) if (p.interaction.status === 'awaiting_answer' || p.interaction.status === 'answer_pending_delivery') {
-        p.interaction = {...p.interaction, status:'expired', revision:p.interaction.revision + 1, nativeResult:p.interaction.status === 'answer_pending_delivery' ? {status:'unknown',source:'connection_closed'} : null};
-        p.settle({behavior:'deny', message:'connection closed'}); this.emit({type:'interaction',ref:this.ref(live.id),interaction:p.interaction});
+    try {
+      for (const live of this.opening.values()) if (live) this.discard(live);
+      const lives = [...this.lives.values()];
+      for (const live of lives) {
+        for (const p of live.pending.values()) if (p.interaction.status === 'awaiting_answer' || p.interaction.status === 'answer_pending_delivery') {
+          p.interaction = {...p.interaction, status:'expired', revision:p.interaction.revision + 1, nativeResult:p.interaction.status === 'answer_pending_delivery' ? {status:'unknown',source:'connection_closed'} : null};
+          p.settle({behavior:'deny', message:'connection closed'}); this.emit({type:'interaction',ref:this.ref(live.id),interaction:p.interaction});
+        }
+        live.queue.close(); live.query.close();
       }
-      live.queue.close(); live.query.close();
+      await Promise.all(lives.map(live => live.completion));
+    } finally {
+      this.listeners.clear();
+      this.owned.close();
     }
-    await Promise.all(lives.map(live => live.completion)); this.listeners.clear();
   }
   private active(ref: NativeSessionRef, guard: DispatchGuard): Live { const id = this.check(ref), live = this.lives.get(id); if (!live) throw contractError('temporarily_unavailable', 'interactive SDK session is not connected'); if (guard.expectedConnectionGeneration !== null && guard.expectedConnectionGeneration !== live.generation) throw contractError('control_conflict'); return live; }
   async input(ref: NativeSessionRef, mode: 'new' | 'steer', blocks: PlatformInputBlock[], guard: DispatchGuard): Promise<PlatformAcknowledgement> {

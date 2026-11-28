@@ -1,11 +1,12 @@
 import { listSafeProjectDirectory, selectSafeProjectFiles } from './project-files.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { localFileLinks } from '../claude/deliver.js';
-import type { PlatformObservation, PlatformPort } from './adapter.js';
+import type { HostedContinuityPort, PlatformObservation, PlatformPort } from './adapter.js';
 import type { Artifact, NativeSessionRef, Session } from './contracts.js';
 import { contractError } from './errors.js';
 import { LocalCatalog } from './local-catalog.js';
 import { ArtifactRegistry } from './artifact-registry.js';
+import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 
 export const nativeRefKey = (r: NativeSessionRef): string => JSON.stringify([r.provider,r.hostId,r.serviceId,r.nativeSessionId]);
 const hash = (s:string) => createHash('sha256').update(s).digest('hex');
@@ -13,9 +14,20 @@ const unsupported = (e: unknown) => !!e && typeof e === 'object' && (e as {code?
 const LIST_TTL_MS = 120_000, LIST_MAX_SNAPSHOTS = 8, LIST_MAX_ITEMS = 10_000, LIST_MAX_BYTES = 32 * 1024 * 1024;
 type ListSnapshot = {items:Session[]; limit:number; expires:number; tokens:Map<number,string>};
 /** Wrap one provider. Caller configures registry roots by nativeRefKey and calls registry.load() before use. */
-export class EnrichedPort implements PlatformPort {
+export class EnrichedPort implements HostedContinuityPort {
   readonly provider: PlatformPort['provider'];
+  readonly hostedContinuity?: boolean;
   readonly archive?: NonNullable<PlatformPort['archive']>;
+  declare readonly probe?: NonNullable<PlatformPort['probe']>;
+  declare readonly attachHosted?: NonNullable<PlatformPort['attachHosted']>;
+  declare readonly commitAck?: NonNullable<PlatformPort['commitAck']>;
+  declare readonly detachHosted?: NonNullable<PlatformPort['detachHosted']>;
+  declare readonly setHostedGenerationOffset?: NonNullable<PlatformPort['setHostedGenerationOffset']>;
+  declare readonly readHostedInputReceipt?: NonNullable<PlatformPort['readHostedInputReceipt']>;
+  declare readonly readHostedReceipt?: NonNullable<PlatformPort['readHostedReceipt']>;
+  declare readonly setHostedObservationHandler?: NonNullable<PlatformPort['setHostedObservationHandler']>;
+  declare readonly setHostedDisconnectHandler?: NonNullable<PlatformPort['setHostedDisconnectHandler']>;
+  declare readonly hostedInstanceId?: NonNullable<PlatformPort['hostedInstanceId']>;
   private readonly listeners = new Set<(o:PlatformObservation)=>void>();
   private readonly unsubscribe: () => void;
   private work: Promise<void> = Promise.resolve();
@@ -24,6 +36,47 @@ export class EnrichedPort implements PlatformPort {
   private closed = false;
   constructor(private readonly base: PlatformPort, private readonly catalog: LocalCatalog, private readonly registry: ArtifactRegistry, private readonly onError: (error:unknown)=>void) {
     this.provider = base.provider;
+    if ((base as HostedContinuityPort).hostedContinuity === true) {
+      this.hostedContinuity = true;
+      const attachments = new Map<string, { seq: number; observations: PlatformObservation[] }>();
+      for (const method of ['probe', 'setHostedGenerationOffset', 'readHostedInputReceipt', 'readHostedReceipt', 'hostedInstanceId'] as const) {
+        const call = base[method];
+        if (call) Object.defineProperty(this, method, { value: call.bind(base) });
+      }
+      const { attachHosted, commitAck, detachHosted, setHostedDisconnectHandler, setHostedObservationHandler } = base;
+      if (attachHosted) this.attachHosted = async (ref, cursor) => {
+        const attachment = await attachHosted.call(base, ref, cursor);
+        const live = attachment.snapshot?.state.data as HostedLiveSnapshot | undefined;
+        const observations = live ? live.messages.map((message): PlatformObservation => ({ type: 'message', ref, message }))
+          : attachment.replayedEvents.map(event => event.observation as PlatformObservation);
+        attachments.set(nativeRefKey(ref), { seq: attachment.barrierSeq, observations });
+        return attachment;
+      };
+      if (commitAck) this.commitAck = async (ref, seq) => {
+        await commitAck.call(base, ref, seq);
+        const key = nativeRefKey(ref), pending = attachments.get(key);
+        if (pending && seq >= pending.seq) {
+          attachments.delete(key);
+          for (const observation of pending.observations) this.scheduleFiles(observation);
+        }
+      };
+      if (detachHosted) this.detachHosted = async ref => {
+        attachments.delete(nativeRefKey(ref));
+        await detachHosted.call(base, ref);
+      };
+      if (setHostedDisconnectHandler) this.setHostedDisconnectHandler = handler => {
+        setHostedDisconnectHandler.call(base, handler && (ref => {
+          attachments.delete(nativeRefKey(ref));
+          handler(ref);
+        }));
+      };
+      if (setHostedObservationHandler) this.setHostedObservationHandler = handler => {
+        setHostedObservationHandler.call(base, handler && (async (observation, event) => {
+          await handler(observation, event);
+          this.scheduleFiles(observation);
+        }));
+      };
+    }
     if (typeof base.archive === 'function') this.archive = async (...args) => {
       await this.writable(args[0]);
       const archive=this.base.archive;
@@ -32,16 +85,25 @@ export class EnrichedPort implements PlatformPort {
     };
     this.unsubscribe = base.onObservation(o => {
       for (const f of this.listeners) f(o);
-      if (o.type === 'message' && o.message.role === 'assistant' && o.message.final) {
-        this.work = this.work.then(()=>this.observeFiles(o)).catch(e=>{ this.onError(e); });
-      }
+      if (!this.setHostedObservationHandler) this.scheduleFiles(o);
     });
+  }
+  private scheduleFiles(observation: PlatformObservation): void {
+    if (!this.closed && observation.type === 'message' && observation.message.role === 'assistant' && observation.message.final) {
+      this.work = this.work.then(() => this.observeFiles(observation)).catch(error => this.onError(error));
+    }
   }
   candidateGeneration(){return this.base.candidateGeneration?.()??null;}
   async listCandidateIds(cursor:string|null,limit:number){if(!this.base.listCandidateIds)throw contractError('unsupported');return this.base.listCandidateIds(cursor,limit);}
   async readCandidateMetadata(id:string){if(!this.base.readCandidateMetadata)throw contractError('unsupported');return this.base.readCandidateMetadata(id);}
   async drain(): Promise<void> { await this.work; }
-  async close(): Promise<void> { this.closed = true; this.listSnapshots.clear(); this.listCursors.clear(); this.unsubscribe(); await this.drain(); await this.base.close?.(); }
+  async close(options?: { detachOnly?: boolean }): Promise<void> {
+    this.closed = true;
+    this.listSnapshots.clear();
+    this.listCursors.clear();
+    try { await this.drain(); }
+    finally { this.unsubscribe(); await this.base.close?.(options); }
+  }
   onObservation(f:(o:PlatformObservation)=>void):()=>void { this.listeners.add(f); return ()=>this.listeners.delete(f); }
   private async observeFiles(o: Extract<PlatformObservation,{type:'message'}>): Promise<void> {
     const observedAt = new Date().toISOString();
@@ -56,7 +118,9 @@ export class EnrichedPort implements PlatformPort {
         let artifact: Artifact; try { artifact = await this.registry.register(nativeRefKey(o.ref),path); } catch (e) { this.onError(e); continue; }
         const eventId = hash(JSON.stringify([nativeRefKey(o.ref),o.message.turnId,o.message.messageId,artifact.artifactId,artifact.contentVersion]));
         const time = await this.registry.eventTime(eventId, observedAt);
-        const observation: PlatformObservation = {type:'event',ref:o.ref,event:{schemaVersion:1,eventId,sessionId:o.message.sessionId,objectId:artifact.artifactId,objectRevision:1,sequence:o.message.sequence,type:'artifact.available',occurredAt:time,receivedAt:time,operationId:null,cursor:eventId,data:{turnId:o.message.turnId,messageId:o.message.messageId,artifactId:artifact.artifactId,contentVersion:artifact.contentVersion,name:artifact.name,mediaType:artifact.mediaType,size:artifact.size}}};
+        const observation: PlatformObservation = {type:'event',ref:o.ref,
+          ...(o.connectionGeneration === undefined ? {} : { connectionGeneration: o.connectionGeneration }),
+          event:{schemaVersion:1,eventId,sessionId:o.message.sessionId,objectId:artifact.artifactId,objectRevision:1,sequence:o.message.sequence,type:'artifact.available',occurredAt:time,receivedAt:time,operationId:null,cursor:eventId,data:{turnId:o.message.turnId,messageId:o.message.messageId,artifactId:artifact.artifactId,contentVersion:artifact.contentVersion,name:artifact.name,mediaType:artifact.mediaType,size:artifact.size}}};
         for (const f of this.listeners) f(observation);
       }
     }
@@ -100,10 +164,11 @@ export class EnrichedPort implements PlatformPort {
     await this.catalog.refresh(); try { return this.catalog.read(ref); } catch { throw contractError('invalid_request','session not found'); }
   }
   private async isProviderSession(ref: NativeSessionRef): Promise<boolean> {
-    if (this.base.hasActiveNativeSession?.(ref)) return true;
+    if (this.base.hasActiveNativeSession?.(ref) || this.base.hostedInstanceId?.(ref)) return true;
     const key = nativeRefKey(ref);
     return (await this.allBase()).some(session => nativeRefKey(session.native) === key);
   }
+  hasActiveNativeSession(ref: NativeSessionRef): boolean { return this.base.hasActiveNativeSession?.(ref) === true; }
   private async isExternal(ref:NativeSessionRef):Promise<boolean> { if (await this.isProviderSession(ref)) return false; await this.catalog.refresh(); try { this.catalog.read(ref); return true; } catch { throw contractError('invalid_request','session not found'); } }
   private async writable(ref:NativeSessionRef):Promise<void> { if (await this.isExternal(ref)) throw contractError('unsupported','external session is read-only'); }
   async listProjectFiles(ref:NativeSessionRef,directory:string,showHidden:boolean) { await this.read(ref); const root=this.registry.getProjectRoot(ref); if(!root) throw contractError('unsupported'); return listSafeProjectDirectory(directory,root,showHidden,[root,...this.registry.getRoots(ref)]); }

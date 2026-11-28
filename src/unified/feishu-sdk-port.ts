@@ -308,7 +308,18 @@ export async function handleSdkCardCallback<T extends RuntimeTrustedAction = Cha
   try { action=parseCardCallbackAction<T>(expandValue ? expandValue(a.openMessageId,a.value) : a.value,a.formValues); } catch { return {toast:{type:'info',content:'旧卡或卡片操作已失效，请发送 /sessions 重新选择会话。'}}; }
   let destination:string; try {destination=resolve(a.chatId,a.openMessageId);} catch(error) {return error instanceof TaskPendingRoute ? {toast:{type:'info',content:'任务话题待核查，写入暂不可用。'}} : error instanceof ClosedTestRoute ? {toast:{type:'info',content:'此测试话题已关闭。'}} : error instanceof UnknownTestRoute ? {toast:{type:'info',content:'测试话题创建结果待核查，请联系管理员。'}} : error instanceof UnknownCardRoute ? {toast:{type:'info',content:'卡片已失效，请发送 /sessions 重新选择会话。'}} : {toast:{type:'info',content:'暂时无法处理卡片，请稍后查看会话状态。'}};}
   const envelope:TrustedEnvelope={eventId:`card:${a.eventId}`,destination,identity:{source:'feishu',subject:a.openId},...(a.openMessageId ? {cardMessageId:a.openMessageId} : {})};
-  try {await handle(envelope,action);} catch (error) {return isAlreadyHandledCardError(error) ? {toast:{type:'info',content:'该项已处理完成，无需重复操作。'}} : {toast:{type:'info',content:'操作状态未确认，请查看会话状态后再操作。'}};}
+  try {
+    const result = await handle(envelope,action);
+    if (result && typeof result === 'object' && 'reason' in result && result.reason === 'temporarily_unavailable') {
+      return {toast:{type:'info',content:'会话正在恢复校验中，请稍后再试。'}};
+    }
+  } catch (error) {
+    const detail = error as { code?: unknown; detail?: { code?: unknown } } | null;
+    if (detail?.code === 'temporarily_unavailable' || detail?.detail?.code === 'temporarily_unavailable') {
+      return {toast:{type:'info',content:'会话正在恢复校验中，请稍后再试。'}};
+    }
+    return isAlreadyHandledCardError(error) ? {toast:{type:'info',content:'该项已处理完成，无需重复操作。'}} : {toast:{type:'info',content:'操作状态未确认，请查看会话状态后再操作。'}};
+  }
   if (CONFIRM_TOAST_ACTIONS.has(action.action)) return {toast:{type:'success',content:'已确认'}};
   return undefined;
 }
@@ -327,6 +338,7 @@ export class FeishuSdkPort implements FeishuPort {
   private migrationLocked=false;
   private started = false;
   private receivingStopped = false;
+  private deliveriesStopped = false;
   private readonly deliveryAbort = new AbortController();
   private readonly alertInterval = alertDelay('FEISHU_ALERT_QUEUE_INTERVAL_MS', 400);
   private readonly alertCooldown = alertDelay('FEISHU_ALERT_429_COOLDOWN_MS', 5000);
@@ -355,9 +367,9 @@ export class FeishuSdkPort implements FeishuPort {
   createTaskTopic(chatId:string,taskId:string,operationId:string,owner:string):Promise<TaskTopicToken> {if(!this.taskEnabled||this.receivingStopped) return Promise.reject(new Error('task topic unavailable'));const flight=this.createTaskTopicOnce(chatId,taskId,operationId,owner);this.testCreates.add(flight);void flight.finally(()=>{this.testCreates.delete(flight);if(this.closeRequested&&!this.testCreates.size&&!this.dbClosed){this.dbClosed=true;this.db.close();}}).catch(()=>{});return flight;}
   private async createTaskTopicOnce(chatId:string,taskId:string,operationId:string,owner:string):Promise<TaskTopicToken> {const claim=this.taskStore.claim(chatId,taskId,operationId,owner);if(claim.existing)return claim.existing;const rootText=this.taskTopicRuntimeEnabled?'任务话题已建立，进入话题后发送 /help 查看可用功能，或发送 /task 管理后端目标。':'任务话题已建立，目标功能待启用。';const response=await this.client.im.message.create({params:{receive_id_type:'chat_id'},data:{receive_id:chatId,msg_type:'interactive',content:JSON.stringify(encodeCard({title:'任务话题',text:rootText,actions:[]},'1.0'))}});if(typeof response.code==='number'&&Number.isSafeInteger(response.code)&&response.code!==0){this.taskStore.rejected(operationId);throw new FeishuApiRejected(response.code);}if(typeof response.data?.message_id!=='string'||!response.data.message_id.trim())throw Error('task creation outcome unknown');const token=this.taskStore.record(chatId,taskId,operationId,response.data.message_id,response.data.thread_id??null,this.receivingStopped);if(!token)throw Error('task topic created and closed');return token;}
   recoverKnownTaskTopic(chatId:string,taskId:string,operationId:string,owner:string):TaskTopicToken|null {if(!this.taskEnabled||this.receivingStopped)throw Error('task topic unavailable');return this.taskStore.finishKnown(chatId,taskId,operationId,owner);}
-  lookupTaskTopic(destination:string,owner:string):TaskTopicToken|null {if(!this.taskEnabled||this.receivingStopped||owner!==this.owner)return null;return this.taskStore.lookup(destination);}
+  lookupTaskTopic(destination:string,owner:string):TaskTopicToken|null {if(!this.taskEnabled||this.deliveriesStopped||owner!==this.owner)return null;return this.taskStore.lookup(destination);}
   closeTaskTopic(token:TaskTopicToken,owner:string):void {if(!this.taskEnabled||this.receivingStopped)throw Error('task topic unavailable');this.taskStore.close(token,owner);this.routeGeneration++;}
-  private taskToken(destination:string):TaskTopicToken|null{return this.taskEnabled&&!this.receivingStopped?this.taskStore.lookup(destination):null;}
+  private taskToken(destination:string):TaskTopicToken|null{return this.taskEnabled&&!this.deliveriesStopped?this.taskStore.lookup(destination):null;}
   private async handleTask(e:TrustedEnvelope,token:TaskTopicToken):Promise<unknown> {if(e.identity.source!=='feishu'||e.identity.subject!==this.owner||JSON.stringify(this.taskToken(e.destination))!==JSON.stringify(token))throw Error('task topic unavailable');const id=`task-t0:${e.eventId}`;if(!this.db.prepare('INSERT OR IGNORE INTO sdk_deliveries VALUES (?,NULL)').run(id).changes){const prior=this.db.prepare('SELECT message_id FROM sdk_deliveries WHERE id=?').get(id) as {message_id:string|null}|undefined;return {status:prior?.message_id?'sent':'unknown'};}if(JSON.stringify(this.taskToken(e.destination))!==JSON.stringify(token))throw Error('task topic unavailable');const response=await this.client.im.message.reply({path:{message_id:token.rootId},data:{msg_type:'interactive',content:JSON.stringify(encodeCard({title:'任务话题',text:'任务目标功能尚未启用，当前未发送模型输入。',actions:[]},'1.0')),reply_in_thread:true}});rejectCode(response.code);if(!response.data?.message_id)throw Error('task delivery outcome unknown');if(JSON.stringify(this.taskToken(e.destination))!==JSON.stringify(token))throw Error('task topic unavailable');this.remember(id,response.data.message_id,token.destination,'1.0');return {status:'unavailable'};}
   createTestTopic(chatId:string,provider:'codex'|'claude',operationId:string,active:()=>boolean):Promise<TestLaneToken> {const flight=this.createTestTopicInner(chatId,provider,operationId,active);this.testCreates.add(flight);void flight.finally(()=>{this.testCreates.delete(flight);if(this.closeRequested && !this.testCreates.size && !this.dbClosed){this.dbClosed=true;this.db.close();}}).catch(()=>{});return flight;}
   async drainTestCreates():Promise<void>{await Promise.allSettled([...this.testCreates]);}
@@ -527,7 +539,7 @@ export class FeishuSdkPort implements FeishuPort {
     this.db.prepare('INSERT INTO sdk_card_schemas(message_id,schema_version) VALUES (?,?) ON CONFLICT(message_id) DO NOTHING').run(messageId,schema);
   }
   private assertOpen(deliveryId?: string): void {
-    if (!this.receivingStopped) return;
+    if (!this.deliveriesStopped) return;
     if (deliveryId && isAlertDelivery(deliveryId)) throw new CancelledBeforeSend('SDK port closing');
     throw new Error('SDK port closing');
   }
@@ -767,18 +779,21 @@ export class FeishuSdkPort implements FeishuPort {
     try {const value=await task;return !this.receivingStopped && valid()?value:null;}catch{return null;}finally{if(this.linkFlights.get(key)===task)this.linkFlights.delete(key);}
   }
   async fileMessageLink(destination:string,sessionId:string,deliveryId:string):Promise<string|null> {
+    if (this.receivingStopped) throw new Error('SDK port closing');
     this.allowed(destination);const read=()=>this.db.prepare('SELECT d.message_id,m.destination FROM sdk_deliveries d JOIN sdk_message_routes m ON m.message_id=d.message_id WHERE d.id=?').get(deliveryId) as {message_id:string;destination:string}|undefined;
     const delivery=read();if(!delivery || delivery.destination!==destination)return null;const route=this.db.prepare('SELECT chat_id,root_id,session_id FROM sdk_topic_routes WHERE destination=?').get(destination) as {chat_id:string;root_id:string;session_id:string}|undefined;if(route && route.session_id!==sessionId)return null;const chat=route?.chat_id ?? destination;if(!this.destinations.has(chat))return null;
     const scope=JSON.stringify([destination,sessionId,deliveryId,route ?? null]);return this.scopedMessageLink(chat,delivery.message_id,scope,()=>{const now=read(),r=this.db.prepare('SELECT chat_id,root_id,session_id FROM sdk_topic_routes WHERE destination=?').get(destination) as typeof route;return !!now && now.message_id===delivery.message_id && now.destination===destination && JSON.stringify(r ?? null)===JSON.stringify(route ?? null);});
   }
   async lookupMessageId(id:string):Promise<string|null> { return (this.db.prepare('SELECT message_id FROM sdk_deliveries WHERE id=?').get(id) as {message_id:string|null}|undefined)?.message_id ?? null; }
   async topicLinkForSession(destination:string,sessionId:string):Promise<string|null> {
+    if (this.receivingStopped) throw new Error('SDK port closing');
     this.allowed(destination);const source=this.route(destination),chat=source?.chat_id ?? destination;const read=()=>this.db.prepare('SELECT destination,chat_id,root_id,session_id FROM sdk_topic_routes WHERE chat_id=? AND session_id=?').get(chat,sessionId) as {destination:string;chat_id:string;root_id:string;session_id:string}|undefined;const row=read();if(!row)return null;this.allowed(row.destination);const scope=JSON.stringify([destination,sessionId,source ?? null,row]);return this.scopedMessageLink(chat,row.root_id,scope,()=>{const now=read();return JSON.stringify(now ?? null)===JSON.stringify(row) && JSON.stringify(this.route(destination) ?? null)===JSON.stringify(source ?? null) && this.authorizedDestination(row.destination);});
   }
   async topicLinkForTask(destination:string,taskId:string):Promise<string|null> {
+    if (this.receivingStopped) throw new Error('SDK port closing');
     this.allowedTaskOrProduction(destination);const source=this.route(destination),chat=source?.chat_id ?? destination;const sessionId=`task:${taskId}`;const read=()=>this.db.prepare('SELECT destination,chat_id,root_id,session_id FROM sdk_topic_routes WHERE chat_id=? AND session_id=?').get(chat,sessionId) as {destination:string;chat_id:string;root_id:string;session_id:string}|undefined;const row=read();if(!row)return null;const token=this.taskToken(row.destination);if(!token || token.taskId!==taskId || token.chatId!==chat)return null;const scope=JSON.stringify([destination,sessionId,source ?? null,row]);return this.scopedMessageLink(chat,row.root_id,scope,()=>{const now=read(),current=this.taskToken(row.destination);return JSON.stringify(now ?? null)===JSON.stringify(row) && JSON.stringify(this.route(destination) ?? null)===JSON.stringify(source ?? null) && !!current && current.taskId===taskId && current.chatId===chat;});
   }
-  private async dispatchLane(e:TrustedEnvelope,a:RuntimeTrustedAction,production:(e:TrustedEnvelope,a:ChannelAction)=>Promise<unknown>):Promise<unknown>{const task=this.taskToken(e.destination);if(task){if(!this.taskTopicRuntimeEnabled)return this.handleTask(e,task);if(e.identity.source!=='feishu'||e.identity.subject!==this.owner)throw Error('task topic unavailable');return production(e,a as ChannelAction);}const token=this.testToken(e.destination);if(token){const handler=this.testHandler;if(!handler)throw new Error('test lane unavailable');this.validateTestToken(token);return handler.handle(e,a as ChannelAction,token);}if(this.usageDestinations.has(e.destination) && a.action==='usage_report'){if(this.receivingStopped)throw new Error('SDK port closing');return production(e,a as unknown as ChannelAction);}this.allowed(e.destination);return production(e,a as ChannelAction);}
+  private async dispatchLane(e:TrustedEnvelope,a:RuntimeTrustedAction,production:(e:TrustedEnvelope,a:ChannelAction)=>Promise<unknown>):Promise<unknown>{if(this.receivingStopped)throw new Error('SDK port closing');const task=this.taskToken(e.destination);if(task){if(!this.taskTopicRuntimeEnabled)return this.handleTask(e,task);if(e.identity.source!=='feishu'||e.identity.subject!==this.owner)throw Error('task topic unavailable');return production(e,a as ChannelAction);}const token=this.testToken(e.destination);if(token){const handler=this.testHandler;if(!handler)throw new Error('test lane unavailable');this.validateTestToken(token);return handler.handle(e,a as ChannelAction,token);}if(this.usageDestinations.has(e.destination) && a.action==='usage_report'){return production(e,a as unknown as ChannelAction);}this.allowed(e.destination);return production(e,a as ChannelAction);}
   private queueTestResource(e:TrustedEnvelope,messageId:string,key:string,type:'image'|'file',scope:string,token:TestLaneToken,metadata?:ResourceMetadata):void {
     if(token.laneId==='mock-test'&&type==='file'&&(metadata?.name!==undefined||metadata?.mime!==undefined)){this.queueTextResource(e,messageId,key,scope,metadata,token);return;}
     this.validateTestToken(token);if(e.destination!==token.destination || e.identity.source!=='feishu' || e.identity.subject!==token.owner)throw new Error('test resource unauthorized');
@@ -892,8 +907,9 @@ export class FeishuSdkPort implements FeishuPort {
     const botId = bot.bot?.open_id;
     if (!botId) throw new Error('bot identity unavailable');
     const handles: Partial<Lark.EventHandles> & {'card.action.trigger':(data:Lark.RawCardActionEvent)=>Promise<any>} = {
-      'im.message.receive_v1': async data => { try {if(await this.guideTaskPending(data,botId))return;await receiveSdkMessage(data,botId,this.owner,this.destinations,async (messageId,key,type) => (await this.client.im.messageResource.get({params:{type},path:{message_id:messageId,file_key:key}})).getReadableStream(),async (e,a)=>{if(await this.guideTaskPending(data,botId))return;if(this.rootlessTaskWritePending(data,botId))return this.guideTaskPending(data,botId);return this.dispatchLane(e,a,handle);},async (e,id,key,type,metadata)=>{if(await this.guideTaskPending(data,botId))return;const task=this.taskToken(e.destination);if(task){if(e.identity.source!=='feishu'||e.identity.subject!==this.owner)throw Error('task topic unauthorized');if(!this.taskTopicRuntimeEnabled){this.taskStore.holdResource(task,e,e.eventId,id,key,type,metadata);await this.handleTask(e,task);return;}const scope=await captureScope(e);if(await this.guideTaskPending(data,botId))return;this.queueResource(e,id,key,type,scope,metadata);return;}const token=this.testToken(e.destination);if(token){const handler=this.testHandler;if(!handler)throw new Error('test lane unavailable');this.validateTestToken(token);const scope=await handler.capture(e,token);if(this.testHandler!==handler)throw new Error('test lane unavailable');this.validateTestToken(token);this.queueTestResource(e,id,key,type,scope,token,metadata);}else{const scope=await captureScope(e);if(await this.guideTaskPending(data,botId))return;if(this.rootlessTaskWritePending(data,botId)){await this.guideTaskPending(data,botId);return;}this.queueResource(e,id,key,type,scope,metadata);}},(chat,root,parent,thread)=>this.resolveDestination(chat,root,parent,thread),this.usageDestinations);}catch(error){if(error instanceof UnknownTopic && await this.guideTaskPending(data,botId,true))return;if(error instanceof UnknownTopic && await this.guideTestUnavailable(data,botId))return;throw error;} },
+      'im.message.receive_v1': async data => { if (this.receivingStopped) return; try {if(await this.guideTaskPending(data,botId))return;await receiveSdkMessage(data,botId,this.owner,this.destinations,async (messageId,key,type) => (await this.client.im.messageResource.get({params:{type},path:{message_id:messageId,file_key:key}})).getReadableStream(),async (e,a)=>{if(await this.guideTaskPending(data,botId))return;if(this.rootlessTaskWritePending(data,botId))return this.guideTaskPending(data,botId);return this.dispatchLane(e,a,handle);},async (e,id,key,type,metadata)=>{if(await this.guideTaskPending(data,botId))return;const task=this.taskToken(e.destination);if(task){if(e.identity.source!=='feishu'||e.identity.subject!==this.owner)throw Error('task topic unauthorized');if(!this.taskTopicRuntimeEnabled){this.taskStore.holdResource(task,e,e.eventId,id,key,type,metadata);await this.handleTask(e,task);return;}const scope=await captureScope(e);if(await this.guideTaskPending(data,botId))return;this.queueResource(e,id,key,type,scope,metadata);return;}const token=this.testToken(e.destination);if(token){const handler=this.testHandler;if(!handler)throw new Error('test lane unavailable');this.validateTestToken(token);const scope=await handler.capture(e,token);if(this.testHandler!==handler)throw new Error('test lane unavailable');this.validateTestToken(token);this.queueTestResource(e,id,key,type,scope,token,metadata);}else{const scope=await captureScope(e);if(await this.guideTaskPending(data,botId))return;if(this.rootlessTaskWritePending(data,botId)){await this.guideTaskPending(data,botId);return;}this.queueResource(e,id,key,type,scope,metadata);}},(chat,root,parent,thread)=>this.resolveDestination(chat,root,parent,thread),this.usageDestinations);}catch(error){if(error instanceof UnknownTopic && await this.guideTaskPending(data,botId,true))return;if(error instanceof UnknownTopic && await this.guideTestUnavailable(data,botId))return;throw error;} },
       'card.action.trigger': async data => {
+        if (this.receivingStopped) throw new Error('SDK port closing');
         const work = handleSdkCardCallback<RuntimeTrustedAction>(data,this.owner,this.callbackDestinations,(chat,message)=>this.callbackDestination(chat,message),(e,a)=>this.dispatchLane(e,a,handle),(message,value)=>this.callbackValues.resolve(message,value));
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<{toast:{type:'info';content:string}}>(resolve => {
@@ -912,6 +928,18 @@ export class FeishuSdkPort implements FeishuPort {
     if (this.receivingStopped) {this.ws.close();throw new Error('SDK port closing');}
     } catch(error) { this.stopReceiving(); throw error; }
   }
-  stopReceiving():void { if(this.receivingStopped)return;this.receivingStopped=true; this.deliveryAbort.abort(); this.linkCache.clear(); this.ws.close(); }
-  close():void { this.stopReceiving();this.closeRequested=true;if (!this.dbClosed && !this.testCreates.size) {this.dbClosed=true; this.db.close();} }
+  stopReceiving(options?: { keepOutbound?: boolean }):void {
+    if (!this.receivingStopped) {
+      this.receivingStopped = true;
+      this.ws.close();
+    }
+    if (!options?.keepOutbound) this.stopDeliveries();
+  }
+  stopDeliveries():void {
+    if (this.deliveriesStopped) return;
+    this.deliveriesStopped = true;
+    this.deliveryAbort.abort();
+    this.linkCache.clear();
+  }
+  close():void { this.stopReceiving();this.stopDeliveries();this.closeRequested=true;if (!this.dbClosed && !this.testCreates.size) {this.dbClosed=true; this.db.close();} }
 }

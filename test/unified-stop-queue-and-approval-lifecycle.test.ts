@@ -707,10 +707,15 @@ compile(source, str(path), 'exec')
 tree = ast.parse(source)
 validator = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'validate_agy_sandbox')
 validator_source = ast.get_source_segment(source, validator)
-preflight = next(node for node in tree.body if isinstance(node, ast.Assign) and any(
+stage_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'stage_release')
+deploy_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'deploy_release')
+preflight = next(node for node in ast.walk(stage_fn) if isinstance(node, ast.Assign) and any(
     isinstance(target, ast.Name) and target.id == 'preflight_code' for target in node.targets
 ))
-scope = {name: '' for name in ('release_dir','dist_manifest_sha','start_script_sha','source_manifest_sha','commit','branch')}
+import hashlib
+scope = {name: '' for name in ('CONF_DIR','release_dir','dist_manifest_sha','start_script_sha','source_manifest_sha','commit','branch','unit_content','HOST_ENTRY')}
+scope['HOST_PROTOCOL'] = 1
+scope['hashlib'] = hashlib
 exec(compile(ast.Module(body=[validator],type_ignores=[]), str(path), 'exec'), scope)
 class Source:
     def getsource(self, fn):
@@ -722,7 +727,8 @@ compile(generated, 'preflight.py', 'exec')
 preflight_tree = ast.parse(generated)
 generated_validator = next(node for node in preflight_tree.body if isinstance(node, ast.FunctionDef)
                            and node.name == 'validate_agy_sandbox')
-assert any(isinstance(node, ast.Expr) and ast.unparse(node.value) == 'validate_agy_sandbox(rt)' for node in tree.body)
+assert any(isinstance(node, ast.Expr) and ast.unparse(node.value) in ('validate_agy_sandbox(rt)', "validate_agy_sandbox(cfg['runtime'])")
+           for node in ast.walk(deploy_fn))
 assert any(isinstance(node, ast.Expr) and ast.unparse(node.value) == 'validate_agy_sandbox(r)'
            for node in ast.walk(preflight_tree))
 generated_scope = {}
@@ -1140,60 +1146,84 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 
-tree = ast.parse(Path('scripts/deploy-production.py').read_text())
-config_read = next(node for node in tree.body if isinstance(node, ast.Assign)
+source = Path('scripts/deploy-production.py').read_text()
+tree = ast.parse(source)
+deploy_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'deploy_release')
+stage_call = next(node for node in deploy_fn.body if isinstance(node, ast.Assign)
+                  and 'stage_release(' in ast.unparse(node.value))
+config_read = next(node for node in deploy_fn.body if isinstance(node, ast.Assign)
                    and ast.unparse(node.value) == 'CONF_FILE.read_bytes()')
-release_publish = next(node for node in tree.body if isinstance(node, ast.Expr)
-                       and ast.unparse(node.value) == 'os.rename(staging, release_dir)')
-assert config_read.lineno > release_publish.lineno, 'read configuration after release staging'
-step = next(node for node in tree.body if isinstance(node, ast.Try)
-            and 'NamedTemporaryFile(' in ast.unparse(node))
-publication = compile(ast.Module(body=[step],type_ignores=[]), '<config publication>', 'exec')
+assert config_read.lineno > stage_call.lineno, 'read configuration after release staging'
+names = {'read_unit', '_atomic_restore_bytes', 'deploy_release'}
+nodes = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+         or isinstance(node, ast.FunctionDef) and node.name in names]
+scope = {}
+exec(compile(ast.Module(body=nodes, type_ignores=[]), 'scripts/deploy-production.py', 'exec'), scope)
 with TemporaryDirectory() as root:
-    release = Path(root)
-    live = release / 'config.json'
+    base = Path(root)
+    conf_dir = base / 'conf'
+    conf_dir.mkdir()
+    unit_dir = base / 'unit'
+    unit_dir.mkdir()
+    live = conf_dir / 'config.json'
+    unit_file = unit_dir / 'feishu-unified-production.service'
     live.write_text('old configuration')
+    unit_file.write_text('[Service]\\nWorkingDirectory=/old\\n')
     paths = []
-    def inspect(command, check):
+    def new_staging(tag):
+        s = base / f'.staging-{tag}'
+        s.mkdir()
+        r = base / f'release-{tag}'
+        return s, r
+    def inspect_cmd(command, check):
         assert check and command[-2] == '--config'
         temp = Path(command[-1])
-        assert temp.parent == release and temp.name.startswith('.config.json.') and temp.suffix == '.tmp'
+        assert temp.parent == conf_dir and temp.name.startswith('.config.json.') and temp.suffix == '.tmp'
         assert stat.S_IMODE(temp.stat().st_mode) == 0o600
-        assert json.loads(temp.read_text()) == {'new': True}
+        assert json.loads(temp.read_text()) == {'runtime': {'new': True}}
         assert live.read_text() == 'old configuration'
-        paths.append(temp)
+        if not paths or paths[-1] != temp:
+            paths.append(temp)
+    def run_case(tag, handler):
+        staging, release_dir = new_staging(tag)
+        scope.update({
+            'CONF_FILE': live, 'CONF_DIR': conf_dir, 'UNIT_FILE': unit_file, 'REPO': base,
+            'stage_release': lambda s, c, b: (f'rel-{tag}', release_dir, f'[Service]\\nWorkingDirectory={release_dir}\\n'),
+            'candidate_config': lambda _raw: {'runtime': {'new': True}},
+            'validate_agy_sandbox': lambda _rt: None,
+            'prune_releases': lambda *a, **k: None,
+            'subprocess': SimpleNamespace(run=handler),
+        })
+        args = SimpleNamespace(skip_guard=True, seamless=False, keep_releases=8, host_registry=base / 'reg.sqlite')
+        return scope['deploy_release'](args, staging, 'abc1234', 'main')
     def reject(command, *, check):
-        inspect(command, check)
+        inspect_cmd(command, check)
         raise ValueError('fixture rejects config')
-    scope = {'os':os,'json':json,'Path':Path,'NamedTemporaryFile':NamedTemporaryFile,
-             'CONF_FILE':live,'CONF_DIR':release,'release_dir':release,'cfg':{'new':True},'orig_bytes':live.read_bytes(),
-             'subprocess':SimpleNamespace(run=reject)}
     try:
-        exec(publication, scope)
+        run_case('reject', reject)
     except ValueError:
         assert live.read_text() == 'old configuration'
         assert not paths[0].exists()
     else:
         raise AssertionError('failed candidate was published')
     def concurrent_edit(command, *, check):
-        inspect(command, check)
-        live.write_text('concurrently edited configuration')
-    scope['subprocess'].run = concurrent_edit
+        inspect_cmd(command, check)
+        if 'unified-start.mjs' in command[-3]:
+            live.write_text('concurrently edited configuration')
     try:
-        exec(publication, scope)
+        run_case('concurrent', concurrent_edit)
     except RuntimeError as exc:
         assert 'changed during validation' in str(exc)
         assert live.read_text() == 'concurrently edited configuration'
         assert not paths[-1].exists()
     else:
         raise AssertionError('concurrent config edit was overwritten')
-    live.write_bytes(scope['orig_bytes'])
+    live.write_text('old configuration')
     def accept(command, *, check):
-        inspect(command, check)
-    scope['subprocess'].run = accept
-    exec(publication, scope)
+        inspect_cmd(command, check)
+    assert run_case('accept', accept) == 0
     assert len(set(paths)) == 3 and all(not temp.exists() for temp in paths)
-    assert json.loads(live.read_text()) == {'new': True}
+    assert json.loads(live.read_text()) == {'runtime': {'new': True}}
 `;
   await runFile('python3',['-c',script]);
 });

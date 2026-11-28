@@ -9,7 +9,7 @@ import { CodexSessionHostRunner } from './providers/codex-runner.js';
 import { SessionHostJournal } from './journal.js';
 import { acquireFileLock, clearStaleHost, processStamp, sessionHostUnit } from './launcher.js';
 import {
-  counter, HostError, json, nonce, object, parseJson, privateDirectory, readPrivateFile,
+  counter, errno, HostError, json, nonce, object, parseJson, privateDirectory, readPrivateFile,
   runtimePaths, sha256, string, writePrivateAtomic, type Fields, type HostMetadata,
 } from './protocol.js';
 import { hostPinId, SessionHostRegistry, type InstanceState } from './registry.js';
@@ -131,16 +131,21 @@ export async function runSessionHost(
           process.once('SIGTERM', shutdown);
           process.once('SIGINT', shutdown);
           await server.closed;
-          unlinkSync(paths.metadata);
-          unlinkSync(paths.secret);
-          registry.finishInstance(options.key, metadata.instanceId, releaseDir);
         } finally {
           process.removeListener('SIGTERM', shutdown);
           process.removeListener('SIGINT', shutdown);
           await server.close();
         }
       } finally {
-        journal.close();
+        try {
+          for (const path of [paths.metadata, paths.secret]) {
+            try { unlinkSync(path); }
+            catch (error) { if (!errno(error, 'ENOENT')) throw error; }
+          }
+        } finally {
+          try { registry.finishInstance(options.key, metadata.instanceId, releaseDir); }
+          finally { journal.close(); }
+        }
       }
     } finally {
       registry.close();

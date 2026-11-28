@@ -40,8 +40,12 @@ import {
 } from './help-cards.js';
 
 /** Identity and destination must come from an authenticated, verified transport envelope. */
+const hostedVerificationRetry = '会话正在重启恢复校验中，请稍后重试。';
+
 export interface TrustedEnvelope { eventId: string; destination: string; identity: Identity; cardMessageId?: string }
 export interface FeishuPort {
+  stopReceiving?(options?: { keepOutbound?: boolean }): void;
+  stopDeliveries?(): void;
   isTopicDestination?(destination:string): boolean;
   rootMessageId?(destination: string): Promise<string | null> | string | null;
   chatDestination?(destination:string): string | null;
@@ -159,6 +163,10 @@ export class FeishuChannel {
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_history_baselines (destination TEXT NOT NULL, session_id TEXT NOT NULL, binding_scope TEXT NOT NULL, PRIMARY KEY(destination,session_id,binding_scope))');
     this.db.exec(TOPIC_TITLE_SCHEMA);
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_restart_resume_queue (session_id TEXT PRIMARY KEY, destination TEXT NOT NULL, owner_source TEXT NOT NULL, owner_subject TEXT NOT NULL, interrupted_at INTEGER NOT NULL)');
+    const resumeColumns = new Set(this.db.prepare('PRAGMA table_info(channel_restart_resume_queue)').all().map(column => column.name));
+    for (const [name, type] of Object.entries({ turn_id: 'TEXT', instance_id: 'TEXT', connection_generation: 'INTEGER', binding_scope: 'TEXT', reason: 'TEXT' })) {
+      if (!resumeColumns.has(name)) this.db.exec(`ALTER TABLE channel_restart_resume_queue ADD COLUMN ${name} ${type}`);
+    }
     const columns = this.db.prepare('PRAGMA table_info(channel_bindings)').all() as Array<{name:string}>;
     if (!columns.some(c => c.name === 'access_mode')) this.db.exec("ALTER TABLE channel_bindings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'read_only'");
     const roColumns = this.db.prepare('PRAGMA table_info(channel_readonly_live_cards)').all() as Array<{name:string}>;
@@ -272,13 +280,22 @@ export class FeishuChannel {
     const rows=this.db.prepare('SELECT destination,session_id,access_mode,owner_source,owner_subject,binding_id,revision FROM channel_bindings ORDER BY destination').all() as Array<{destination:string;session_id:string;access_mode:'read_only'|'interactive';owner_source:string;owner_subject:string;binding_id:string;revision:number}>;
     return rows.map(r=>({destination:r.destination,sessionId:r.session_id,accessMode:r.access_mode,owner:{source:r.owner_source,subject:r.owner_subject},bindingId:r.binding_id,revision:r.revision}));
   }
-  recordRestartResumeCandidate(sessionId: string, destination: string, owner: Identity, interruptedAt = Date.now()): void {
-    this.db.prepare('INSERT OR REPLACE INTO channel_restart_resume_queue(session_id,destination,owner_source,owner_subject,interrupted_at) VALUES (?,?,?,?,?)')
-      .run(sessionId, destination, owner.source, owner.subject, interruptedAt);
+  recordRestartResumeCandidate(sessionId: string, destination: string, owner: Identity, interruptedAt = Date.now(), evidence: import('./hosted-restore.js').RestartResumeIdentity = {}): void {
+    this.db.prepare(`INSERT INTO channel_restart_resume_queue
+      (session_id,destination,owner_source,owner_subject,interrupted_at,turn_id,instance_id,connection_generation,binding_scope,reason)
+      VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+      destination=excluded.destination,owner_source=excluded.owner_source,owner_subject=excluded.owner_subject,
+      interrupted_at=excluded.interrupted_at,turn_id=excluded.turn_id,instance_id=excluded.instance_id,
+      connection_generation=excluded.connection_generation,binding_scope=excluded.binding_scope,reason=excluded.reason
+      WHERE excluded.reason IS NULL OR excluded.reason='restart_interrupted'`)
+      .run(sessionId, destination, owner.source, owner.subject, interruptedAt, evidence.turnId ?? null,
+        evidence.instanceId ?? null, evidence.connectionGeneration ?? null, evidence.bindingScope ?? null, evidence.reason ?? null);
   }
-  peekRestartResumeCandidate(sessionId: string, maxAgeMs = 10 * 60_000, now = Date.now()): { destination: string; owner: Identity; interruptedAt: number } | null {
-    const row = this.db.prepare('SELECT destination,owner_source,owner_subject,interrupted_at FROM channel_restart_resume_queue WHERE session_id=?')
-      .get(sessionId) as { destination: string; owner_source: string; owner_subject: string; interrupted_at: number } | undefined;
+  peekRestartResumeCandidate(sessionId: string, maxAgeMs = 10 * 60_000, now = Date.now()): ({ destination: string; owner: Identity; interruptedAt: number } & import('./hosted-restore.js').RestartResumeIdentity) | null {
+    const row = this.db.prepare('SELECT * FROM channel_restart_resume_queue WHERE session_id=?')
+      .get(sessionId) as { destination: string; owner_source: string; owner_subject: string; interrupted_at: number;
+        turn_id: string | null; instance_id: string | null; connection_generation: number | null; binding_scope: string | null;
+        reason: 'restart_interrupted' | 'unknown' | null } | undefined;
     if (!row) return null;
     const age = now - Number(row.interrupted_at);
     if (!Number.isFinite(age) || age < -60_000 || age > maxAgeMs) {
@@ -289,6 +306,11 @@ export class FeishuChannel {
       destination: row.destination,
       owner: { source: row.owner_source, subject: row.owner_subject },
       interruptedAt: Number(row.interrupted_at),
+      ...(row.turn_id !== null ? { turnId: row.turn_id } : {}),
+      ...(row.instance_id !== null ? { instanceId: row.instance_id } : {}),
+      ...(row.connection_generation !== null ? { connectionGeneration: row.connection_generation } : {}),
+      ...(row.binding_scope !== null ? { bindingScope: row.binding_scope } : {}),
+      ...(row.reason !== null ? { reason: row.reason } : {}),
     };
   }
   consumeRestartResumeCandidate(sessionId: string): void {
@@ -325,6 +347,7 @@ export class FeishuChannel {
     return this.db.prepare('SELECT destination,session_id AS sessionId,interaction_id AS interactionId,revision,message_id AS messageId FROM channel_interaction_cards').all() as Array<{destination:string;sessionId:string;interactionId:string;revision:number;messageId:string}>;
   }
   destinationsForSession(sessionId: string): string[] {
+    if (this.closed) return [];
     return (this.db.prepare('SELECT destination FROM channel_bindings WHERE session_id=? ORDER BY destination')
       .all(sessionId) as Array<{destination:string}>).map(row=>row.destination);
   }
@@ -574,13 +597,36 @@ export class FeishuChannel {
     if(!row)throw Error('event not found');if(row.state!=='received')return row.result?JSON.parse(row.result):{status:'unknown'};
     const e=JSON.parse(row.envelope) as TrustedEnvelope,a=JSON.parse(row.action) as Extract<ChannelAction,{action:'input'}>,scope={destination:e.destination,bindingScope:row.scope,ownerSource:e.identity.source,ownerSubject:e.identity.subject};
     if(!this.isCurrentOwnedScope(scope,row.session_id) || !await this.authorize(e.identity,e.destination,row.session_id) || !this.isCurrentOwnedScope(scope,row.session_id)) {this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='expired' WHERE event_id=? AND state='received'").run(eventId);return {status:'expired'};}
-    if(row.result){const result=JSON.parse(row.result);if(!this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='unknown' WHERE event_id=? AND state='received'").run(eventId).changes)return {status:'unknown'};const guard=async()=>{if(!this.isCurrentOwnedScope(scope,row.session_id)||!await this.authorize(e.identity,e.destination,row.session_id)||!this.isCurrentOwnedScope(scope,row.session_id))throw Error('binding changed or unauthorized')};await this.deliver(e.destination,{title:'追加输入未提交',text:'当前没有可追加的唯一运行轮，或当前会话不支持此操作。请刷新会话状态。',actions:[]},`${eventId}:steer-rejected`,guard);this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='rejected' WHERE event_id=? AND state='unknown'").run(eventId);return result;}
+    const guard = async () => {
+      if (!this.isCurrentOwnedScope(scope,row.session_id) || !await this.authorize(e.identity,e.destination,row.session_id) ||
+          !this.isCurrentOwnedScope(scope,row.session_id)) throw Error('binding changed or unauthorized');
+    };
+    if (row.result) {
+      const result = JSON.parse(row.result);
+      const verifying = result.reason === 'temporarily_unavailable';
+      const claimed = this.db.prepare("UPDATE channel_steer_inbox_v1 SET state=? WHERE event_id=? AND state='received'")
+        .run(verifying ? 'rejected' : 'unknown', eventId);
+      if (!claimed.changes) return {status:'unknown'};
+      const text = verifying ? hostedVerificationRetry : '当前没有可追加的唯一运行轮，或当前会话不支持此操作。请刷新会话状态。';
+      await this.deliver(e.destination,{title:'追加输入未提交',text,actions:[]},`${eventId}:steer-rejected`,guard);
+      if (!verifying) this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='rejected' WHERE event_id=? AND state='unknown'").run(eventId);
+      return result;
+    }
     if(!this.isCurrentSteerScope(scope,row.session_id)){this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='expired' WHERE event_id=? AND state='received'").run(eventId);return {status:'expired'};}
     const session=await this.service.getSession(row.session_id);
     if(!this.isCurrentSteerScope(scope,row.session_id) || session.control.generation!==row.control_generation){this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='expired' WHERE event_id=? AND state='received'").run(eventId);return {status:'expired'};}
     if(!this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='unknown' WHERE event_id=? AND state='received'").run(eventId).changes)return {status:'unknown'};
     try {const op=await this.service.submitInput({context:this.context(e,row.session_id,session.revision,row.control_generation),mode:'steer',blocks:[{type:'text',text:a.text}],requiredTurnId:row.turn_id,expectedConnectionGeneration:row.connection_generation,channelScope:scope});this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='completed',result=? WHERE event_id=? AND state='unknown'").run(JSON.stringify(op),eventId);return op;}
-    catch(error){const detail=error && typeof error==='object' && 'detail' in error ? (error as {detail?:{code?:string}}).detail:undefined;if(detail?.code && ['busy','stale_revision','control_conflict','unsupported','interaction_expired','unauthorized','invalid_request'].includes(detail.code)){const result={status:'rejected',reason:detail.code};this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='rejected',result=? WHERE event_id=? AND state='unknown'").run(JSON.stringify(result),eventId);return result;}throw error;}
+    catch(error) {
+      const detail = error && typeof error === 'object' && 'detail' in error ? (error as {detail?:{code?:string}}).detail : undefined;
+      if (!detail?.code || !['busy','stale_revision','control_conflict','unsupported','interaction_expired','unauthorized','invalid_request','temporarily_unavailable'].includes(detail.code)) throw error;
+      const result = {status:'rejected',reason:detail.code};
+      this.db.prepare("UPDATE channel_steer_inbox_v1 SET state='rejected',result=? WHERE event_id=? AND state='unknown'").run(JSON.stringify(result),eventId);
+      if (detail.code === 'temporarily_unavailable') {
+        await this.deliver(e.destination,{title:'追加输入未提交',text:hostedVerificationRetry,actions:[]},`${eventId}:steer-rejected`,guard);
+      }
+      return result;
+    }
   }
   private async drainCandidate(eventId:string):Promise<unknown> {const row=this.db.prepare('SELECT * FROM channel_candidate_inbox_v1 WHERE event_id=?').get(eventId) as {envelope:string;action:string;scope:string;state:string;result:string|null}|undefined;if(!row)throw Error('event not found');if(row.state!=='received')return row.result?JSON.parse(row.result):{status:'unknown'};const e=JSON.parse(row.envelope) as TrustedEnvelope,a=JSON.parse(row.action) as ChannelAction,bound=this.binding(e.destination);if(row.scope!==this.bindingScope(e.destination)||!await this.authorize(e.identity,e.destination,bound)){this.db.prepare("UPDATE channel_candidate_inbox_v1 SET state='expired' WHERE event_id=? AND state='received'").run(eventId);return {status:'expired'};}if(!this.db.prepare("UPDATE channel_candidate_inbox_v1 SET state='unknown' WHERE event_id=? AND state='received'").run(eventId).changes)return {status:'unknown'};const effects={started:false};let result:unknown;try{result=await this.execute(e,a,bound,row.scope,effects);}catch(error){if(effects.started||row.scope!==this.bindingScope(e.destination)||!await this.authorize(e.identity,e.destination,bound)||row.scope!==this.bindingScope(e.destination))throw error;const guard=async()=>{if(row.scope!==this.bindingScope(e.destination)||!await this.authorize(e.identity,e.destination,bound)||row.scope!==this.bindingScope(e.destination))throw Error('binding changed or unauthorized');};await guard();effects.started=true;await this.deliver(e.destination,{title:'候选暂不可用',text:'无法读取候选元数据；请核对操作状态后重试。',actions:[]},`${eventId}:candidate-error`,guard);result={status:'unavailable'};}this.db.prepare("UPDATE channel_candidate_inbox_v1 SET state='completed',result=? WHERE event_id=? AND state='unknown'").run(JSON.stringify(result??null),eventId);return result;}
   private async drainLocked(eventId: string): Promise<unknown> {
@@ -623,6 +669,7 @@ export class FeishuChannel {
     if (!claim.changes) return {status:'unknown'};
     this.db.prepare("UPDATE channel_receipts SET state='unknown' WHERE event_id=?").run(eventId);
     let result:unknown; const effects={started:false};
+    let verificationRejected = false;
     try { result=await this.execute(e,a,bound,executionScope,effects); }
     catch (error) {
       if(a.action==='list' && !effects.started && executionScope===this.bindingScope(e.destination) && await this.authorize(e.identity,e.destination,bound) && executionScope===this.bindingScope(e.destination)) {const result={status:'rejected',reason:'temporarily_unavailable'}; const current=async()=>{if(executionScope!==this.bindingScope(e.destination) || !await this.authorize(e.identity,e.destination,bound) || executionScope!==this.bindingScope(e.destination)) throw new Error('binding changed or unauthorized');}; await this.deliver(e.destination,{title:'会话列表暂不可用',text:'读取会话列表失败，请稍后重试。',actions:[]},`${eventId}:list-unavailable`,current);this.db.exec('BEGIN IMMEDIATE');try{this.db.prepare("UPDATE channel_receipts SET state='completed',result=? WHERE event_id=?").run(JSON.stringify(result),eventId);this.db.prepare("UPDATE channel_inbox SET state='completed' WHERE event_id=?").run(eventId);this.db.exec('COMMIT');}catch(e){this.db.exec('ROLLBACK');throw e;}return result;}
@@ -630,15 +677,24 @@ export class FeishuChannel {
       if (readOnly && !effects.started && (error instanceof BindingExpired || error instanceof ReadAuthorizationRevoked)) { const result={status:error instanceof BindingExpired ? 'expired' : 'rejected',reason:error instanceof BindingExpired ? 'binding_changed' : 'unauthorized'}; this.db.exec('BEGIN IMMEDIATE'); try {this.db.prepare('UPDATE channel_inbox SET state=? WHERE event_id=?').run(result.status,eventId);this.db.prepare('UPDATE channel_receipts SET state=?,result=? WHERE event_id=?').run(result.status,JSON.stringify(result),eventId);this.db.exec('COMMIT');} catch(e) {this.db.exec('ROLLBACK');throw e;} return result; }
       if(error instanceof FileCommandError) { const allowed=executionScope===this.bindingScope(e.destination) && await this.authorize(e.identity,e.destination,bound); const stale=executionScope!==this.bindingScope(e.destination); if(stale || !allowed) {if(effects.started) throw error; const result={status:stale?'expired':'rejected',reason:stale?'binding_changed':'unauthorized'}; this.db.exec('BEGIN IMMEDIATE'); try {this.db.prepare('UPDATE channel_inbox SET state=? WHERE event_id=?').run(result.status,eventId); this.db.prepare('UPDATE channel_receipts SET state=?,result=? WHERE event_id=?').run(result.status,JSON.stringify(result),eventId); this.db.exec('COMMIT');} catch(e) {this.db.exec('ROLLBACK');throw e;} return result;} result={status:'rejected',reason:error.message}; await this.deliver(e.destination,{title:'文件操作未完成',text:error.message,actions:[]},`${eventId}:file-rejected`); this.db.prepare("UPDATE channel_receipts SET state='completed',result=? WHERE event_id=?").run(JSON.stringify(result),eventId); this.db.prepare("UPDATE channel_inbox SET state='completed' WHERE event_id=?").run(eventId); return result; }
       const detail=error && typeof error==='object' && 'detail' in error ? (error as {detail?:{code?:string}}).detail : undefined;
-      const messages:Record<string,string>={busy:'目标已变化或正在处理，请刷新面板查看。',stale_revision:'会话状态已变化，请刷新面板。',control_conflict:'控制状态已变化，请刷新面板。',unsupported:'当前不支持此操作。',interaction_expired:'问题或审批已失效，请刷新。',unauthorized:'没有操作权限。',invalid_request:'请求无效，请刷新面板。'};
+      const messages:Record<string,string>={busy:'目标已变化或正在处理，请刷新面板查看。',stale_revision:'会话状态已变化，请刷新面板。',control_conflict:'控制状态已变化，请刷新面板。',unsupported:'当前不支持此操作。',interaction_expired:'问题或审批已失效，请刷新。',unauthorized:'没有操作权限。',invalid_request:'请求无效，请刷新面板。',temporarily_unavailable:hostedVerificationRetry};
       if (!detail?.code || !messages[detail.code]) throw error;
+      if (detail.code === 'temporarily_unavailable' && effects.started) throw error;
       result={status:'rejected',reason:detail.code};
       if(executionScope!==this.bindingScope(e.destination) || !await this.authorize(e.identity,e.destination,bound) || executionScope!==this.bindingScope(e.destination)) throw error;
-      await this.deliver(e.destination,{title:'操作未执行',text:messages[detail.code]!,actions:[]},`${eventId}:rejected`);
+      verificationRejected = detail.code === 'temporarily_unavailable';
+      if (!verificationRejected) await this.deliver(e.destination,{title:'操作未执行',text:messages[detail.code]!,actions:[]},`${eventId}:rejected`);
     }
     this.db.exec('BEGIN IMMEDIATE');
     try { this.db.prepare("UPDATE channel_receipts SET state='completed',result=? WHERE event_id=?").run(JSON.stringify(result ?? null),eventId); this.db.prepare("UPDATE channel_inbox SET state='completed' WHERE event_id=?").run(eventId); this.db.exec('COMMIT'); }
     catch (error) {this.db.exec('ROLLBACK');throw error;}
+    if (verificationRejected) {
+      const guard = async () => {
+        if (executionScope !== this.bindingScope(e.destination) || !await this.authorize(e.identity,e.destination,bound) ||
+            executionScope !== this.bindingScope(e.destination)) throw Error('binding changed or unauthorized');
+      };
+      await this.deliver(e.destination,{title:'操作未执行',text:hostedVerificationRetry,actions:[]},`${eventId}:rejected`,guard);
+    }
     return result;
   }
   async handle(e: TrustedEnvelope, a: ChannelAction): Promise<unknown> { await this.intake(e,a); return this.drain(e.eventId); }

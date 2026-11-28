@@ -40,19 +40,11 @@ export class ClaudeSessionHostRunner extends AdapterSessionHostRunner {
   constructor(options: ClaudeSessionHostOptions) {
     const sdk = options.sdk ?? { query, listSessions, getSessionMessages };
     let observe: ((message: SDKMessage) => void) | undefined;
-    const path = process.env.FEISHU_SESSION_HOST_REGISTRY_DB;
-    // ClaudeAdapter constructs ClaudeState synchronously. Scope the opt-in to construction
-    // so SDK subprocesses and other adapters do not inherit this registry setting.
-    process.env.FEISHU_SESSION_HOST_REGISTRY_DB = options.registryPath;
-    let adapter: ClaudeAdapter;
-    try {
-      adapter = new ClaudeAdapter(options.hostId, options.serviceId, options.stateDir, {
-        ...sdk, query: args => observeQuery(sdk.query(args), message => observe?.(message)),
-      }, options.claudeBin, { approvalPolicy: { enabled: false, ...options.approvalPolicy } });
-    } finally {
-      if (path === undefined) delete process.env.FEISHU_SESSION_HOST_REGISTRY_DB;
-      else process.env.FEISHU_SESSION_HOST_REGISTRY_DB = path;
-    }
+    const adapter = new ClaudeAdapter(options.hostId, options.serviceId, options.stateDir, {
+      ...sdk, query: args => observeQuery(sdk.query(args), message => observe?.(message)),
+    }, options.claudeBin, {
+      approvalPolicy: { enabled: false, ...options.approvalPolicy }, claudeStateRegistryPath: options.registryPath,
+    });
     super(adapter, options.ref);
     observe = message => this.observeBackground(message);
   }

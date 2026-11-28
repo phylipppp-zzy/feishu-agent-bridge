@@ -537,6 +537,8 @@ test('Codex cold resume delivers a delta, approval and terminal exactly once bef
   });
   const events = watch(port);
   const ref = native('codex', 'cold-thread');
+  const initial = await port.attachHosted(ref, null);
+  await port.commitAck(ref, initial.barrierSeq);
   const resumed = await port.resume(ref);
   await until(() => complete(events, 'cold-turn'), 'cold resume terminal turn');
   const observedTypes = events.map(({ observation }) => observation.type);

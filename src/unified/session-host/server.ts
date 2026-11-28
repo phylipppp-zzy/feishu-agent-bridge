@@ -108,6 +108,7 @@ interface Lease {
 
 const MAX_SNAPSHOT_PAGE_BYTES = 512 * 1024;
 const MAX_SNAPSHOT_CHUNK_ITEM_BYTES = 270 * 1024;
+const MAX_SEEN_NONCES = 4096;
 
 export class SessionHostServer {
   readonly closed: Promise<void>;
@@ -380,6 +381,27 @@ export class SessionHostServer {
       });
       return;
     }
+    if (method === 'attach') {
+      try {
+        if (this.closing) throw new HostError('temporarily_unavailable', 'host is closing');
+        const request = this.validateAttach(peer, params);
+        clearTimeout(peer.handshakeTimer);
+        if (this.lease && this.lease.peer !== peer) this.lease.peer.revoked = true;
+        this.enqueue(() => {
+          try {
+            if (peer.revoked || peer.socket.destroyed) throw new HostError('fenced');
+            if (this.closing) throw new HostError('temporarily_unavailable', 'host is closing');
+            this.attach(peer, id, request);
+          } catch (error) {
+            this.sendError(peer, id, error);
+            peer.socket.end();
+          }
+        });
+      } catch (error) {
+        this.sendError(peer, id, error);
+      }
+      return;
+    }
     if (peer.queued >= 128) {
       this.sendError(peer, id, new HostError('busy', 'too many queued requests'));
       return;
@@ -389,11 +411,7 @@ export class SessionHostServer {
       try {
         if (peer.revoked || peer.socket.destroyed) throw new HostError('fenced');
         if (this.closing) throw new HostError('temporarily_unavailable', 'host is closing');
-        if (method === 'attach') {
-          this.attach(peer, id, params);
-        } else {
-          await this.attachedRequest(peer, id, method, params);
-        }
+        await this.attachedRequest(peer, id, method, params);
       } catch (error) {
         this.sendError(peer, id, error);
       } finally {
@@ -423,6 +441,7 @@ export class SessionHostServer {
       bridgeEpoch: counter(p.bridgeEpoch, 'bridgeEpoch', 1), clientNonce, hostNonce: nonce(),
     };
     this.seenNonces.add(clientNonce);
+    if (this.seenNonces.size > MAX_SEEN_NONCES) this.seenNonces.delete(this.seenNonces.values().next().value!);
     peer.challenge = challenge;
     return {
       version: 1, instanceId: this.options.instanceId, ref: this.ref, releaseDir: this.options.releaseDir,
@@ -431,7 +450,7 @@ export class SessionHostServer {
     };
   }
 
-  private attach(peer: Peer, id: RpcId, p: Fields): void {
+  private validateAttach(peer: Peer, p: Fields) {
     const challenge = peer.challenge;
     delete peer.challenge;
     if (!challenge || p.instanceId !== challenge.instanceId || p.clientId !== challenge.clientId
@@ -439,15 +458,27 @@ export class SessionHostServer {
         || !verifyMac(handshakeMac(this.options.secret, 'client', challenge), p.clientMac)) {
       throw new HostError('unauthorized', 'client challenge verification failed');
     }
-    if (!sameRef(p.expectedRef === null ? null : parseRef(p.expectedRef), this.ref)) {
+    const expectedRef = p.expectedRef === null ? null : parseRef(p.expectedRef);
+    const lastSeq = p.lastSeq === null ? null : counter(p.lastSeq, 'lastSeq');
+    const lastInstanceId = p.lastInstanceId === undefined ? challenge.instanceId : string(p.lastInstanceId, 'lastInstanceId');
+    this.assertAttachIdentity(challenge, expectedRef);
+    return { challenge, expectedRef, lastSeq, lastInstanceId };
+  }
+
+  private assertAttachIdentity(challenge: Challenge, expectedRef: HostRef | null): void {
+    if (!sameRef(expectedRef, this.ref)) {
       throw new HostError('identity_mismatch', 'expected ref differs from host ref');
     }
     const { bridgeEpoch, clientId } = challenge;
     if (bridgeEpoch < this.currentBridgeEpoch || (bridgeEpoch === this.currentBridgeEpoch && clientId !== this.currentClientId)) {
       throw new HostError('fenced', 'bridge epoch belongs to a newer or different bridge');
     }
-    const lastSeq = p.lastSeq === null ? null : counter(p.lastSeq, 'lastSeq');
-    const lastInstanceId = p.lastInstanceId === undefined ? challenge.instanceId : string(p.lastInstanceId, 'lastInstanceId');
+  }
+
+  private attach(peer: Peer, id: RpcId, request: ReturnType<SessionHostServer['validateAttach']>): void {
+    const { challenge, expectedRef, lastSeq, lastInstanceId } = request;
+    this.assertAttachIdentity(challenge, expectedRef);
+    const { bridgeEpoch, clientId } = challenge;
     const barrierSeq = this.seq;
     const firstSeq = this.ring[0]?.seq ?? barrierSeq + 1;
     const replay = lastSeq !== null && lastSeq >= firstSeq - 1 && lastSeq <= barrierSeq
@@ -466,7 +497,6 @@ export class SessionHostServer {
       ...(snapshot ? { snapshot } : {}),
     };
     this.lease = lease;
-    clearTimeout(peer.handshakeTimer);
     if (previous) this.revoke(previous.peer);
     this.options.onState?.('attached');
     this.reply(peer, id, {

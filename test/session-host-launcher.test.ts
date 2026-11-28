@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  closeSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync,
+  closeSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -180,6 +180,8 @@ test('a detached host survives bridge SIGKILL, replays the offline event and res
     assert.equal(events.filter(event => object(event.observation).type === 'resolved').length, 1);
     assert.deepEqual(await replay.shutdown('terminal pending'), { outcome: 'busy', reason: 'unacked terminal state' });
     await replay.ack();
+    unlinkSync(paths.metadata);
+    unlinkSync(paths.secret);
     assert.deepEqual(await replay.shutdown('test complete'), { outcome: 'closed' });
     await waitFor(() => !isStampedProcessAlive(metadata) && registry.getInstanceByKey(key)?.state === 'closed');
     assert.deepEqual(registry.listActivePins(), []);
@@ -348,23 +350,54 @@ test('registry epochs, identity collisions and Claude generations are transactio
 
 test('production command uses a separate transient unit and explicit minimal environment', t => {
   const { key, options } = testFixture(t);
-  const command = new SessionHostLauncher({ ...options, allowDetachedFallback: false })
-    .buildSystemdCommand('agy', key, ['PATH', 'FEISHU_APP_SECRET', 'RANDOM_VAR']);
+  const env = { LANG: 'C.UTF-8', USER: 'fixture', FEISHU_AGY_STABLE_BIN_DIR: '/fixture/agy', CLAUDE_BIN: '/fixture/claude',
+    AGENT_DISPATCH_SCRATCH: '/fixture/dispatch', CODEX_DISPATCH_SCRATCH: '/fixture/codex', FEISHU_APP_SECRET: 'fixture-secret' };
+  for (const [name, value] of Object.entries(env)) {
+    const old = process.env[name];
+    process.env[name] = value;
+    t.after(() => { if (old === undefined) delete process.env[name]; else process.env[name] = old; });
+  }
+  const launcher = new SessionHostLauncher({ ...options, allowDetachedFallback: false });
+  const command = launcher.buildSystemdCommand('agy', key, ['PATH', 'FEISHU_APP_SECRET', 'RANDOM_VAR']);
   assert.equal(command.executable, '/usr/bin/systemd-run');
   assert.deepEqual(command.args.slice(0, 6), [
     '--user', '--unit=feishu-session-host-' + key, '--service-type=exec', '--property=KillMode=control-group',
     '--property=UMask=0077', '--working-directory=' + releaseDir,
   ]);
+  assert.ok(command.args.includes('--property=CollectMode=inactive-or-failed'));
   assert.ok(command.args.includes('--property=UnsetEnvironment=FEISHU_APP_SECRET RANDOM_VAR'));
   const delimiter = command.args.indexOf('--');
   assert.deepEqual(command.args.slice(delimiter + 1), [
     process.execPath, entry, '--provider', 'agy', '--key', key, '--runtime-dir', options.runtimeDir,
     '--state-dir', options.stateDir, '--release-dir', releaseDir, '--config-file', options.configFile,
   ]);
-  assert.deepEqual(Object.keys(command.env).sort(), ['NODE_OPTIONS', 'PATH', 'XDG_RUNTIME_DIR']);
+  for (const name of ['LANG', 'USER', 'FEISHU_AGY_STABLE_BIN_DIR', 'AGENT_DISPATCH_SCRATCH', 'CODEX_DISPATCH_SCRATCH'] as const) {
+    assert.ok(command.args.includes(`--setenv=${name}=${env[name]}`));
+  }
+  const claude = launcher.buildSystemdCommand('claude', key, ['FEISHU_APP_SECRET']);
+  assert.ok(claude.args.includes(`--setenv=CLAUDE_BIN=${env.CLAUDE_BIN}`));
+  assert.equal(command.env.FEISHU_APP_SECRET, undefined);
+  assert.ok(!claude.args.some(arg => arg.includes(env.FEISHU_APP_SECRET)));
   assert.ok(!command.args.some(arg => /BindsTo|PartOf|setenv=FEISHU_APP_SECRET/.test(arg)));
 });
 
+test('a failed already-loaded systemd unit is reset before one retry', async t => {
+  const { key, options } = testFixture(t);
+  const unit = `feishu-session-host-${key}.service`;
+  const calls: string[] = [];
+  let starts = 0;
+  const execute = async (file: string, args: string[]) => {
+    assert.ok(['/usr/bin/systemctl', '/usr/bin/systemd-run'].includes(file));
+    const action = file.endsWith('systemd-run') ? 'start' : args[1]!;
+    calls.push(action);
+    if (action === 'start' && ++starts === 1) throw Object.assign(new Error('failed'), { stderr: 'Unit already exists' });
+    if (action === 'reset-failed' || action === 'show') assert.equal(args.at(-1), unit);
+    return { stdout: action === 'show' ? 'LoadState=loaded\nActiveState=failed\nMainPID=0\n' : '' };
+  };
+  const launcher = new SessionHostLauncher(options);
+  assert.equal(await launcher['startSystemd']('agy', key, performance.now() + 5_000, execute), true);
+  assert.deepEqual(calls, ['show-environment', 'start', 'show', 'reset-failed', 'start']);
+});
 test('OS lock persists after its helper exits and rejects a competing file description', t => {
   const { paths } = testFixture(t);
   const lock = acquireFileLock(paths.lock);

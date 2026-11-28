@@ -41,6 +41,7 @@ export class RuntimeInteractive {
     const id = target.kind === 'channel' ? target.destination : target.taskId;
     this.start(`inbox:${target.kind}:${id}`, async () => {
       for (const eventId of channel.pendingInbox(id)) {
+        if (this.closed) return;
         try {
           await channel.drain(eventId);
           // drain has released its destination lock. Finish may acquire it again.
@@ -54,6 +55,7 @@ export class RuntimeInteractive {
   }
 
   recoverInbox(): void {
+    if (this.closed) return;
     for (const destination of this.channel.pendingInboxDestinations()) {
       this.notifyInbox({ kind: 'channel', destination });
     }
@@ -113,6 +115,7 @@ export class RuntimeInteractive {
   }
 
   notifySession(sessionId: string, retryPending: boolean): void {
+    if (this.closed) return;
     if (retryPending) {
       for (const id of this.store.pendingOutbox(sessionId)) this.notifyOperation(id);
     }
@@ -120,6 +123,7 @@ export class RuntimeInteractive {
     for (const taskId of this.taskChannel?.tasksForSession(sessionId) ?? []) {
       this.start(`target:task:${taskId}`, async () => {
         await this.syncs.get(`task:${taskId}`);
+        if (this.closed) return;
         await this.syncTask(taskId);
       });
     }
@@ -150,6 +154,7 @@ export class RuntimeInteractive {
   }
 
   private wakeProgress(sessionId: string): void {
+    if (this.closed) return;
     for (const destination of this.channel.destinationsForSession(sessionId)) {
       this.notifyChannelProgress(destination, sessionId);
     }
@@ -159,6 +164,7 @@ export class RuntimeInteractive {
     this.start(`target:channel:${destination}`, async () => {
       // Join the current write, then consume observations seen during that write.
       await this.syncs.get(`channel:${destination}`);
+      if (this.closed) return;
       if (sessionId && !this.channel.destinationsForSession(sessionId).includes(destination)) return;
       if (sessionId && this.requireReadonlyHydration && this.channel.accessMode(destination) === 'read_only' &&
         !this.channel.readonlyHydrated(destination, sessionId)) return;
@@ -184,6 +190,7 @@ export class RuntimeInteractive {
   }
 
   private sync(key: string, run: () => Promise<void>): Promise<void> {
+    if (this.closed) return Promise.resolve();
     const previous = this.syncs.get(key);
     if (previous) return previous;
     const next = run().finally(() => this.syncs.delete(key));
@@ -208,7 +215,7 @@ export class RuntimeInteractive {
     const work: Work = { run, dirty: true, done: Promise.resolve() };
     work.done = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
       try {
-        while (work.dirty) {
+        while (!this.closed && work.dirty) {
           work.dirty = false;
           await work.run();
         }
@@ -241,9 +248,12 @@ export class RuntimeInteractive {
     try {
       await this.flushInteractive();
     } finally {
-      this.closed = true;
-      for (const { timer } of this.progressWindows.values()) clearTimeout(timer);
-      this.progressWindows.clear();
+      this.stop();
     }
+  }
+  stop(): void {
+    this.closed = true;
+    for (const { timer } of this.progressWindows.values()) clearTimeout(timer);
+    this.progressWindows.clear();
   }
 }
