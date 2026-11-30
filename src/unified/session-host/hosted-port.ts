@@ -856,7 +856,15 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       case 'respond': return adapter.respond(ref, args.interaction as Interaction, args.answer as Answer, guard);
       case 'updateSettings': return adapter.updateSettings(ref, args.settings as Parameters<PlatformPort['updateSettings']>[1], guard);
       case 'control':
-        if (args.action === 'acquire') await this.connectProvider();
+        if (args.action === 'acquire') {
+          await this.connectProvider();
+          if (adapter.provider === 'agy' && guard.expectedConnectionGeneration === null &&
+              !adapter.hasActiveNativeSession?.(ref)) {
+            // The bridge authorized a replacement lease. A fresh host may have no snapshot to seed from.
+            guard.assertCurrent();
+            adapter.seedControlGeneration?.(ref, guard.expectedControlGeneration);
+          }
+        }
         return adapter.control(ref, args.action as 'acquire' | 'release', guard);
       case 'archive':
         if (adapter.archive) return adapter.archive(ref, args.archived as boolean, guard);

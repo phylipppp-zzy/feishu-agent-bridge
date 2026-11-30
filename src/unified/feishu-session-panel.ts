@@ -9,6 +9,34 @@ import { formatCompactModelBadge } from './turn-progress-card.js';
 
 type Panel = Pick<ChannelCard, 'text' | 'actions'>;
 type NoticeSettings = {paused:boolean; completed:boolean; waiting:boolean; failed:boolean; revision:number};
+const lockedSessionGuidance = '请先点击「释放控制」，待卡片刷新后再点击「切换到飞书」恢复续聊。';
+const contactControllerGuidance = '请联系当前话题控制者释放控制后重新接入。';
+
+export function lockedSessionReason(session: Session): string | null {
+  if (session.native.provider !== 'agy' || session.status !== 'failed' ||
+      session.control.input !== 'available' || session.capabilities?.send?.status !== 'temporarily_unavailable') return null;
+  const reason = session.capabilities.send.reason ?? session.control.reason;
+  return reason?.startsWith('会话因上游响应超时处于锁定态')
+    ? '会话因上游响应超时已锁定，当前暂停发送以避免状态冲突。'
+    : '会话因上轮结果未确认已锁定，当前暂停发送以避免状态冲突。';
+}
+
+function controlButton(session: Session): ChannelCard['actions'][number] {
+  const {owner, serviceId, generation} = session.control;
+  const ownsControl = !!owner && (owner === 'feishu' || owner === serviceId);
+  return {label:ownsControl ? '释放控制' : '切换到飞书',
+    value:{action:'control',owner:ownsControl ? owner : serviceId || 'feishu',strategy:'wait',
+      ...(ownsControl ? {release:true} : {}),revision:session.revision,controlGeneration:generation}};
+}
+
+export function buildLockedSessionRecoveryCard(session: Session, canRelease: boolean): ChannelCard | null {
+  const reason = lockedSessionReason(session);
+  if (!reason) return null;
+  const button = canRelease && session.capabilities?.handoff?.status === 'available' ? controlButton(session) : null;
+  const actions = button?.value.release === true ? [button] : [];
+  return {title:'会话已锁定，暂无法发送',template:'orange',
+    text:`${reason}\n${actions.length ? lockedSessionGuidance : contactControllerGuidance}`,actions};
+}
 
 export function noticePanel(session: Session, settings: NoticeSettings, legacy?: {enabled:number; event_types:string}): Panel {
   const base = {action:'notice_settings', revision:session.revision, controlGeneration:session.control.generation, settingsRevision:settings.revision};
@@ -28,7 +56,7 @@ export function buildSessionPanel(
   session: Session,
   notice: Panel,
   work: Awaited<ReturnType<UnifiedService['getWorkState']>> | null,
-  options?: { quota?: AgyQuotaSnapshot | null; contextUsage?: ContextUsageInfo | null; modelBadge?: string },
+  options?: { quota?: AgyQuotaSnapshot | null; contextUsage?: ContextUsageInfo | null; modelBadge?: string; canReleaseLockedControl?: boolean },
 ): ChannelCard {
   const command = formatResumeCommand(session.native);
   const providerLabel = providerDisplayLabel(session.native.provider);
@@ -44,7 +72,13 @@ export function buildSessionPanel(
   const quotaLines = session.native.provider === 'agy' && options && 'quota' in options
     ? formatQuotaSummary(options.quota)
     : [];
-  const details = [...(command ? [`电脑端接回：\`${command}\``] : []), ...quotaLines, notice.text];
+  const lockedReason = lockedSessionReason(session);
+  const handoff = work && session.capabilities?.handoff?.status === 'available' ? controlButton(session) : null;
+  const control = lockedReason && handoff?.value.release === true && options?.canReleaseLockedControl === false
+    ? null : handoff;
+  const details = [...(lockedReason ? [lockedReason,
+    control?.value.release === true ? lockedSessionGuidance : contactControllerGuidance] : []),
+    ...(command ? [`电脑端接回：\`${command}\``] : []), ...quotaLines, notice.text];
   if (!work) return {
     title:'只读会话',
     template:'grey',
@@ -67,7 +101,7 @@ export function buildSessionPanel(
   if (available && session.capabilities?.queue?.status === 'available') {
     queued.forEach((item,index) => actions.push({label:queued.length === 1 ? '撤回排队' : `撤回排队 ${index+1}`,value:{action:'cancel',inputId:item.inputId,...base}}));
   }
-  if (available) {
+  if (available && !lockedReason) {
     actions.push({
       label: running.length ? '排队压缩上下文 (/compact)' : '压缩上下文 (/compact)',
       value: { action: 'compact', ...base },
@@ -79,12 +113,7 @@ export function buildSessionPanel(
   if (work.canArchive) actions.push({
     label:archived ? '恢复归档' : '归档',value:{action:'archive',archived:!archived,...base},
   });
-  if (session.capabilities?.handoff?.status === 'available') {
-    const { owner, serviceId } = session.control;
-    const ownsControl = !!owner && (owner === 'feishu' || owner === serviceId);
-    actions.push({label:ownsControl ? '释放控制' : '切换到飞书',
-      value:{action:'control',owner:ownsControl ? owner : serviceId || 'feishu',strategy:'wait',...(ownsControl ? {release:true} : {}),...base}});
-  }
+  if (control) actions.push(control);
   const status = archived ? '已归档' : available ? sessionStatusLabel(session.status) : '连接不可用';
   const text = [...contextLines, `状态：${status}`, ...details, ...(queued.length ? [`排队中：${queued.length} 条`] : [])].join('\n');
   const template = archived ? 'grey' : available ? sessionStatusTemplate(session.status) : 'orange';

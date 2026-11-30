@@ -37,11 +37,23 @@ import {
   type JsonRpcId,
 } from './transport-common.js';
 
+const MAX_TIMEOUT_CHUNK_MS = 2_147_483_647;
+
+function scheduleTimeout(timeoutMs: number, expire: () => void, setTimer: (timer: ReturnType<typeof setTimeout>) => void): void {
+  const deadline = performance.now() + timeoutMs;
+  const arm = (remaining: number) => setTimer(setTimeout(() => {
+    const remaining = deadline - performance.now();
+    if (remaining > 0) arm(remaining);
+    else expire();
+  }, Math.min(Math.ceil(remaining), MAX_TIMEOUT_CHUNK_MS)));
+  arm(timeoutMs);
+}
+
 type PendingRpc = {
   method: string;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
   idleTimer?: ReturnType<typeof setTimeout>;
   idleTimeoutMs?: number;
   sessionId?: string;
@@ -330,18 +342,21 @@ export class AgyAcpTransport {
     if (!method || typeof method !== 'string') {
       return Promise.reject(contractError('invalid_request', 'JSON-RPC method must be a non-empty string'));
     }
-    const proc = this.child;
-    if (!this.connected || !proc) {
-      return Promise.reject(contractError('temporarily_unavailable', 'ACP transport not connected'));
-    }
-    let effectiveTimeout: number;
+    let effectiveTimeout: number | null;
     let idleTimeoutMs: number | undefined;
     let sessionId: string | undefined;
     let isWaitingForUser: (() => boolean) | undefined;
     let onSettled: AgyRequestOptions['onSettled'];
     try {
       if (typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null) {
-        effectiveTimeout = resolvePositiveMs(timeoutOrOptions.timeoutMs, this.requestTimeoutMs, 'timeoutMs');
+        if (timeoutOrOptions.timeoutMs === null) {
+          if (method !== 'session/prompt' || timeoutOrOptions.idleTimeoutMs === undefined) {
+            throw contractError('invalid_request', 'timeoutMs: null requires session/prompt with idleTimeoutMs');
+          }
+          effectiveTimeout = null;
+        } else {
+          effectiveTimeout = resolvePositiveMs(timeoutOrOptions.timeoutMs, this.requestTimeoutMs, 'timeoutMs');
+        }
         if (timeoutOrOptions.idleTimeoutMs !== undefined) {
           idleTimeoutMs = resolvePositiveMs(timeoutOrOptions.idleTimeoutMs, this.requestTimeoutMs, 'idleTimeoutMs');
         }
@@ -353,6 +368,10 @@ export class AgyAcpTransport {
       }
     } catch (err) {
       return Promise.reject(err);
+    }
+    const proc = this.child;
+    if (!this.connected || !proc) {
+      return Promise.reject(contractError('temporarily_unavailable', 'ACP transport not connected'));
     }
     return this.sendRequestInternal(proc, method, params, effectiveTimeout, undefined, {
       ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
@@ -529,7 +548,7 @@ export class AgyAcpTransport {
     proc: ChildProcess,
     method: string,
     params: unknown,
-    timeoutMs: number,
+    timeoutMs: number | null,
     onSuccess?: (result: unknown) => void,
     activity?: {
       idleTimeoutMs?: number;
@@ -541,24 +560,10 @@ export class AgyAcpTransport {
     const id = ++this.serial;
     const payload = params === undefined ? { jsonrpc: '2.0', id, method } : { jsonrpc: '2.0', id, method, params };
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const entry = this.pending.get(id);
-        if (!entry) return;
-        this.pending.delete(id);
-        this.clearPendingTimers(entry);
-        this.markDegraded(`request timed out: ${method}`);
-        const err = contractError('outcome_unknown', `ACP request timed out: ${method}`);
-        try {
-          entry.onSettled?.({ ok: false, error: err });
-        } catch {}
-        reject(err);
-      }, timeoutMs);
-
       const entry: PendingRpc = {
         method,
         resolve,
         reject,
-        timer,
         ...(activity?.idleTimeoutMs !== undefined ? { idleTimeoutMs: activity.idleTimeoutMs } : {}),
         ...(activity?.sessionId !== undefined ? { sessionId: activity.sessionId } : {}),
         ...(activity?.isWaitingForUser !== undefined ? { isWaitingForUser: activity.isWaitingForUser } : {}),
@@ -566,6 +571,19 @@ export class AgyAcpTransport {
         ...(onSuccess !== undefined ? { onSuccess } : {}),
       };
       this.pending.set(id, entry);
+      if (timeoutMs !== null) {
+        scheduleTimeout(timeoutMs, () => {
+          if (this.pending.get(id) !== entry) return;
+          this.pending.delete(id);
+          this.clearPendingTimers(entry);
+          this.markDegraded(`request timed out: ${method}`);
+          const err = contractError('outcome_unknown', `ACP request timed out: ${method}`);
+          try {
+            entry.onSettled?.({ ok: false, error: err });
+          } catch {}
+          reject(err);
+        }, timer => { entry.timer = timer; });
+      }
       if (entry.idleTimeoutMs !== undefined) {
         this.scheduleIdleTimer(id, entry);
       }
@@ -586,7 +604,7 @@ export class AgyAcpTransport {
   private scheduleIdleTimer(id: number, entry: PendingRpc): void {
     if (entry.idleTimeoutMs === undefined) return;
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    entry.idleTimer = setTimeout(() => {
+    scheduleTimeout(entry.idleTimeoutMs, () => {
       if (this.pending.get(id) !== entry) return;
       if (entry.isWaitingForUser?.()) {
         this.scheduleIdleTimer(id, entry);
@@ -600,7 +618,7 @@ export class AgyAcpTransport {
         entry.onSettled?.({ ok: false, error: err });
       } catch {}
       entry.reject(err);
-    }, entry.idleTimeoutMs);
+    }, timer => { entry.idleTimer = timer; });
   }
 
   private clearPendingTimers(entry: PendingRpc): void {
@@ -821,14 +839,14 @@ export class AgyAcpTransport {
   }
 
   private rejectAllPending(error: ContractError): void {
-    for (const entry of this.pending.values()) {
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
       this.clearPendingTimers(entry);
       try {
         entry.onSettled?.({ ok: false, error });
       } catch {}
       entry.reject(error);
     }
-    this.pending.clear();
   }
 
   private markHealthy(): void {
