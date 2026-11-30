@@ -1020,6 +1020,10 @@ export class UnifiedCore implements UnifiedService {
       if (acquire) port.seedControlGeneration?.(session.native,session.control.generation);
       if (hosted && acquire && port.hostedInstanceId && !activeInstance) {
         if (!port.attachHosted) return fail('temporarily_unavailable');
+        const before = await port.read(session.native);
+        if (payloadDigest(before.session.native) !== payloadDigest(session.native) || before.session.project !== session.project) {
+          return fail('control_conflict', 'session project changed');
+        }
         const attachment = await port.attachHosted(session.native, null);
         prepared = true;
         if (cursor?.instanceId !== attachment.instanceId) {

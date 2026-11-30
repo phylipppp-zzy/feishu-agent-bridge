@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { AgyAdapter } from '../src/unified/agy-adapter.js';
 import { AgyCatalog } from '../src/unified/agy-catalog.js';
 import { AgyAcpTransport, buildAgyAcpArgs } from '../src/unified/agy-transport.js';
@@ -13,10 +15,13 @@ import {
   extractSchemaChoices,
   schemaAllowsFreeText,
 } from '../src/unified/agy/adapter-types.js';
-import type { DispatchGuard, PlatformObservation } from '../src/unified/adapter.js';
+import type { DispatchGuard, HostedContinuityPort, PlatformObservation } from '../src/unified/adapter.js';
 import type { Answer, Interaction } from '../src/unified/contracts.js';
+import { contractError } from '../src/unified/errors.js';
 import { UnifiedCore } from '../src/unified/service.js';
 import { UnifiedStore } from '../src/unified/store.js';
+import { AgySessionHostRunner } from '../src/unified/session-host/providers/agy-runner.js';
+import { idleRunnerState, type RunnerContext } from '../src/unified/session-host/server.js';
 
 function makeGuard(expectedConnectionGeneration: number | null): DispatchGuard {
   return {
@@ -504,6 +509,293 @@ test('P0/P1: DEFAULT_AGY_MODELS omits gemini-3-flash-preview, strict convertSche
   });
   assert.deepEqual(customArgs, ['acp', '--stdio', '--add-dir', '/tmp/a', '--add-dir', '/tmp/b', '--foo']);
   assert.equal(customArgs.includes('--mode'), false);
+});
+
+for (const hardLimit of [undefined, 2_147_483_647 + 100, 80]) {
+  test(`AGY prompt with hard limit ${hardLimit ?? 'disabled'} while waiting for approval`, {timeout: 8000}, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'agy-prompt-clock-'));
+    const bin = join(root, 'agy.mjs');
+    await writeCoreFakeAgy(bin, join(root, 'rpc.jsonl'));
+    const transport = new AgyAcpTransport({agyBin: bin});
+    const catalog = new AgyCatalog({dbPath: join(root, 'missing.db'), brainDir: root, allowedProjectRoots: [root]});
+    const hour = 3_600_000;
+    const adapter = new AgyAdapter(transport, catalog, 'host', 'svc', undefined, {
+      disableIdleSweep: true, promptIdleTimeoutMs: hour, approvalPolicy: {enabled:false},
+      ...(hardLimit === undefined ? {} : {promptMaxTimeoutMs: hardLimit}),
+    });
+    const guard = () => makeGuard(transport.connectionGeneration);
+    try {
+      await transport.connect();
+      const ref = (await adapter.create(root, null)).createdSession!.native;
+      const request = t.mock.method(transport, 'request');
+      let lockReason: string | null | undefined;
+      const approval = new Promise<Interaction>(resolve => {
+        adapter.onObservation(o => {
+          if (o.type === 'session' && o.session.status === 'failed') lockReason = o.session.control.reason;
+          if (o.type === 'interaction' && o.interaction.kind === 'approval') resolve(o.interaction);
+        });
+      });
+      const terminal = new Promise<string>(resolve => {
+        adapter.onObservation(o => { if (o.type === 'turn' && ['failed', 'completed'].includes(o.turn.status)) resolve(o.turn.status); });
+      });
+      t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+      t.mock.method(performance, 'now', () => Date.now());
+      const timer = t.mock.fn(setTimeout);
+      globalThis.setTimeout = timer;
+      await adapter.input(ref, 'new', [{type:'text', text:'approval-across-idle'}], guard());
+      assert.equal((request.mock.calls.find(call => call.arguments[0] === 'session/prompt')?.arguments[2] as
+        {timeoutMs: number | null}).timeoutMs, hardLimit ?? null);
+      const interaction = await approval;
+      const advance = (ms: number) => {
+        // Step through idle renewals and land exactly on the finite deadline.
+        while (ms > hour) { t.mock.timers.tick(hour); ms -= hour; }
+        t.mock.timers.tick(ms);
+      };
+      if (hardLimit === undefined) {
+        advance(26 * hour);
+        assert.equal(transport.health().backlog, 1);
+        advance(26 * 24 * hour - 26 * hour);
+        assert.equal(transport.health().backlog, 1);
+        await adapter.respond(ref, interaction, {kind:'approval', decision:'allow', scope:'this_request'}, guard());
+        assert.equal(await terminal, 'completed');
+      } else {
+        advance(hardLimit - 2);
+        transport.touchSessionActivity(ref.nativeSessionId);
+        advance(1);
+        assert.equal(transport.health().backlog, 1);
+        advance(1);
+        assert.equal(await terminal, 'failed');
+        assert.match(lockReason!, /上游响应超时/);
+      }
+      assert.equal(transport.health().backlog, 0);
+      assert.ok(timer.mock.calls.every(call => Number(call.arguments[1]) <= 2_147_483_647));
+    } finally {
+      t.mock.restoreAll();
+      t.mock.timers.reset();
+      await adapter.close();
+      await rm(root, {recursive:true, force:true});
+    }
+  });
+}
+
+test('AGY chunks a large idle timeout through both activity and waiting renewals', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-idle-chunks-'));
+  const bin = join(root, 'agy.mjs');
+  const transport = new AgyAcpTransport({agyBin:bin});
+  const chunk = 2_147_483_647;
+  try {
+    await writeCoreFakeAgy(bin, join(root, 'rpc.jsonl'));
+    await transport.connect();
+    t.mock.timers.enable({apis:['setTimeout','Date']});
+    t.mock.method(performance, 'now', () => Date.now());
+    const timer = t.mock.fn(setTimeout);
+    globalThis.setTimeout = timer;
+    let waiting = true;
+    const sessionId = 'idle-test';
+    const pending = transport.request('session/prompt', {sessionId,prompt:[{type:'text',text:'hang-then-late-chunk'}]}, {
+      sessionId, timeoutMs:null, idleTimeoutMs:chunk+100, isWaitingForUser:()=>waiting,
+    });
+    const timedOut = assert.rejects(pending, {code:'outcome_unknown',message:'ACP request idle timed out: session/prompt'});
+    t.mock.timers.tick(1);
+    assert.equal(transport.health().backlog, 1);
+    transport.touchSessionActivity(sessionId);
+    t.mock.timers.tick(chunk);
+    t.mock.timers.tick(100);
+    assert.equal(transport.health().backlog, 1);
+    waiting = false;
+    t.mock.timers.tick(chunk);
+    t.mock.timers.tick(99);
+    assert.equal(transport.health().backlog, 1);
+    t.mock.timers.tick(1);
+    await timedOut;
+    assert.equal(transport.health().backlog, 0);
+    assert.ok(timer.mock.calls.every(call => Number(call.arguments[1]) <= chunk));
+  } finally {
+    t.mock.restoreAll();
+    t.mock.timers.reset();
+    await transport.close();
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('AGY replacement host with an empty native snapshot reacquires a released catalog session', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-replacement-'));
+  const bin = join(root,'agy.mjs');
+  const rpcLog = join(root,'rpc.jsonl');
+  const dbPath = join(root,'catalog.db');
+  const makeAdapter = () => new AgyAdapter(new AgyAcpTransport({agyBin:bin}),
+    new AgyCatalog({dbPath,brainDir:root,allowedProjectRoots:[root]}), 'host', 'svc', undefined,
+    {disableIdleSweep:true,promptIdleTimeoutMs:35,approvalPolicy:{enabled:false}});
+  const old = makeAdapter();
+  const replacement = makeAdapter();
+  const context = (): RunnerContext => {
+    let state = {...idleRunnerState};
+    return {getState:()=>state,setState:value=>{state=value;},emit:()=>1,reconcileOperation:()=>{},
+      bindNativeSession:()=>{throw new Error('expected a bound ref');}};
+  };
+  const runners: AgySessionHostRunner[] = [];
+  try {
+    await writeCoreFakeAgy(bin,rpcLog);
+    await old.transport.connect();
+    const ref = (await old.create(root,null)).createdSession!.native;
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`CREATE TABLE conversation_summaries (conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth INTEGER DEFAULT 0, battle_id,
+        winning_conversation_id, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, app_data_dir, group_id)`);
+      db.prepare("INSERT INTO conversation_summaries (conversation_id,title,workspace_uris,status) VALUES (?, 'Prior session', ?, 'CASCADE_RUN_STATUS_IDLE')")
+        .run(ref.nativeSessionId,JSON.stringify([pathToFileURL(root).href]));
+    } finally {db.close();}
+    const first = new AgySessionHostRunner({hostId:'host',serviceId:'svc',ref,createAdapter:()=>old});
+    runners.push(first);
+    const firstContext = context();
+    first.start(firstContext);
+    await old.input(ref,'new',[{type:'text',text:'hang-then-late-chunk'}],makeGuard(old.transport.connectionGeneration));
+    await waitFor(()=>old.exportHostedState(ref).session?.status==='failed');
+    const command = (action:'release'|'acquire', expectedControlGeneration:number, expectedConnectionGeneration:number|null) =>
+      ({operationId:action,kind:'control',args:{action,expectedControlGeneration,expectedConnectionGeneration},attachment:null});
+    const released = await first.execute(command('release',0,old.transport.connectionGeneration),firstContext) as {status:string};
+    assert.equal(released.status,'submitted',JSON.stringify(released));
+    assert.equal(first.getRunnerState().residual,'none');
+    assert.equal(first.getRunnerState().controlGeneration,1);
+    await first.stop();
+
+    const fresh = new AgySessionHostRunner({hostId:'host',serviceId:'svc',ref,createAdapter:()=>replacement});
+    runners.push(fresh);
+    const freshContext = context();
+    fresh.start(freshContext);
+    assert.equal(replacement.exportHostedState(ref).session,null);
+    assert.equal(fresh.getRunnerState().controlGeneration,0);
+    await replacement.transport.connect();
+    await assert.rejects(replacement.control(ref,'acquire',makeGuard(null)), {code:'unsupported'});
+    const acquired = await fresh.execute(command('acquire',0,null),freshContext) as {status:string};
+    assert.equal(acquired.status,'submitted',JSON.stringify(acquired));
+    const snapshot = replacement.exportHostedState(ref);
+    assert.equal(snapshot.session?.control.input,'available');
+    assert.equal(snapshot.session?.project,root);
+    assert.equal(snapshot.controlGeneration,1);
+    const loads = (await readFile(rpcLog,'utf8')).trim().split('\n').map(line=>JSON.parse(line))
+      .filter(entry=>entry.method==='session/load');
+    assert.equal(loads.length,1);
+    assert.equal(loads[0].params.cwd,root);
+
+    // If catalog project changed from A to B while the old host was gone, UnifiedCore must reject
+    // replacement-host acquire before attaching or sending session/load.
+    const movedProject = await mkdtemp(join(tmpdir(), 'agy-replacement-moved-'));
+    try {
+      const movedDb = new DatabaseSync(dbPath);
+      try {
+        movedDb.prepare('UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id=?')
+          .run(JSON.stringify([pathToFileURL(movedProject).href]), ref.nativeSessionId);
+      } finally { movedDb.close(); }
+      const coreStore = new UnifiedStore(':memory:');
+      let attachHostedCalls = 0;
+      let controlCalls = 0;
+      const movedCatalog = new AgyCatalog({ dbPath, brainDir: root, allowedProjectRoots: [root, movedProject] });
+      const movedLocal = new AgyAdapter(new AgyAcpTransport({ agyBin: bin }), movedCatalog, 'host', 'svc', undefined,
+        { disableIdleSweep: true, approvalPolicy: { enabled: false } });
+      const hostedStub: HostedContinuityPort = {
+        hostedContinuity: true,
+        provider: 'agy',
+        hostedInstanceId: () => undefined,
+        attachHosted: async () => { attachHostedCalls++; throw new Error('must not attach on changed project'); },
+        commitAck: async () => {},
+        list: (c, l) => movedLocal.list(c, l),
+        read: r => movedLocal.read(r),
+        resume: () => { throw new Error('unexpected resume'); },
+        create: () => { throw new Error('unexpected create'); },
+        input: () => { throw new Error('unexpected input'); },
+        interrupt: () => { throw new Error('unexpected interrupt'); },
+        respond: () => { throw new Error('unexpected respond'); },
+        onObservation: () => () => {},
+        listArtifacts: () => Promise.resolve([]),
+        readArtifact: () => Promise.reject(new Error('unused')),
+        listModels: () => Promise.resolve([]),
+        updateSettings: () => { throw new Error('unexpected updateSettings'); },
+        control: async () => { controlCalls++; throw new Error('must not send session/load on changed project'); },
+      };
+      const core = new UnifiedCore(coreStore, [hostedStub], () => true);
+      try {
+        const sid = 'session-moved-1';
+        const now = new Date().toISOString();
+        coreStore.insertSession({
+          sessionId: sid, native: ref, project: root, title: 'Prior session', status: 'read_only',
+          revision: 1, createdAt: now, updatedAt: now,
+          capabilities: {
+            view: { status: 'available' }, send: { status: 'unsupported', reason: 'released' },
+            queue: { status: 'unsupported', reason: 'released' }, steer: { status: 'unsupported', reason: 'steer is available only for Codex' },
+            answer: { status: 'unsupported', reason: 'released' }, approve: { status: 'unsupported', reason: 'released' },
+            interrupt: { status: 'unsupported', reason: 'released' }, handoff: { status: 'available' },
+            files: { status: 'available' }, config: { status: 'unsupported', reason: 'released' },
+          },
+          control: { serviceId: 'svc', owner: null, input: 'unavailable', generation: 1, operationId: null, reason: 'released' },
+        });
+        const reqOp = await core.requestControl({
+          context: { operationId: 'acq-moved', idempotencyKey: 'acq-moved', targetId: sid, expectedRevision: 1, controlGeneration: 1, identity: { source: 'feishu', subject: 'u1' } },
+          payload: { owner: 'svc', strategy: 'wait' },
+        });
+        const settled = await core.dispatch(reqOp.operationId);
+        assert.equal(settled.status, 'failed');
+        assert.equal(settled.error?.code, 'control_conflict');
+        assert.equal(attachHostedCalls, 0);
+        assert.equal(controlCalls, 0);
+      } finally {
+        await core.close();
+        coreStore.close();
+        await movedLocal.close();
+      }
+    } finally {
+      await rm(movedProject, { recursive: true, force: true });
+    }
+  } finally {
+    await Promise.all(runners.map(runner=>runner.stop()));
+    await Promise.all([old.close(),replacement.close()]);
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('AGY rejects invalid hard ceilings and distinguishes an uncertain write from a timeout', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-prompt-options-'));
+  const bin = join(root, 'agy.mjs');
+  await writeCoreFakeAgy(bin, join(root, 'rpc.jsonl'));
+  const transport = new AgyAcpTransport({agyBin:bin});
+  const catalog = new AgyCatalog({dbPath:join(root,'missing.db'), brainDir:root, allowedProjectRoots:[root]});
+  const adapter = new AgyAdapter(transport, catalog, 'host', 'svc', undefined, {disableIdleSweep:true,approvalPolicy:{enabled:false}});
+  try {
+    await transport.connect();
+    await assert.rejects(transport.request('session/new', {}, {timeoutMs:null, idleTimeoutMs:100}), {code:'invalid_request'});
+    await assert.rejects(transport.request('session/prompt', {}, {timeoutMs:null}), {code:'invalid_request'});
+    for (const invalid of [0, -1, NaN, Infinity]) {
+      await assert.rejects(transport.request('session/new', {}, {timeoutMs:invalid}), {code:'invalid_request'});
+      assert.throws(() => new AgyAdapter(transport, catalog, 'host', 'svc', undefined,
+        {promptMaxTimeoutMs:invalid, disableIdleSweep:true,approvalPolicy:{enabled:false}}), {code:'invalid_request'});
+    }
+    t.mock.timers.enable({apis:['setTimeout','Date']});
+    const clock = t.mock.method(performance, 'now', () => Date.now());
+    const fallback = assert.rejects(transport.request('test/no-reply', {}, {}), {code:'outcome_unknown'});
+    t.mock.timers.tick(29_999);
+    assert.equal(transport.health().backlog, 1);
+    t.mock.timers.tick(1);
+    await fallback;
+    clock.mock.restore();
+    t.mock.timers.reset();
+    const ref = (await adapter.create(root, null)).createdSession!.native;
+    t.mock.method(transport, 'request', async () => { throw contractError('outcome_unknown', 'private write failure'); });
+    await adapter.input(ref, 'new', [{type:'text', text:'hello'}], makeGuard(transport.connectionGeneration));
+    const {session} = await adapter.read(ref);
+    assert.equal(session.status, 'failed');
+    const reason = '会话因上轮结果未确认处于锁定态，请先释放控制或重连';
+    assert.deepEqual(session.capabilities.send, {status:'temporarily_unavailable', reason});
+    assert.equal(session.control.reason, reason);
+    await assert.rejects(adapter.input(ref,'new',[{type:'text',text:'blocked'}],makeGuard(transport.connectionGeneration)), {
+      code:'control_conflict',
+      message:'session locked after unknown prompt outcome; release and reacquire or reconnect before sending a new turn',
+    });
+  } finally {
+    t.mock.timers.reset();
+    await adapter.close();
+    await rm(root, {recursive:true, force:true});
+  }
 });
 
 test('P0-1: Activity-renewed prompt timeout, approval across idle timeout, timeout sends session/cancel + locks session against late chunks', async () => {

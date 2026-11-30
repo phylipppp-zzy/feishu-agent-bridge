@@ -37,13 +37,13 @@ import type {
   TurnResidual,
 } from '../contracts.js';
 import { contractError } from '../errors.js';
+import { resolvePositiveMs } from './transport-common.js';
 import {
   ack,
   AGY_REASONING_EFFORTS,
   buildPromptBlocks,
   DEFAULT_AGY_MODELS,
   DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
-  DEFAULT_PROMPT_MAX_TIMEOUT_MS,
   DEFAULT_SESSION_IDLE_RELEASE_MS,
   DEFAULT_WAKEUP_IDLE_MS,
   extractServerCurrentSettings,
@@ -121,7 +121,7 @@ export class AgyAdapter implements PlatformPort {
   private readonly acpTitles = new Map<string, string>();
   private readonly lastActivityAt = new Map<string, number>();
   private readonly contextUsageCache = new Map<string, ContextUsageInfo>();
-  private readonly promptMaxTimeoutMs: number;
+  private readonly promptMaxTimeoutMs: number | null;
   private readonly promptIdleTimeoutMs: number;
   private readonly wakeupIdleMs: number;
   private readonly idleReleaseMs: number;
@@ -140,7 +140,7 @@ export class AgyAdapter implements PlatformPort {
     readonly quotaClient?: AgyQuotaClient,
     options: {
       approvalPolicy?: AdapterContext['approvalPolicy'];
-      promptMaxTimeoutMs?: number;
+      promptMaxTimeoutMs?: number | null;
       promptIdleTimeoutMs?: number;
       wakeupIdleMs?: number;
       idleReleaseMs?: number;
@@ -152,7 +152,10 @@ export class AgyAdapter implements PlatformPort {
     if (!isString(hostId) || !isString(serviceId)) {
       throw contractError('invalid_request', 'hostId and serviceId are required');
     }
-    this.promptMaxTimeoutMs = options.promptMaxTimeoutMs ?? DEFAULT_PROMPT_MAX_TIMEOUT_MS;
+    const maxTimeout = options.promptMaxTimeoutMs ?? null;
+    this.promptMaxTimeoutMs = maxTimeout === null
+      ? null
+      : resolvePositiveMs(maxTimeout, maxTimeout, 'promptMaxTimeoutMs');
     this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? DEFAULT_PROMPT_IDLE_TIMEOUT_MS;
     this.wakeupIdleMs = options.wakeupIdleMs ?? DEFAULT_WAKEUP_IDLE_MS;
     this.idleReleaseMs = options.idleReleaseMs ?? DEFAULT_SESSION_IDLE_RELEASE_MS;
@@ -405,8 +408,13 @@ export class AgyAdapter implements PlatformPort {
     createdAtOverride?: string,
   ): Session & { subagentCount?: number } {
     const isActive = this.active.has(id) && this.transport.connected;
-    const isLocked =
-      isActive && this.lockedSessions.get(id)?.generation === this.transport.connectionGeneration;
+    const lock = this.lockedSessions.get(id);
+    const isLocked = isActive && lock?.generation === this.transport.connectionGeneration;
+    const lockReason = isLocked
+      ? /timed?\s*out/i.test(lock.reason)
+        ? '会话因上游响应超时处于锁定态，请先释放控制或重连'
+        : '会话因上轮结果未确认处于锁定态，请先释放控制或重连'
+      : null;
     const pending = this.pendingRequests(id);
     const activeTurn = this.activeTurns.get(id);
 
@@ -431,12 +439,12 @@ export class AgyAdapter implements PlatformPort {
     const updatedAt = summary?.lastModifiedAt ?? liveMeta?.updatedAt ?? undefined;
     const createdAt = createdAtOverride ?? liveMeta?.createdAt ?? undefined;
 
-    const capabilities = isLocked
+    const capabilities = lockReason
       ? {
           ...liveCaps,
           send: {
             status: 'temporarily_unavailable' as const,
-            reason: '会话因上游响应超时处于锁定态，请先释放控制或重连',
+            reason: lockReason,
           },
         }
       : isActive
@@ -462,11 +470,7 @@ export class AgyAdapter implements PlatformPort {
         input: isActive ? 'available' : 'unavailable',
         generation: this.controlEpoch.get(id) ?? 0,
         operationId: null,
-        reason: isLocked
-          ? '会话因上游响应超时处于锁定态，请先释放控制或重连后再继续'
-          : isActive
-            ? null
-            : 'discovered agy session is read-only until attached',
+        reason: lockReason ?? (isActive ? null : 'discovered agy session is read-only until attached'),
       },
     };
   }
@@ -751,7 +755,7 @@ export class AgyAdapter implements PlatformPort {
     if (!cwd) {
       throw contractError('invalid_request', 'session working directory unavailable');
     }
-    if (guard && cwd !== liveMeta?.cwd) {
+    if (guard && liveMeta && cwd !== liveMeta.cwd) {
       throw contractError('control_conflict', 'session working directory changed');
     }
 
@@ -829,7 +833,7 @@ export class AgyAdapter implements PlatformPort {
     if (lock && lock.generation === this.transport.connectionGeneration) {
       throw contractError(
         'control_conflict',
-        `session locked after unknown prompt outcome (${lock.reason}); release and reacquire or reconnect before sending a new turn`,
+        'session locked after unknown prompt outcome; release and reacquire or reconnect before sending a new turn',
       );
     }
 
@@ -1181,7 +1185,11 @@ export class AgyAdapter implements PlatformPort {
       if (this.active.has(id)) {
         throw contractError('busy', 'already subscribed');
       }
-      if (!this.canReacquire(id)) throw contractError('unsupported', 'session has no previous interactive attachment');
+      const seededReacquire = guard.expectedConnectionGeneration === null &&
+        this.controlEpoch.get(id) === guard.expectedControlGeneration;
+      if (!this.canReacquire(id) && !seededReacquire) {
+        throw contractError('unsupported', 'session has no previous interactive attachment');
+      }
       const receipt = await this.resumeSession(ref, guard);
       this.emitSession(ref, id);
       return receipt;

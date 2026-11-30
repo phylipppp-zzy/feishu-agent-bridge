@@ -116,8 +116,8 @@ export interface AgyAcpTransportOptions {
 }
 
 export interface AgyRequestOptions {
-  /** Hard wall-clock ceiling in ms. */
-  timeoutMs?: number;
+  /** Hard wall-clock ceiling in ms. Null disables it only for session/prompt with idleTimeoutMs. */
+  timeoutMs?: number | null | undefined;
   /** Activity-renewed inactivity timeout in ms. */
   idleTimeoutMs?: number;
   /** Session ID whose `session/update` and server requests renew `idleTimeoutMs`. */

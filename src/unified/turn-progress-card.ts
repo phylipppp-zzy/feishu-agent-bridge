@@ -30,8 +30,13 @@ export function replyText(message: Message): string {
 }
 
 export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0秒';
   const seconds = Math.round(ms / 1000);
-  return seconds < 60 ? `${seconds}秒` : `${Math.floor(seconds / 60)}分${String(seconds % 60).padStart(2, '0')}秒`;
+  if (seconds < 60) return `${seconds}秒`;
+  const remainder = String(seconds % 60).padStart(2, '0');
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}分${remainder}秒`;
+  const minutes = String(Math.floor((seconds % 3600) / 60)).padStart(2, '0');
+  return `${Math.floor(seconds / 3600)}小时${minutes}分${remainder}秒`;
 }
 
 const COMPACT_EFFORT_SUFFIX_RE = /^(.*?)(?:-tiered)?-(low|medium|high|xhigh|max)$/i;
