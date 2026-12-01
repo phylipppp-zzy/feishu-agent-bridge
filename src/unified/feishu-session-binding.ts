@@ -62,10 +62,15 @@ function isExpiredCard(error: unknown): boolean {
       && /\b(message (?:recalled|deleted|expired)|invalid message_id)\b/i.test(value));
 }
 
+function upgradeAttachUncertain(code: string | undefined): boolean {
+  return code === 'outcome_unknown' || code === 'temporarily_unavailable';
+}
+
 export class FeishuSessionBinding {
   private readonly advancing = new Map<string, Promise<Operation | null>>();
   private readonly writing = new Map<string, Promise<void>>();
   private readonly registeringDrafts = new Map<string, Promise<Operation | undefined>>();
+  private readonly attachingUpgrades = new Set<string>();
   private readonly submittingUpgrades = new Map<string, Promise<Operation | null>>();
   private readonly submittingFirstPrompts = new Map<string, Promise<Operation | null>>();
 
@@ -262,12 +267,28 @@ export class FeishuSessionBinding {
       }
     }
 
-    this.recordPending(context.operationId,e,sessionId,'session','interactive');
-    if (pendingInput && hasInput) {
-      this.db.prepare('INSERT OR REPLACE INTO channel_upgrade_pending_inputs VALUES (?,?,?,?,?,?)')
-        .run(context.operationId, destination, sessionId, pendingInput.text, pendingInput.mode, JSON.stringify(e));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.recordPending(context.operationId,e,sessionId,'session','interactive',true);
+      if (pendingInput && hasInput) {
+        this.db.prepare('INSERT OR IGNORE INTO channel_upgrade_pending_inputs VALUES (?,?,?,?,?,?)')
+          .run(context.operationId, destination, sessionId, pendingInput.text, pendingInput.mode, JSON.stringify(e));
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
-    const n = session.native;
+    if (hasInput) this.attachingUpgrades.add(context.operationId);
+    return this.finishInteractiveAttach(context,e,session,scope,guard,reply,pendingInput)
+      .finally(() => this.attachingUpgrades.delete(context.operationId));
+  }
+
+  private async finishInteractiveAttach(context: WriteContext, e: TrustedEnvelope, session: Session, scope: string,
+    guard: Guard, reply: Reply, pendingInput?: { text: string; mode: UpgradeInputMode }): Promise<unknown> {
+    const { destination } = e;
+    const { sessionId } = session;
+    const hasInput = !!pendingInput?.text.trim();
     const stillAuthorized = async () => {
       try {
         await guard();
@@ -280,25 +301,21 @@ export class FeishuSessionBinding {
       }
     };
     const rejectLostAuthorization = () => {
-      this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(context.operationId);
-      this.completePending(context.operationId);
+      this.discardPendingUpgrade(context.operationId);
       return scope === this.channel.scope(destination)
         ? {status:'rejected',reason:'unauthorized'}
         : {status:'expired',reason:'binding_changed'};
     };
     let op: Operation;
     try {
-      op = await this.service.attachSession({
-        context,
-        payload:{provider:n.provider,hostId:n.hostId,serviceId:n.serviceId,nativeSessionId:n.nativeSessionId,mode:'interactive'},
-      }, { allowQuarantineRecovery: !pendingInput, stillAuthorized });
+      op = await this.attachInteractive(context, session, stillAuthorized, !pendingInput);
     } catch (error) {
-      this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(context.operationId);
       if (!await stillAuthorized()) return rejectLostAuthorization();
       const fault = error as {detail?: Operation['error']; code?: string; message?: string} | null;
       const code = fault?.detail?.code ?? fault?.code ?? 'temporarily_unavailable';
       const detailMessage = typeof fault?.detail?.message === 'string' ? fault.detail.message.trim()
         : typeof fault?.message === 'string' ? fault.message.trim() : '';
+      const uncertain = hasInput && upgradeAttachUncertain(code);
       if (detailMessage.includes('本地终端 agy')) {
         const noticeDeliveryId = `${e.eventId}:external-holder`;
         if (this.port.sendText) {
@@ -306,7 +323,7 @@ export class FeishuSessionBinding {
         } else {
           await this.showOutcome(e, { title: '暂未接管', text: `⚠️ ${detailMessage}`, format: 'plain', actions: [] }, 'external-holder', guard, reply);
         }
-        this.completePending(context.operationId);
+        if (!uncertain) this.discardPendingUpgrade(context.operationId);
         return {status:'rejected',reason:code,message:detailMessage};
       }
       const isQuarantineConflict = code === 'control_conflict' && /quarantine|recovery/i.test(detailMessage);
@@ -321,24 +338,22 @@ export class FeishuSessionBinding {
       const text = detail ? `${reason}\n${detail}` : reason;
       const actions = isQuarantineConflict ? [{ label: '一键接入并续聊', value: { action: 'upgrade' } }] : [];
       await this.showOutcome(e,{title:'接入未完成',text,format:'plain',actions},'attach-error',guard,reply);
-      this.completePending(context.operationId);
-      return {status:'rejected',reason:code,...(detail ? {message:detail} : {})};
+      if (!uncertain) this.discardPendingUpgrade(context.operationId);
+      return {status:uncertain ? 'unknown' : 'rejected',reason:code,...(detail ? {message:detail} : {})};
     }
     if (!await stillAuthorized()) return rejectLostAuthorization();
-    if (op.status === 'failed' && typeof op.error?.message === 'string' && op.error.message.includes('本地终端 agy')) {
-      this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(context.operationId);
+    const failed = op.status === 'failed' && (!hasInput || !upgradeAttachUncertain(op.error?.code));
+    if (failed && typeof op.error?.message === 'string' && op.error.message.includes('本地终端 agy')) {
       const noticeDeliveryId = `${e.eventId}:external-holder`;
       if (this.port.sendText) {
         await this.port.sendText(destination, `⚠️ ${op.error.message}`, noticeDeliveryId, guard);
       } else {
         await this.showOutcome(e, { title: '暂未接管', text: `⚠️ ${op.error.message}`, format: 'plain', actions: [] }, 'external-holder', guard, reply);
       }
-      this.completePending(context.operationId);
+      this.discardPendingUpgrade(context.operationId);
       return {status:'rejected',reason:op.error.code,message:op.error.message};
     }
-    if (op.status === 'failed') {
-      this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(context.operationId);
-    }
+    if (failed && hasInput) this.discardPendingUpgrade(context.operationId);
     if (needsOperationNotice(op)) await this.showOutcome(e,operationCard(op),'reply',guard,reply);
     if (hasInput && op.status === 'completed' && op.result?.kind === 'session') {
       const result = await this.finishSession(e, {
@@ -354,6 +369,28 @@ export class FeishuSessionBinding {
       return operationFromReceipt(result) ?? op;
     }
     return op;
+  }
+
+  private attachInteractive(context: WriteContext, session: Session, stillAuthorized: () => Promise<boolean>,
+    allowQuarantineRecovery: boolean): Promise<Operation> {
+    return this.service.attachSession({ context, payload: { ...session.native, mode: 'interactive' } },
+      { allowQuarantineRecovery, stillAuthorized });
+  }
+
+  private hasPendingUpgrade(operationId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM channel_upgrade_pending_inputs WHERE operation_id=?').get(operationId);
+  }
+
+  private discardPendingUpgrade(operationId: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(operationId);
+      this.completePending(operationId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   private async showOutcome(e: TrustedEnvelope, card: ChannelCard, suffix: string, guard: Guard, reply: Reply): Promise<void> {
@@ -396,6 +433,7 @@ export class FeishuSessionBinding {
   }
 
   private async readOperation(id: string): Promise<Operation | undefined> {
+    if (typeof this.service.getOperation !== 'function') return undefined;
     try {
       return await this.service.getOperation(id);
     } catch (error) {
@@ -538,7 +576,7 @@ export class FeishuSessionBinding {
     }
 
     if (mode === 'interactive' && !this.interactiveReady(session)) {
-      if (draft) return op;
+      if (draft || this.hasPendingUpgrade(op.operationId)) return op;
       const reason = {title:'接入未完成',text:'原端尚未确认可交互权限。请刷新会话状态后重试。',actions:[]};
       await this.showOutcome(original,reason,'attach-unavailable',guard,(card,suffix) => this.channel.deliver(source,card,`${op.operationId}:${suffix}`,guard));
       if (draft) this.rejectDraft(op.operationId);
@@ -896,13 +934,42 @@ export class FeishuSessionBinding {
     return work;
   }
 
+  private async pendingUpgradeAuthorized(pending: PendingRow, original: TrustedEnvelope, sessionId: string): Promise<boolean> {
+    const { destination } = pending;
+    const bindingCurrent = () => {
+      const owner = this.ownerRow(destination);
+      return pending.scope === this.channel.scope(destination) && owner?.session_id === sessionId &&
+        owner.owner_source === original.identity.source && owner.owner_subject === original.identity.subject;
+    };
+    return bindingCurrent() && await this.authorize(original.identity,destination,sessionId) && bindingCurrent();
+  }
+
+  private async retryPendingUpgrade(pending: PendingRow, original: TrustedEnvelope, sessionId: string): Promise<Operation | undefined> {
+    const { destination, operation_id: operationId } = pending;
+    const stillAuthorized = () => this.pendingUpgradeAuthorized(pending, original, sessionId);
+    if (!await stillAuthorized()) return;
+    const session = await this.service.getSession(sessionId);
+    const context = this.channel.context(original,`new:${destination}`,0,0);
+    if (session.sessionId !== sessionId || context.operationId !== operationId) throw new Error('pending upgrade identity changed');
+    try {
+      return await this.attachInteractive(context, session, stillAuthorized, false);
+    } catch (error) {
+      const fault = error as {detail?:{code?:string};code?:string} | null;
+      if (upgradeAttachUncertain(fault?.detail?.code ?? fault?.code)) return;
+      throw error;
+    }
+  }
+
   private async advance(operationId: string): Promise<Operation | null> {
     const first = await this.advanceFirstPrompt(operationId) ?? await this.advanceUpgradePendingInput(operationId);
     if (first) return first;
     await this.flushDeliveries(operationId);
     const pending = this.pending(operationId);
     if (!pending || pending.state !== 'pending') return null;
+    if (this.attachingUpgrades.has(operationId)) return null;
     const { destination, kind } = pending;
+    const upgradeSessionId = kind === 'session' && pending.mode === 'interactive' && this.hasPendingUpgrade(operationId)
+      ? pending.session_id : null;
     const original = JSON.parse(pending.envelope) as TrustedEnvelope;
     if (original.destination !== destination || pending.scope !== this.channel.scope(destination) ||
         !await this.authorize(original.identity,destination,this.channel.binding(destination))) return null;
@@ -911,6 +978,7 @@ export class FeishuSessionBinding {
       const draft = this.drafts.forOperation(operationId);
       if (draft) op = await this.registerDraftCreate(draft);
       if (op?.status === 'received') return op;
+      if (upgradeSessionId) op = await this.retryPendingUpgrade(pending, original, upgradeSessionId);
     }
     if (!op) return null;
     const sessionOperation = kind === 'session' && ['createSession','attachSession'].includes(op.action) && op.targetId === `new:${destination}`;
@@ -933,6 +1001,7 @@ export class FeishuSessionBinding {
         }
       }
       if (op.status === 'failed' && this.drafts.forOperation(operationId)) this.rejectDraft(operationId);
+      if (upgradeSessionId && op.status === 'failed' && !upgradeAttachUncertain(op.error?.code)) this.discardPendingUpgrade(operationId);
       return null;
     }
     if (op.status !== 'completed' || !op.result) return null;
@@ -940,6 +1009,16 @@ export class FeishuSessionBinding {
       kind === 'artifact' && op.result.kind === 'artifact' && op.action === 'stageInputArtifact' &&
         !!pending.session_id && op.targetId === pending.session_id && this.channel.binding(destination) === pending.session_id;
     if (!proven) return null;
+    if (upgradeSessionId && op.result.kind === 'session') {
+      const guard = async () => {
+        if (!await this.pendingUpgradeAuthorized(pending, original, upgradeSessionId)) {
+          throw new ReadAuthorizationRevoked('pending upgrade unauthorized or changed');
+        }
+      };
+      const result = await this.finishSession(original,pending,op,op.result.sessionId,guard,true);
+      const derived = operationFromReceipt(result);
+      return derived?.action === 'submitInput' ? derived : null;
+    }
     const draft = this.drafts.forOperation(operationId);
     if (draft && op.result.kind === 'session') {
       const session = await this.service.getSession(op.result.sessionId);

@@ -402,40 +402,28 @@ export class UnifiedStore {
         return fail('invalid_request', 'hosted snapshot session mismatch');
       }
     }
+    // Validate before the new generation expires pending interactions.
+    for (const value of snapshot.interactions) {
+      const old = this.findInteraction(value.interactionId);
+      if (old && (old.sessionId !== sessionId || old.turnId !== value.turnId ||
+          old.nativeRequestId !== value.nativeRequestId || old.toolInputDigest !== value.toolInputDigest ||
+          ((old.status === 'awaiting_answer' || old.status === 'answer_pending_delivery') &&
+            old.connectionGeneration !== value.connectionGeneration))) {
+        return fail('invalid_request', 'hosted request identity changed');
+      }
+    }
     if (nextGeneration > generation) this.setConnectionGenerationInTransaction(sessionId, generation, nextGeneration);
     const control = { ...native.control, generation: nextGeneration === generation
       ? current.control.generation : Math.max(current.control.generation + 1, native.control.generation) };
     const session = { ...native, sessionId, revision: current.revision, control };
     if (session.archived === undefined && current.archived !== undefined) session.archived = current.archived;
     if (payloadDigest(session) !== payloadDigest(current)) this.updateSessionInTransaction({ ...session, revision: current.revision + 1 }, current);
-    let history = snapshot;
-    if (current.native.provider === 'agy') {
-      const persisted = this.messageMap(sessionId);
-      // The host can return both the transcript and live rows already committed by
-      // the bridge. Let the stored live rows serve as reconciliation counterparts.
-      const persistedLive = new Set(snapshot.messages
-        .filter(message => persisted.has(message.messageId) && !isAgyTranscriptMessage(message))
-        .map(message => message.messageId));
-      const reconciled = this.reconcileAgyHistoryInTransaction({
-        ...snapshot, messages: snapshot.messages.filter(message => !persistedLive.has(message.messageId)),
-      }, persisted);
-      const remaining = new Map(reconciled.messages.map(message => [message.messageId, message]));
-      history = { ...reconciled, messages: snapshot.messages.flatMap(message => {
-        if (persistedLive.has(message.messageId)) return [message];
-        const reconciledMessage = remaining.get(message.messageId);
-        return reconciledMessage ? [reconciledMessage] : [];
-      }) };
-    }
+    const history = current.native.provider === 'agy'
+      ? this.reconcileAgySnapshotInTransaction(snapshot, this.messageMap(sessionId)) : snapshot;
     for (const turn of history.turns) this.putTurnInTransaction({ ...turn, sessionId });
     let sequence = this.nextMessageSequence(sessionId);
     for (const message of history.messages) {
       const old = this.findMessage(sessionId, message.messageId);
-      if (old?.source === 'agy' && message.source === 'agy' && old.final && message.final && message.role === 'assistant' &&
-          !isAgyTranscriptMessage(message) && old.blocks.length === 1 && message.blocks.length === 1) {
-        const previous = old.blocks[0], incoming = message.blocks[0];
-        // A replayed live row may predate enrichment from the full transcript.
-        if (previous?.type === 'text' && incoming?.type === 'text' && previous.text.includes(incoming.text)) continue;
-      }
       const value = { ...message, sessionId, sequence: old?.sequence ?? sequence++, revision: old?.revision ?? message.revision };
       if (old && (old.final && !message.final || payloadDigest(old) === payloadDigest(value))) continue;
       this.putMessageInTransaction(old ? { ...value, revision: old.revision + 1 } : value, old?.revision ?? null);
@@ -445,10 +433,6 @@ export class UnifiedStore {
       const old = this.findInteraction(interaction.interactionId);
       const value = { ...interaction, sessionId };
       if (old) {
-        if (old.status === 'expired' && value.status === 'expired' && old.sessionId === sessionId &&
-            old.nativeRequestId === value.nativeRequestId && value.connectionGeneration !== nextGeneration) continue;
-        if (old.sessionId !== sessionId || old.turnId !== value.turnId || old.nativeRequestId !== value.nativeRequestId ||
-            old.connectionGeneration !== value.connectionGeneration || old.toolInputDigest !== value.toolInputDigest) return fail('invalid_request', 'hosted request identity changed');
         if (old.status === 'awaiting_answer' || old.status === 'answer_pending_delivery') {
           if (interaction.status === 'awaiting_answer') {
             this.run('INSERT OR IGNORE INTO native_interactions(id,value) VALUES(?,?)', value.interactionId, JSON.stringify(interaction));
@@ -511,8 +495,8 @@ export class UnifiedStore {
       this.updateSessionInTransaction(updated,current,reconciled);
     }
     if (observed) {
-      if (existing?.native.provider === 'agy') {
-        observed = this.reconcileAgyHistoryInTransaction(observed, this.messageMap(mapped.sessionId));
+      if (mapped.native.provider === 'agy') {
+        observed = this.reconcileAgySnapshotInTransaction(observed, this.messageMap(mapped.sessionId));
       }
       for (const native of observed.turns ?? []) this.putTurnInTransaction({...native,sessionId:mapped.sessionId});
       for (const native of observed.messages) {
@@ -947,12 +931,41 @@ export class UnifiedStore {
     }
     return snapshot;
   }
+  private reconcileAgySnapshotInTransaction<T extends Pick<SessionSnapshot, 'messages' | 'turns'>>(
+    observed: T, persisted: Map<string, Message>,
+  ): T {
+    // Already persisted live rows serve as counterparts to the native transcript.
+    const persistedLive = new Set(observed.messages
+      .filter(message => persisted.has(message.messageId) && !isAgyTranscriptMessage(message))
+      .map(message => message.messageId));
+    const reconciled = this.reconcileAgyHistoryInTransaction({
+      ...observed, messages: observed.messages.filter(message => !persistedLive.has(message.messageId)),
+    }, persisted);
+    const remaining = new Map(reconciled.messages.map(message => [message.messageId, message]));
+    return { ...reconciled, messages: observed.messages.flatMap(message => {
+      if (persistedLive.has(message.messageId)) {
+        return this.isAgyLiveEnrichmentDowngrade(persisted.get(message.messageId)!, message) ? [] : [message];
+      }
+      const reconciledMessage = remaining.get(message.messageId);
+      return reconciledMessage ? [reconciledMessage] : [];
+    }) };
+  }
+
+  private isAgyLiveEnrichmentDowngrade(old: Message, incoming: Message): boolean {
+    if (old.source !== 'agy' || incoming.source !== 'agy' || !old.final || !incoming.final ||
+        incoming.role !== 'assistant' || old.blocks.length !== 1 || incoming.blocks.length !== 1) return false;
+    const previous = old.blocks[0], next = incoming.blocks[0];
+    return previous?.type === 'text' && next?.type === 'text' && previous.text.includes(next.text);
+  }
   /** Commit the snapshot only while the read's native identity and control scope still hold. */
-  applyHistoryRefresh(expected: Session, generation: number, observed: SessionSnapshot): boolean { return this.transaction(() => {
+  applyHistoryRefresh(expected: Session, generation: number, observed: SessionSnapshot,
+    { localDiskRead = false }: { localDiskRead?: boolean } = {}): boolean { return this.transaction(() => {
     const id = expected.sessionId, current = this.session(id);
     const readonly = current.status === 'read_only' && current.control.input !== 'available';
     const quarantine = this.getRecoveryQuarantine(id);
-    if (this.isDetached(id) || (quarantine && !readonly) || this.connectionGeneration(id) !== generation ||
+    if (this.isDetached(id) || (quarantine && (!readonly ||
+        (current.native.provider === 'agy' && !quarantine.releaseConfirmed && !localDiskRead))) ||
+        this.connectionGeneration(id) !== generation ||
         current.control.generation !== expected.control.generation || current.control.input !== expected.control.input ||
         (current.status === 'read_only') !== (expected.status === 'read_only') ||
         current.project !== expected.project || payloadDigest(current.native) !== payloadDigest(expected.native)) return false;
@@ -967,7 +980,7 @@ export class UnifiedStore {
       }
     }
     const messages = this.messageMap(id);
-    if (current.native.provider === 'agy') observed = this.reconcileAgyHistoryInTransaction(observed, messages);
+    if (current.native.provider === 'agy') observed = this.reconcileAgySnapshotInTransaction(observed, messages);
     for (const native of observed.turns ?? []) this.putTurnInTransaction({...native,sessionId:id});
     let sequence = 0;
     for (const message of messages.values()) sequence = Math.max(sequence,message.sequence);

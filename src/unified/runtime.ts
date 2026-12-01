@@ -14,7 +14,7 @@ import { CodexAdapter } from './codex-adapter.js';
 import { CodexTransport } from './codex-transport.js';
 import { FeishuChannel, type ChannelAction, type FeishuPort, type TrustedEnvelope } from './feishu-channel.js';
 import type { PlatformPort, PlatformObservation } from './adapter.js';
-import { contractError } from './errors.js';
+import { contractError, isProviderRejection } from './errors.js';
 import { FeishuSdkPort } from './feishu-sdk-port.js';
 import { LocalCatalog, type CatalogRoot } from './local-catalog.js';
 import { TestLaneRuntime } from './test-lane.js';
@@ -210,6 +210,14 @@ const resolvePendingHubDbPath=(config:RuntimeConfig):string => config.pendingHub
 const resolveDecisionSyncDbPath=(config:RuntimeConfig):string => config.decisionSync?.dbPath ?? join(dirname(resolve(config.channelDb)),'decision-sync.sqlite');
 const resolveUsageHubDbPath=(config:RuntimeConfig):string => config.usageHub?.dbPath ?? join(dirname(resolve(config.channelDb)),'usage-hub.sqlite');
 const AGY_AUTH_RETRY_MS = 45_000;
+
+function isAgyProviderAuthFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'unauthorized') return false;
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : '';
+  return isProviderRejection(error) || ('rpcCode' in error && error.rpcCode === -32000) ||
+    /^(?:authentication required\b|auth$)/i.test(message);
+}
+
 const sessionRecoveryFailure = 'one or more sessions could not be restored; inspect before retry';
 
 /** The caller must ensure inbound envelopes originate from authenticated transport. */
@@ -227,6 +235,7 @@ export class UnifiedRuntime {
   private readonly reconnectRestorations = new Set<Provider>();
   private nextHostedRecoveryAt = 0;
   private agyAuthRetryAt = 0;
+  private agyAuthProbeInFlight = false;
   private lastCompactionAt: number | undefined;
   private legacyEventKeysSlimmed = false;
   private unknownDeliveryChangeSince: number | undefined;
@@ -1090,16 +1099,19 @@ export class UnifiedRuntime {
       (pending.connectionGeneration == null || pending.connectionGeneration === prior.generation) &&
       !!pending.turnId && !this.store.hasRestartStopIntent(sessionId, pending.turnId);
     let coldAttempted = false;
+    let authProbe = false;
     try {
       const outcome = await this.core.restoreInteractiveWithOutcome(sessionId, owner, stillAuthorized, {
         skipIdleColdRestore: startup || (provider === 'agy' && this.agyAuthRetryAt !== 0),
         restartResumeCandidate,
         canColdRestore: () => {
           if (provider !== 'agy') return true;
-          if (Date.now() < this.agyAuthRetryAt) return false;
+          if (Date.now() < this.agyAuthRetryAt || this.agyAuthProbeInFlight) return false;
           coldAttempted = true;
-          // Reserve the retry probe until it proves the provider can restore sessions again.
-          if (this.agyAuthRetryAt) this.agyAuthRetryAt = Date.now() + AGY_AUTH_RETRY_MS;
+          if (this.agyAuthRetryAt !== 0) {
+            authProbe = true;
+            this.agyAuthProbeInFlight = true;
+          }
           return true;
         },
       });
@@ -1108,12 +1120,14 @@ export class UnifiedRuntime {
       else this.recordRestoredSession(sessionId);
       return { outcome, prior };
     } catch (error) {
-      if (coldAttempted && error && typeof error === 'object' && 'code' in error && error.code === 'unauthorized') {
+      if (coldAttempted && isAgyProviderAuthFailure(error)) {
         this.agyAuthRetryAt = Date.now() + AGY_AUTH_RETRY_MS;
       }
       this.recoveryFailedSessions.add(sessionId);
       this.recoveryFailure = sessionRecoveryFailure;
       throw error;
+    } finally {
+      if (authProbe) this.agyAuthProbeInFlight = false;
     }
   }
   private async restoreStartupProvider(provider: Provider, candidates: ReturnType<UnifiedRuntime['collectInteractiveRestoreCandidates']>): Promise<void> {

@@ -90,6 +90,7 @@ export type TaskChannelAction = (
       controlGeneration?: number;
       fields: Record<string, unknown>;
     }
+  | { action: 'bridge_command_notice'; command: '/pause' | '/resume-sync' }
   | { action: 'legacy_stop' }
   | {
       action: 'stop';

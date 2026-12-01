@@ -442,7 +442,8 @@ export class HostedPlatformPort implements PlatformPort {
     if (receipt !== null && typeof receipt === 'object' && 'providerRejection' in receipt) {
       const error = object(receipt.providerRejection);
       if (!isContractCode(error.code)) throw new HostError('invalid_request', 'invalid provider rejection');
-      throw contractError(error.code, typeof error.message === 'string' ? error.message : undefined);
+      throw Object.assign(contractError(error.code, typeof error.message === 'string' ? error.message : undefined),
+        { providerRejection: true });
     }
     if (receipt === undefined) throw new HostError('invalid_request', 'missing provider result');
     return receipt as T;

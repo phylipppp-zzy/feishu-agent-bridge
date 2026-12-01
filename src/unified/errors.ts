@@ -18,6 +18,10 @@ export function contractError(code: ErrorCode, message?: string): ContractError 
   return { code, ...errorDefaults[code], ...(message === undefined ? {} : { message }) };
 }
 
+export function isProviderRejection(error: unknown): error is ContractError & { providerRejection: true } {
+  return !!error && typeof error === 'object' && 'providerRejection' in error && error.providerRejection === true;
+}
+
 /** Mock protocol mappings only; real SDK error codes must be verified at integration. */
 const mockProviderErrors: Record<'claude' | 'codex', Record<string, ErrorCode>> = {
   claude: { overloaded: 'busy', permission_denied: 'unauthorized', disconnected: 'temporarily_unavailable', unsupported: 'unsupported', result_lost: 'outcome_unknown' },

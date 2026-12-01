@@ -145,7 +145,7 @@ export async function drainTaskEventLocked(deps: TaskDrainDeps, eventId: string)
       return { ok: false, status: 'expired', reason: 'task_binding_changed' };
     }
 
-    if ((a.action === 'panel' || a.action === 'help' || a.action === 'legacy_stop' || (a as { action: string }).action === 'command_error') && row.target_id === '') {
+    if ((a.action === 'panel' || a.action === 'help' || a.action === 'legacy_stop' || a.action === 'bridge_command_notice' || (a as { action: string }).action === 'command_error') && row.target_id === '') {
       const allowed = await deps.authorize(e.identity, e.destination, null);
       if (!allowed) return { ok: false, status: 'rejected', reason: 'unauthorized' };
       return { ok: true, binding, target: null };
@@ -258,16 +258,21 @@ export async function drainTaskEventLocked(deps: TaskDrainDeps, eventId: string)
     });
   }
 
-  if (a.action === 'help') {
+  if (a.action === 'help' || a.action === 'bridge_command_notice') {
     const claim = deps.db
       .prepare("UPDATE task_inbox_scope_v1 SET state = 'unknown' WHERE event_id = ? AND state = 'received'")
       .run(eventId);
     if (!claim.changes) return { status: 'unknown' };
     const card =
-      a.scope === 'admin'
-        ? buildAdminHelpCard()
-        : buildTaskTopicHelpCard(check.target?.provider ?? null);
-    await deliverTaskCard(deps, e.destination, row.task_id, check.target?.target_id ?? null, card, `${eventId}:help`);
+      a.action === 'bridge_command_notice' ? {
+        title: a.command,
+        text: a.command === '/pause'
+          ? '任务话题不会把 `/pause` 转发给 Agent。要停止正在生成的回复，请发送 `/stop`。'
+          : '任务话题会自动同步。发送 `/help` 查看任务话题支持的命令。',
+        actions: [],
+      } : a.scope === 'admin' ? buildAdminHelpCard() : buildTaskTopicHelpCard(check.target?.provider ?? null);
+    const suffix = a.action === 'bridge_command_notice' ? 'bridge-command-notice' : 'help';
+    await deliverTaskCard(deps, e.destination, row.task_id, check.target?.target_id ?? null, card, `${eventId}:${suffix}`);
     return finalize('completed', { status: 'guidance' });
   }
 

@@ -122,7 +122,8 @@ export class AgyAdapter implements PlatformPort {
   private readonly lastActivityAt = new Map<string, number>();
   private readonly contextUsageCache = new Map<string, ContextUsageInfo>();
   private readonly inFlightLoads = new Map<string, { generation: number; promise: Promise<PlatformAcknowledgement> }>();
-  private readonly abandonedLoads = new Map<string, number>();
+  private readonly abandonedLoads = new Map<string, { generation: number; deadline: ReturnType<typeof setTimeout> }>();
+  private readonly abandonedLoadCleanupMs: number;
   private readonly loadSessionTimeoutMs: number;
   private readonly promptMaxTimeoutMs: number | null;
   private readonly promptIdleTimeoutMs: number;
@@ -144,6 +145,7 @@ export class AgyAdapter implements PlatformPort {
     options: {
       approvalPolicy?: AdapterContext['approvalPolicy'];
       loadSessionTimeoutMs?: number;
+      abandonedLoadCleanupMs?: number;
       promptMaxTimeoutMs?: number | null;
       promptIdleTimeoutMs?: number;
       wakeupIdleMs?: number;
@@ -156,6 +158,7 @@ export class AgyAdapter implements PlatformPort {
     if (!isString(hostId) || !isString(serviceId)) {
       throw contractError('invalid_request', 'hostId and serviceId are required');
     }
+    this.abandonedLoadCleanupMs = resolvePositiveMs(options.abandonedLoadCleanupMs, 30_000, 'abandonedLoadCleanupMs');
     this.loadSessionTimeoutMs = resolvePositiveMs(options.loadSessionTimeoutMs, DEFAULT_LOAD_SESSION_TIMEOUT_MS, 'loadSessionTimeoutMs');
     const maxTimeout = options.promptMaxTimeoutMs ?? null;
     this.promptMaxTimeoutMs = maxTimeout === null
@@ -244,9 +247,7 @@ export class AgyAdapter implements PlatformPort {
       try {
         prevDisconnect(generation, reason);
       } catch {}
-      for (const [id, abandonedGeneration] of this.abandonedLoads) {
-        if (abandonedGeneration === generation) this.abandonedLoads.delete(id);
-      }
+      for (const id of this.abandonedLoads.keys()) this.clearAbandonedLoad(id, generation);
       handleTransportDisconnect(this.ctx, generation, reason);
       options.onHostedStateChange?.();
     };
@@ -747,7 +748,7 @@ export class AgyAdapter implements PlatformPort {
       guard?.assertCurrent();
       return receipt;
     }
-    if (this.abandonedLoads.get(id) === generation) {
+    if (this.abandonedLoads.get(id)?.generation === generation) {
       throw contractError('outcome_unknown', 'previous ACP session/load is awaiting cleanup');
     }
     if (this.controlChanges.has(id) || this.activeTurns.has(id) || this.pendingRequests(id).length > 0) {
@@ -762,6 +763,13 @@ export class AgyAdapter implements PlatformPort {
       this.inFlightLoads.delete(id);
       this.controlChanges.delete(id);
     }
+  }
+
+  private clearAbandonedLoad(id: string, generation: number): void {
+    const abandoned = this.abandonedLoads.get(id);
+    if (abandoned?.generation !== generation) return;
+    clearTimeout(abandoned.deadline);
+    this.abandonedLoads.delete(id);
   }
 
   private async loadSession(ref: NativeSessionRef, id: string, generation: number, guard?: DispatchGuard): Promise<PlatformAcknowledgement> {
@@ -801,19 +809,27 @@ export class AgyAdapter implements PlatformPort {
         if (!outcome.ok && isRecord(outcome.error) && outcome.error.code === 'outcome_unknown' &&
             outcome.error.message === 'ACP request timed out: session/load' &&
             this.transport.connected && this.transport.connectionGeneration === generation) {
-          this.abandonedLoads.set(id, generation);
+          const deadline = setTimeout(() => {
+            if (this.abandonedLoads.get(id)?.generation !== generation ||
+                this.transport.connectionGeneration !== generation) return;
+            void this.transport.close().catch(() => {});
+          }, this.abandonedLoadCleanupMs);
+          deadline.unref();
+          this.abandonedLoads.set(id, { generation, deadline });
         }
       },
       onLateResponse: outcome => {
         if (this.closed || !this.transport.connected || this.transport.connectionGeneration !== generation ||
-            this.abandonedLoads.get(id) !== generation) return;
+            this.abandonedLoads.get(id)?.generation !== generation) return;
         if (!outcome.ok || this.active.has(id)) {
-          this.abandonedLoads.delete(id);
+          this.clearAbandonedLoad(id, generation);
           return;
         }
-        void this.transport.request('session/close', { sessionId: id }).then(() => {
-          if (this.abandonedLoads.get(id) === generation) this.abandonedLoads.delete(id);
-        }).catch(() => {});
+        // A failed close leaves the deadline in place to drop the whole connection.
+        void this.transport.request('session/close', { sessionId: id }).then(
+          () => this.clearAbandonedLoad(id, generation),
+          () => {},
+        );
       },
     })) as Obj;
     if (isRecord(res) && isString(res.sessionId) && res.sessionId !== id) {

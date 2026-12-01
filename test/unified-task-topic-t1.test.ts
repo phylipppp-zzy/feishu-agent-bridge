@@ -9,7 +9,7 @@ import { UnifiedCore } from '../src/unified/service.js';
 import { FeishuChannel, type FeishuPort, type TrustedEnvelope } from '../src/unified/feishu-channel.js';
 import { FeishuSdkPort } from '../src/unified/feishu-sdk-port.js';
 import type { ChannelCard } from '../src/unified/feishu-cards.js';
-import { parseFeishuAction } from '../src/unified/feishu-codec.js';
+import { parseFeishuAction, parseFeishuText } from '../src/unified/feishu-codec.js';
 import type { PlatformPort, PlatformObservation } from '../src/unified/adapter.js';
 import type {
   Capabilities,
@@ -1124,4 +1124,33 @@ test('T1: 0090d1a rollback guard preserves co-located task_bindings/targets/inbo
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('Task Topic delivers bridge command guidance without an active target', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 't1-guidance-'));
+  const store = new UnifiedStore(join(dir, 'core.sqlite'));
+  const provider = makeFakeProviderPort('agy');
+  const core = new UnifiedCore(store, [provider.port], () => true);
+  const feishu = makeFakeFeishuPort();
+  const channel = new TaskTopicChannel(core, feishu.port, async identity => identity.subject === OWNER.subject, join(dir, 'channel.sqlite'));
+  t.after(() => {
+    channel.close();
+    core.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const destination = 'topic:guidance';
+  channel.registerTask({ taskId: 'guidance', destination, rootGeneration: 1, owner: OWNER });
+  for (const command of ['/pause', '/resume-sync'] as const) {
+    const action = parseFeishuText(command);
+    assert.ok(action.action === 'bridge_command_notice');
+    const envelope = { eventId: command, destination, identity: OWNER };
+    assert.deepEqual(await channel.handle(envelope, action), { status: 'guidance' });
+    assert.deepEqual(await channel.handle(envelope, action), { status: 'guidance' });
+  }
+  assert.deepEqual(feishu.sent.map(({ card }) => card.title), ['/pause', '/resume-sync']);
+  assert.match(feishu.sent[0]!.card.text, /\/stop/);
+  assert.match(feishu.sent[1]!.card.text, /自动同步/);
+  assert.deepEqual(provider.inputs, []);
 });
