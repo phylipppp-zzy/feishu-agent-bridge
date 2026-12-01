@@ -12,7 +12,7 @@ import { SessionHostClient, type ClientOptions, type HostCursor, type HostEvent,
 import { isStampedProcessAlive, SessionHostLauncher, type LauncherOptions } from './launcher.js';
 import {
   commandDigest, counter, HostError, json, MAX_PAYLOAD_BYTES, object, privateDirectory, sameRef,
-  sha256, string, writePrivateAtomic, type Fields, type HostIdentity, type HostRef,
+  sha256, string, writePrivateAtomic, type Fields, type HostCapabilities, type HostIdentity, type HostRef,
 } from './protocol.js';
 import { SessionHostRegistry } from './registry.js';
 import {
@@ -32,10 +32,52 @@ export interface HostedLiveSnapshot {
   interactions: Interaction[];
   toolProgress: Array<ToolProgress & { connectionGeneration: number }>;
   activeTurnId: string | null;
+  subscriptionId?: string;
   connectionGeneration: number | null;
   controlGeneration: number;
   hasResidual: boolean;
   residualUnknown: boolean;
+}
+
+export interface HostedGenerationOffset { connection: number; control: number }
+export function createHostedV1Translator({ connection, control }: HostedGenerationOffset) {
+  const generation = (value: number, minimum = 0, code: ErrorCode = 'control_conflict') => {
+    if (!Number.isSafeInteger(value) || value < minimum) throw contractError(code);
+    return value;
+  };
+  if (!Number.isSafeInteger(connection) || !Number.isSafeInteger(control)) throw contractError('control_conflict');
+  const session = (value: Session): Session =>
+    ({ ...value, control: { ...value.control, generation: generation(value.control.generation + control) } });
+  const inboundConnection = <T extends { connectionGeneration?: number }>(value: T): T =>
+    value.connectionGeneration === undefined ? value : { ...value, connectionGeneration: generation(value.connectionGeneration + connection) };
+  return {
+    sessionSnapshot(snapshot: SessionSnapshot): SessionSnapshot {
+      return inboundConnection({ ...snapshot, session: session(snapshot.session),
+        interactions: snapshot.interactions.map(value => inboundConnection(value)) });
+    },
+    liveSnapshot(snapshot: HostedLiveSnapshot): HostedLiveSnapshot {
+      return { ...snapshot, session: snapshot.session && session(snapshot.session),
+        controlGeneration: generation(snapshot.controlGeneration + control),
+        connectionGeneration: snapshot.connectionGeneration === null ? null : generation(snapshot.connectionGeneration + connection),
+        interactions: snapshot.interactions.map(value => inboundConnection(value)),
+        toolProgress: (snapshot.toolProgress ?? []).map(inboundConnection) };
+    },
+    observation(value: PlatformObservation): PlatformObservation {
+      if (value.type === 'session') return { ...value, session: session(value.session) };
+      if (value.type === 'interaction') return { ...value, interaction: inboundConnection(value.interaction),
+        ...(value.responseEvidence ? { responseEvidence: inboundConnection(value.responseEvidence) } : {}) };
+      return inboundConnection(value);
+    },
+    receipt(value: PlatformAcknowledgement): PlatformAcknowledgement {
+      return inboundConnection(value.createdSession ? { ...value, createdSession: session(value.createdSession) } : value);
+    },
+    guard(value: DispatchGuard): DispatchGuard {
+      return { ...value, expectedControlGeneration: generation(value.expectedControlGeneration - control),
+        expectedConnectionGeneration: value.expectedConnectionGeneration === null ? null : generation(value.expectedConnectionGeneration - connection, 1) };
+    },
+    respondInteraction: (value: Interaction): Interaction =>
+      ({ ...value, connectionGeneration: generation(value.connectionGeneration - connection, 0, 'interaction_expired') }),
+  };
 }
 
 export interface HostedContinuityProbe {
@@ -51,6 +93,8 @@ export interface HostedContinuityProbe {
 
 export interface HostedAttachment {
   instanceId: string;
+  subscriptionId?: string;
+  negotiatedCapabilities?: HostCapabilities;
   /** Stage 1 lease generations. Native generations are carried by observations and snapshot.state.data. */
   connectionGeneration: number;
   controlGeneration: number;
@@ -70,6 +114,7 @@ export interface HostedPlatformPortOptions extends LauncherOptions {
   bridgeEpoch: number;
   clientId?: string;
   local: PlatformPort;
+  generationOffset?: (ref: NativeSessionRef) => HostedGenerationOffset | undefined;
   /** Provider-only bootstrap settings, persisted in a private file. */
   config?: Fields;
   requestTimeoutMs?: number;
@@ -289,7 +334,7 @@ export class HostedPlatformPort implements PlatformPort {
     });
     try {
       if (client.hello.instanceId !== instanceId) throw new HostError('identity_mismatch', 'host instance changed during launch');
-      const attached = await client.attach();
+      const attached = await client.attach({ subscription_epoch: true });
       if (attached.mode === 'replay' && (pending.at(-1)?.seq ?? cursor?.seq ?? 0) < attached.barrierSeq) {
         // The attach reply and replay frames can arrive in separate socket reads.
         if (failure) throw failure;
@@ -312,9 +357,10 @@ export class HostedPlatformPort implements PlatformPort {
         throw new HostError('snapshot_required', 'incomplete event replay');
       }
       pending.splice(0, replayedEvents.length);
-      const { mode, connectionGeneration, controlGeneration, barrierSeq } = attached;
+      const { mode, connectionGeneration, controlGeneration, barrierSeq, negotiatedCapabilities, subscriptionId } = attached;
       const attachment = {
-        mode, connectionGeneration, controlGeneration, barrierSeq, replayedEvents,
+        mode, connectionGeneration, controlGeneration, barrierSeq, replayedEvents, negotiatedCapabilities,
+        ...(subscriptionId === undefined ? {} : { subscriptionId }),
         ...(snapshot ? { snapshot } : {}), instanceId: client.hello.instanceId, releaseDir: client.hello.releaseDir,
       };
       const continuity = (client.hello.capabilities as { continuity?: ContinuitySummary } | null)?.continuity;
@@ -350,8 +396,10 @@ export class HostedPlatformPort implements PlatformPort {
           const observation = event.observation as PlatformObservation | { type: 'session_bound' };
           if (observation.type === 'session_bound') continue;
           this.trackNativeControl(link, observation);
-          await this.handler?.(observation, event);
-          if (!link.closing) for (const listener of this.listeners) listener(observation);
+          const translator = this.translator(observation.ref);
+          const projected = translator ? translator.observation(observation) : observation;
+          await this.handler?.(projected, event);
+          if (!link.closing) for (const listener of this.listeners) listener(projected);
         }
       }
     }).catch(() => this.dropLink(link)).finally(() => {
@@ -460,16 +508,26 @@ export class HostedPlatformPort implements PlatformPort {
     }
   }
 
-  private async route<K extends Method>(
-    ref: NativeSessionRef, kind: K, args: Fields = {}, guard?: DispatchGuard, attachment: Uint8Array | null = null,
-  ): Promise<Result<K>> {
+  private translator(ref: NativeSessionRef) {
+    const offset = this.options.generationOffset?.(ref);
+    return offset && createHostedV1Translator(offset);
+  }
+
+  private async route(
+    ref: NativeSessionRef, kind: Method, args: Fields = {}, guard?: DispatchGuard, attachment: Uint8Array | null = null,
+  ): Promise<PlatformAcknowledgement> {
     const tuple = this.verifyRef(ref);
     guard?.assertCurrent();
     const link = this.connected(tuple);
     if (!link || (link.waitingForCommit && kind !== 'resume' && kind !== 'control')) {
       throw contractError('temporarily_unavailable', 'hosted session is detached or awaiting commit');
     }
-    return this.invoke<Result<K>>(link, guard?.operationId ?? randomUUID(), kind, { ...args, ...(guard ? dispatchArgs(guard) : {}) }, attachment);
+    const translator = this.translator(ref);
+    const nativeGuard = guard && (translator?.guard(guard) ?? guard);
+    if (translator && kind === 'respond') args = { ...args, interaction: translator.respondInteraction(args.interaction as Interaction) };
+    const receipt = await this.invoke<PlatformAcknowledgement>(link, guard?.operationId ?? randomUUID(), kind,
+      { ...args, ...(nativeGuard ? dispatchArgs(nativeGuard) : {}) }, attachment);
+    return translator ? translator.receipt(receipt) : receipt;
   }
 
   async create(cwd: string, model: string | null, operationId: string = randomUUID()): Promise<PlatformAcknowledgement> {
@@ -488,11 +546,13 @@ export class HostedPlatformPort implements PlatformPort {
   }
 
   list(cursor: string | null, limit: number) { return this.local.list(cursor, limit); }
-  read(ref: NativeSessionRef) {
+  async read(ref: NativeSessionRef) {
     const tuple = this.verifyRef(ref);
     const link = localHostedRead.getStore() ? undefined : this.connected(tuple);
-    return link && (link.client.supportsQuery || link.nativeActive)
-      ? this.invokeQuery<SessionSnapshot>(link, 'read') : this.local.read(ref);
+    if (!link || (!link.client.supportsQuery && !link.nativeActive)) return this.local.read(ref);
+    const snapshot = await this.invokeQuery<SessionSnapshot>(link, 'read');
+    const translator = this.translator(ref);
+    return translator ? translator.sessionSnapshot(snapshot) : snapshot;
   }
   async resume(ref: NativeSessionRef) {
     const acknowledgement = await this.route(ref, 'resume');
@@ -617,6 +677,8 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   private readonly toolProgress = new Map<string, HostedLiveSnapshot['toolProgress'][number]>();
   private activeTurnId: string | null = null;
   private connectionGeneration: number | null = null;
+  private subscriptionId: string | undefined;
+  private loadingSubscription = false;
   private lostWork = false;
   private lastState?: string;
 
@@ -674,7 +736,7 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
     this.updateContinuity(state, encoded);
   }
 
-  private observe(observation: PlatformObservation): void {
+  private observe(observation: PlatformObservation, fromCreate = false): void {
     // AGY transcript reads can emit warnings and enrich messages synchronously.
     // Query-produced data belongs in the reply. Independent live observations keep their normal path.
     if (this.readingQuery.getStore()?.active) return;
@@ -683,7 +745,11 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       return;
     }
     if (!this.ref || !sameRef(hostRef(observation.ref), hostRef(this.ref)) || !this.context) return;
-    if (observation.type === 'connection') this.connectionGeneration = observation.connectionGeneration;
+    if (observation.type === 'connection') {
+      // Providers emit this on native load, including loads on the existing transport.
+      if (!fromCreate && !this.loadingSubscription) this.subscriptionId = randomUUID();
+      this.connectionGeneration = observation.connectionGeneration;
+    }
     if (observation.type === 'session') this.session = observation.session;
     if (observation.type === 'message') this.messages.set(observation.message.messageId, observation.message);
     if (observation.type === 'interaction') this.interactions.set(observation.interaction.interactionId, observation.interaction);
@@ -733,7 +799,9 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
     const pending = [...interactions.values()].filter(isPending);
     const pendingInteractions = pending.length + (state.pendingNativeRequests ?? 0);
     let session = state.session ?? this.session;
-    if (session?.control.owner && this.adapter.hasActiveNativeSession?.(this.ref) === false) session = {
+    const inactive = this.adapter.hasActiveNativeSession?.(this.ref) === false;
+    if (inactive && !this.loadingSubscription) this.subscriptionId = undefined;
+    if (session?.control.owner && inactive) session = {
       ...session, status: 'read_only', control: { ...session.control, owner: null, input: 'unavailable' },
     };
     if (session?.control.owner && session.status !== 'failed') session = {
@@ -744,6 +812,7 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       session, turns: [...turns.values()], messages: [...messages.values()], interactions: [...interactions.values()],
       toolProgress: [...this.toolProgress.values()],
       activeTurnId, connectionGeneration: state.connectionGeneration ?? this.connectionGeneration,
+      ...(inactive || this.subscriptionId === undefined ? {} : { subscriptionId: this.subscriptionId }),
       controlGeneration: state.controlGeneration ?? session?.control.generation ?? 0,
       hasResidual: state.hasResidual === true, residualUnknown: this.lostWork || state.residualUnknown === true,
     };
@@ -843,6 +912,20 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
     }
   }
 
+  refreshBeforeAttach(): void { this.refreshState(); }
+
+  private async loadSubscription(ref: NativeSessionRef, load: () => Promise<PlatformAcknowledgement>) {
+    if (this.adapter.hasActiveNativeSession?.(ref)) return load();
+    this.subscriptionId = randomUUID();
+    this.loadingSubscription = true;
+    try {
+      return await load();
+    } finally {
+      this.loadingSubscription = false;
+      if (this.adapter.hasActiveNativeSession?.(ref) === false) this.subscriptionId = undefined;
+    }
+  }
+
   private async dispatch(command: RunnerCommand, context: RunnerContext): Promise<unknown> {
     const { kind } = command;
     const args = object(command.args);
@@ -858,9 +941,10 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
         this.ref = nativeRef(context.bindNativeSession(acknowledgement.nativeReference));
         this.session = acknowledgement.createdSession ?? null;
         this.connectionGeneration = acknowledgement.connectionGeneration ?? null;
+        this.subscriptionId = randomUUID();
         const buffered = this.creating;
         this.creating = undefined;
-        for (const observation of buffered) this.observe(observation);
+        for (const observation of buffered) this.observe(observation, true);
         return acknowledgement;
       } finally {
         this.creating = undefined;
@@ -875,7 +959,7 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
           ...(generation === null ? {} : { connectionGeneration: generation }) };
       }
       await this.connectProvider();
-      const acknowledgement = await adapter.resume(ref);
+      const acknowledgement = await this.loadSubscription(ref, () => adapter.resume(ref));
       this.connectionGeneration = acknowledgement.connectionGeneration ?? this.connectionGeneration;
       // History is a baseline. Observations received while reading take precedence.
       try { this.mergeHistory(await adapter.read(ref)); } catch { /* Live observations still form a usable snapshot. */ }
@@ -913,8 +997,11 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
             guard.assertCurrent();
             adapter.seedControlGeneration?.(ref, guard.expectedControlGeneration);
           }
+          return this.loadSubscription(ref, () => adapter.control(ref, 'acquire', guard));
         }
-        return adapter.control(ref, args.action as 'acquire' | 'release', guard);
+        const acknowledgement = await adapter.control(ref, 'release', guard);
+        this.subscriptionId = undefined;
+        return acknowledgement;
       case 'archive':
         if (adapter.archive) return adapter.archive(ref, args.archived as boolean, guard);
         break;

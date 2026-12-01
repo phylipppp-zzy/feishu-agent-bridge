@@ -30,6 +30,32 @@ export type CreateIdentity = readonly ['create', provider: string, hostId: strin
 export type HostIdentity = HostRef | CreateIdentity;
 export type Fields = Record<string, unknown>;
 
+export interface HostCapabilities {
+  query?: boolean;
+  subscription_epoch?: boolean;
+}
+
+export const hostCapabilities = { query: true, subscription_epoch: true } as const;
+
+export function parseHostCapabilities(value: unknown): HostCapabilities {
+  const fields = value === undefined ? {} : object(value);
+  const capabilities: HostCapabilities = {};
+  for (const key of ['query', 'subscription_epoch'] as const) {
+    if (!(Object.hasOwn(fields, key))) continue;
+    const enabled = fields[key];
+    if (typeof enabled !== 'boolean') throw new HostError('invalid_request', `invalid capability: ${key}`);
+    capabilities[key] = enabled;
+  }
+  return capabilities;
+}
+
+export function negotiateHostCapabilities(advertised: HostCapabilities, requested: HostCapabilities): HostCapabilities {
+  return {
+    ...(advertised.query && requested.query ? { query: true } : {}),
+    ...(advertised.subscription_epoch && requested.subscription_epoch ? { subscription_epoch: true } : {}),
+  };
+}
+
 export function object(value: unknown): Fields {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new HostError('invalid_request', 'expected an object');

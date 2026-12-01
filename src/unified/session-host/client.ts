@@ -1,9 +1,9 @@
 import { createConnection, type Socket } from 'node:net';
 import {
   checkPrivateSocket, chunkPayload, ChunkAssembler, commandDigest, counter, decodeChunkedJson,
-  handshakeMac, hex, HostError, json, MAX_PAYLOAD_BYTES, nonce, object, parseRef, privateDirectory,
+  handshakeMac, hex, HostError, json, MAX_PAYLOAD_BYTES, negotiateHostCapabilities, nonce, object, parseHostCapabilities, parseRef, privateDirectory,
   readSecret, rpcRequest, RpcWire, runtimePaths, sameRef, snapshotDigest, string, verifyMac,
-  type Challenge, type Fields, type HostRef, type RpcMessage,
+  type Challenge, type Fields, type HostCapabilities, type HostRef, type RpcMessage,
 } from './protocol.js';
 import type { JournalEvent, OperationReceipt, StoredOperation } from './journal.js';
 import { parseRunnerState, type RunnerState } from './server.js';
@@ -17,11 +17,13 @@ export interface HelloResult {
   instanceId: string;
   ref: HostRef | null;
   releaseDir: string;
-  capabilities: unknown;
+  capabilities: HostCapabilities & Fields;
   state: unknown;
 }
 export interface AttachResult {
   lease: string;
+  negotiatedCapabilities: HostCapabilities;
+  subscriptionId?: string;
   connectionGeneration: number;
   controlGeneration: number;
   firstSeq: number;
@@ -56,7 +58,7 @@ export interface ClientOptions {
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: HostError) => void; timer: NodeJS.Timeout };
 
-function parseAttach(value: unknown): AttachResult {
+function parseAttach(value: unknown, selected: HostCapabilities): AttachResult {
   const p = object(value);
   const firstSeq = counter(p.firstSeq, 'firstSeq', 1);
   const barrierSeq = counter(p.barrierSeq, 'barrierSeq');
@@ -66,6 +68,9 @@ function parseAttach(value: unknown): AttachResult {
   return {
     lease: string(p.lease, 'lease'), connectionGeneration: counter(p.connectionGeneration, 'connectionGeneration', 1),
     controlGeneration: counter(p.controlGeneration, 'controlGeneration', 1), firstSeq, barrierSeq, mode: p.mode,
+    negotiatedCapabilities: selected,
+    ...(selected.subscription_epoch && p.subscriptionId !== undefined
+      ? { subscriptionId: string(p.subscriptionId, 'subscriptionId') } : {}),
   };
 }
 
@@ -209,24 +214,26 @@ export class SessionHostClient {
   }
 
   get supportsQuery(): boolean {
-    return Boolean((this.hello.capabilities as Record<string, unknown> | null)?.query);
+    return this.hello.capabilities.query === true;
   }
 
   get cursor(): HostCursor | null {
     return this.currentCursor && { ...this.currentCursor };
   }
 
-  async attach(): Promise<AttachResult> {
+  async attach(requestedCapabilities?: HostCapabilities): Promise<AttachResult> {
     if (this.attachStarted) throw new HostError('unauthorized', 'one attach per connection');
     this.attachStarted = true;
     const { instanceId, clientId, bridgeEpoch } = this.challenge;
     let result: AttachResult;
     try {
+      const selected = negotiateHostCapabilities(this.hello.capabilities, parseHostCapabilities(requestedCapabilities));
       result = parseAttach(await this.request('attach', {
         instanceId, clientId, bridgeEpoch, clientMac: this.clientMac,
         lastSeq: this.currentCursor?.seq ?? null, expectedRef: this.options.expectedRef,
         ...(this.currentCursor ? { lastInstanceId: this.currentCursor.instanceId } : {}),
-      }));
+        ...(Object.keys(selected).length ? { capabilities: selected } : {}),
+      }), selected);
     } catch (error) {
       this.fail(asHostError(error));
       throw error;
@@ -361,7 +368,7 @@ export class SessionHostClient {
     if (!sameRef(ref, this.options.expectedRef)) throw new HostError('identity_mismatch', 'host ref changed');
     this.greeting = {
       version: 1, instanceId, ref, releaseDir: string(result.releaseDir, 'releaseDir'),
-      capabilities: result.capabilities, state: result.state,
+      capabilities: { ...result.capabilities as Fields, ...parseHostCapabilities(result.capabilities) }, state: result.state,
     };
     this.clientMac = handshakeMac(secret, 'client', this.challenge);
   }

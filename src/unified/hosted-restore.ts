@@ -1,39 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { HostedContinuityPort, PlatformObservation, PlatformPort } from './adapter.js';
-import { messageEvidenceDigest, payloadDigest, type Interaction, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
+import type { HostedContinuityPort, PlatformAcknowledgement, PlatformObservation, PlatformPort } from './adapter.js';
+import { messageEvidenceDigest, payloadDigest, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
 import { contractError } from './errors.js';
-import { HostedPlatformPort, localHostedRead, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
+import { createHostedV1Translator, HostedPlatformPort, type HostedGenerationOffset, localHostedRead, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
 import { errno, HostError, sameRef, sessionKey, string } from './session-host/protocol.js';
 import { inspectReadOnly, SessionHostJournal } from './session-host/journal.js';
 
 const tuple = (ref: NativeSessionRef) => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId] as const;
 
-export interface HostedGenerationOffset { connection: number; control: number }
+export { createHostedV1Translator, type HostedGenerationOffset } from './session-host/hosted-port.js';
 export interface VerifiedHostedLiveEvidence {
   messages: ReadonlyMap<string, string>;
   turns: ReadonlySet<string>;
 }
-const nativeControl = (session: Session, offset: HostedGenerationOffset): Session =>
-  ({ ...session, control: { ...session.control, generation: session.control.generation + offset.control } });
-const nativeInteraction = (interaction: Interaction, connection: number): Interaction =>
-  ({ ...interaction, connectionGeneration: interaction.connectionGeneration + connection });
 export function offsetHostedSessionSnapshot(snapshot: SessionSnapshot, offset: HostedGenerationOffset): SessionSnapshot {
-  return {
-    ...snapshot, session: nativeControl(snapshot.session, offset),
-    interactions: snapshot.interactions.map(interaction => nativeInteraction(interaction, offset.connection)),
-    ...(snapshot.connectionGeneration === undefined ? {} : { connectionGeneration: snapshot.connectionGeneration + offset.connection }),
-  };
-}
-function offsetObservation(observation: PlatformObservation, offset: HostedGenerationOffset): PlatformObservation {
-  if (observation.type === 'session') return { ...observation, session: nativeControl(observation.session, offset) };
-  if (observation.type === 'interaction') return {
-    ...observation, interaction: nativeInteraction(observation.interaction, offset.connection),
-    ...(observation.responseEvidence ? { responseEvidence: { ...observation.responseEvidence,
-      connectionGeneration: observation.responseEvidence.connectionGeneration + offset.connection } } : {}),
-  };
-  if (observation.connectionGeneration === undefined) return observation;
-  return { ...observation, connectionGeneration: observation.connectionGeneration + offset.connection };
+  return createHostedV1Translator(offset).sessionSnapshot(snapshot);
 }
 
 export function isHostedContinuity(port: PlatformPort): port is HostedContinuityPort {
@@ -54,13 +36,16 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
   let handler: HostedObservationHandler | undefined;
   let onSessionDisconnected: ((ref: NativeSessionRef) => void) | undefined;
   let closing: Promise<void> | undefined;
-  const childOptions = { ...options, clientId, local: new Proxy(local, {
-    get(target, key) {
-      if (key === 'close') return undefined;
-      const value: unknown = Reflect.get(target, key);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  }) };
+  const childOptions = {
+    ...options, clientId, generationOffset: (ref: NativeSessionRef) => offsets.get(keyFor(ref)),
+    local: new Proxy(local, {
+      get(target, key) {
+        if (key === 'close') return undefined;
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }),
+  };
   const make = () => {
     if (closing) throw contractError('temporarily_unavailable', 'hosted provider closed');
     const port = new HostedPlatformPort({ ...childOptions, onLinkDropped(ref) {
@@ -70,10 +55,7 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
       options.onLinkDropped?.(ref);
       onSessionDisconnected?.(ref);
     } });
-    port.setHostedObservationHandler(async (observation, event) => {
-      const offset = offsets.get(keyFor(observation.ref));
-      await handler?.(offset ? offsetObservation(observation, offset) : observation, event);
-    });
+    port.setHostedObservationHandler((observation, event) => handler?.(observation, event));
     port.onObservation(observation => { for (const listener of listeners) listener(observation); });
     return port;
   };
@@ -105,7 +87,11 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
       if (errno(error, 'ENOENT')) return undefined;
       throw error;
     }
-    return key === undefined ? undefined : SessionHostJournal.readOperationReadOnly(options.stateDir, key, operationId);
+    const operation = key === undefined ? undefined : SessionHostJournal.readOperationReadOnly(options.stateDir, key, operationId);
+    const offset = offsets.get(keyFor(ref));
+    const receipt = operation?.receipt as PlatformAcknowledgement | undefined;
+    return offset && operation?.state === 'terminal' && receipt?.status === 'submitted'
+      ? { ...operation, receipt: createHostedV1Translator(offset).receipt(receipt) } : operation;
   };
   const hosted = {
     hostedContinuity: true,
@@ -137,12 +123,10 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
     setHostedObservationHandler(value) { handler = value; },
     setHostedDisconnectHandler(value) { onSessionDisconnected = value; },
     onObservation(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    async read(ref) {
+    read(ref) {
       if (localHostedRead.getStore()) return local.read(ref);
       const port = leases.get(keyFor(ref));
-      const snapshot = await (port ?? local).read(ref);
-      const offset = port && offsets.get(keyFor(ref));
-      return offset ? offsetHostedSessionSnapshot(snapshot, offset) : snapshot;
+      return (port ?? local).read(ref);
     },
     hasActiveNativeSession: ref => leases.get(keyFor(ref))?.hasActiveNativeSession(ref) === true,
     hostedInstanceId: ref => leases.get(keyFor(ref))?.hostedInstanceId(ref),
@@ -183,14 +167,7 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
       const port = linked ?? target;
       const method: unknown = Reflect.get(port, key);
       if (typeof method !== 'function') throw contractError('unsupported');
-      const offset = offsets.get(keyFor(ref));
-      if (!offset || !commands.has(key)) return Reflect.apply(method, port, [ref, ...args]);
-      const received = await invokeWithNativeGenerations(port as HostedPlatformPort, key, ref, args, offset);
-      return {
-        ...received,
-        ...(received.connectionGeneration === undefined ? {} : { connectionGeneration: received.connectionGeneration + offset.connection }),
-        ...(received.createdSession ? { createdSession: nativeControl(received.createdSession, offset) } : {}),
-      };
+      return Reflect.apply(method, port, [ref, ...args]);
     };
     const value: unknown = Reflect.get(target, key);
     return typeof value === 'function' ? value.bind(target) : value;
@@ -202,6 +179,7 @@ export function hostedProjection(session: Session, attachment: HostedAttachment,
   const expectedRef = tuple(session.native);
   if (!instanceId || !Number.isSafeInteger(barrierSeq) || barrierSeq < 0 ||
       (cursor?.instanceId === instanceId && barrierSeq < cursor.lastSeq)) throw contractError('snapshot_required');
+  const translator = offset && createHostedV1Translator(offset);
   const observations: PlatformObservation[] = [];
   let live: HostedLiveSnapshot | undefined;
   if (attachment.mode === 'snapshot') {
@@ -274,14 +252,9 @@ export function hostedProjection(session: Session, attachment: HostedAttachment,
     // The snapshot already contains the final entity values. Keep native response
     // receipts and event-only evidence that the state projection cannot carry.
     if (!snapshot || observation.type === 'event' ||
-        observation.type === 'interaction' && observation.responseEvidence) observations.push(offset ? offsetObservation(observation, offset) : observation);
+        observation.type === 'interaction' && observation.responseEvidence) observations.push(translator ? translator.observation(observation) : observation);
   }
-  if (live && offset) live = {
-    ...live, session: nativeControl(live.session!, offset), controlGeneration: live.controlGeneration + offset.control,
-    connectionGeneration: live.connectionGeneration === null ? null : live.connectionGeneration + offset.connection,
-    interactions: live.interactions.map(interaction => nativeInteraction(interaction, offset.connection)),
-    toolProgress: live.toolProgress.map(progress => ({ ...progress, connectionGeneration: progress.connectionGeneration + offset.connection })),
-  };
+  if (live && translator) live = translator.liveSnapshot(live);
   const verifiedEvidence: VerifiedHostedLiveEvidence = {
     messages,
     turns: new Set(live?.turns.filter(turn => {
@@ -290,21 +263,6 @@ export function hostedProjection(session: Session, attachment: HostedAttachment,
     }).map(turn => turn.turnId)),
   };
   return { snapshot: live, replayedEvents: observations, verifiedEvidence };
-}
-
-function invokeWithNativeGenerations(
-  port: HostedPlatformPort, key: PropertyKey, ref: NativeSessionRef, args: unknown[], offset: HostedGenerationOffset,
-): Promise<import('./adapter.js').PlatformAcknowledgement> {
-  if (key === 'resume') return port.resume(ref);
-  // Every guarded command has its fence last, except input's optional turn ID.
-  const index = key === 'input' ? 2 : args.length - 1;
-  const guard = args[index] as import('./adapter.js').DispatchGuard;
-  args[index] = {
-    ...guard, expectedControlGeneration: guard.expectedControlGeneration - offset.control,
-    expectedConnectionGeneration: guard.expectedConnectionGeneration === null ? null : guard.expectedConnectionGeneration - offset.connection,
-  };
-  if (key === 'respond') args[0] = nativeInteraction(args[0] as Interaction, -offset.connection);
-  return Reflect.apply(Reflect.get(port, key) as (...args: unknown[]) => Promise<import('./adapter.js').PlatformAcknowledgement>, port, [ref, ...args]);
 }
 
 export interface RestartResumeIdentity {

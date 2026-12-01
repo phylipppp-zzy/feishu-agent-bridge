@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import {
-  checkPrivateSocket, chunkPayload, commandDigest, counter, handshakeMac, hex, HostError, joinChunks, json,
-  MAX_PAYLOAD_BYTES, nonce, object, parseJson, parseRef, privateDirectory, RpcWire, runtimePaths, sameRef,
+  checkPrivateSocket, chunkPayload, commandDigest, counter, handshakeMac, hex, hostCapabilities, HostError, joinChunks, json,
+  MAX_PAYLOAD_BYTES, negotiateHostCapabilities, nonce, object, parseHostCapabilities, parseJson, parseRef, privateDirectory, RpcWire, runtimePaths, sameRef,
   snapshotDigest, string, verifyMac, type Challenge, type Fields, type HostRef, type RpcId, type RpcMessage, type SnapshotPage,
 } from './protocol.js';
 import { SessionHostJournal, type JournalEvent, type StoredOperation } from './journal.js';
@@ -57,6 +57,7 @@ export interface RunnerContext {
 
 export interface SessionHostRunner {
   readonly capabilities: unknown;
+  refreshBeforeAttach?(): void;
   start?(context: RunnerContext): void | Promise<void>;
   validateCommand?(command: RunnerCommand): void;
   execute(command: RunnerCommand, context: RunnerContext): unknown | Promise<unknown>;
@@ -451,7 +452,7 @@ export class SessionHostServer {
     return {
       version: 1, instanceId: this.options.instanceId, ref: this.ref, releaseDir: this.options.releaseDir,
       hostNonce: challenge.hostNonce, hostMac: handshakeMac(this.options.secret, 'host', challenge),
-      capabilities: { ...this.options.runner.capabilities as object, query: true }, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
+      capabilities: { ...this.options.runner.capabilities as object, ...hostCapabilities }, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
     };
   }
 
@@ -467,7 +468,8 @@ export class SessionHostServer {
     const lastSeq = p.lastSeq === null ? null : counter(p.lastSeq, 'lastSeq');
     const lastInstanceId = p.lastInstanceId === undefined ? challenge.instanceId : string(p.lastInstanceId, 'lastInstanceId');
     this.assertAttachIdentity(challenge, expectedRef);
-    return { challenge, expectedRef, lastSeq, lastInstanceId };
+    const enabledCapabilities = negotiateHostCapabilities(hostCapabilities, parseHostCapabilities(p.capabilities));
+    return { challenge, expectedRef, lastSeq, lastInstanceId, enabledCapabilities };
   }
 
   private assertAttachIdentity(challenge: Challenge, expectedRef: HostRef | null): void {
@@ -481,14 +483,18 @@ export class SessionHostServer {
   }
 
   private attach(peer: Peer, id: RpcId, request: ReturnType<SessionHostServer['validateAttach']>): void {
-    const { challenge, expectedRef, lastSeq, lastInstanceId } = request;
+    const { challenge, expectedRef, lastSeq, lastInstanceId, enabledCapabilities } = request;
     this.assertAttachIdentity(challenge, expectedRef);
     const { bridgeEpoch, clientId } = challenge;
     const barrierSeq = this.seq;
     const firstSeq = this.ring[0]?.seq ?? barrierSeq + 1;
     const replay = lastSeq !== null && lastSeq >= firstSeq - 1 && lastSeq <= barrierSeq
       && lastInstanceId === this.options.instanceId;
+    this.options.runner.refreshBeforeAttach?.();
     const snapshot = replay ? undefined : this.makeSnapshot(barrierSeq);
+    const candidate = enabledCapabilities.subscription_epoch
+      ? (this.state.data as { subscriptionId?: unknown } | null)?.subscriptionId : undefined;
+    // These counters fence the IPC peer. The runner owns the native write fence.
     const connectionGeneration = counter(this.connectionGeneration + 1, 'connectionGeneration');
     const controlGeneration = counter(this.controlGeneration + 1, 'controlGeneration');
     this.options.journal.setStates({ bridgeEpoch, clientId, connectionGeneration, controlGeneration });
@@ -506,6 +512,7 @@ export class SessionHostServer {
     this.options.onState?.('attached');
     this.reply(peer, id, {
       lease: lease.token, connectionGeneration, controlGeneration, firstSeq, barrierSeq,
+      ...(typeof candidate === 'string' && candidate.trim() ? { subscriptionId: candidate } : {}),
       mode: replay ? 'replay' : 'snapshot',
     });
     if (replay) {
