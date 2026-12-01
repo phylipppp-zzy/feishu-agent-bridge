@@ -14,7 +14,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile, mkdtemp
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 
 REPO = Path('/home/zhangzy/workspace/feishu-agent-bridge')
 PRODUCTION_RELEASES_ROOT = Path('/home/zhangzy/.local/share/feishu-unified-bridge/releases')
@@ -29,6 +29,8 @@ RUNTIME_DIR = Path(f'/run/user/{os.getuid()}/fsh')
 DEPS_ROOT = RELEASES_ROOT.parent / 'deps'
 HOST_ENTRY = 'dist/src/unified/session-host/host-main.js'
 HOST_PROTOCOL = 1
+CURRENT_STAGE3_CAPABILITIES = ()
+STAGE3_CAPABILITIES = ('subscription_epoch', 'late_command_reconcile', 'clean_retirement')
 DEV_GUARD = Path('/home/zhangzy/.codex/skills/sapphire-dev-workflow/scripts/dev_guard.py')
 
 
@@ -82,9 +84,7 @@ def check_active_work(core_db: Path) -> bool:
     except FileNotFoundError:
         return False
 
-    with closing(sqlite3.connect(core_db.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-        db.execute('PRAGMA query_only=ON')
-        db.execute('BEGIN')
+    with core_or_journal_snapshot(core_db) as db:
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         session_join = ''
         interactive = ''
@@ -118,14 +118,107 @@ def check_active_work(core_db: Path) -> bool:
     return True
 
 
+def lstat_mode(path):
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+@contextmanager
+def core_or_journal_snapshot(path: Path):
+    def fingerprint(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    with ExitStack() as stack:
+        def open_snapshot(source, mode='ro'):
+            db = stack.enter_context(closing(sqlite3.connect(source.absolute().as_uri() + f'?mode={mode}', uri=True)))
+            db.executescript('SELECT name FROM sqlite_master; PRAGMA query_only=ON; BEGIN;')
+            return db
+
+        try:
+            db = open_snapshot(path)
+        except sqlite3.Error as exc:
+            if getattr(exc, 'sqlite_errorcode', None) != 264 and 'readonly' not in str(exc).lower():
+                raise
+            sources = (path, path.with_name(path.name + '-wal'))
+            before = [source.lstat() for source in sources]
+            if not all(stat.S_ISREG(info.st_mode) for info in before):
+                raise ValueError(f'Invalid database or WAL file: {path}')
+            directory = Path(stack.enter_context(TemporaryDirectory()))
+            for source, info in zip(sources, before):
+                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, 'rb') as file, (directory / source.name).open('wb') as copy:
+                    if fingerprint(os.fstat(file.fileno())) != fingerprint(info):
+                        raise ValueError(f'Database or WAL changed before copy: {source}')
+                    shutil.copyfileobj(file, copy)
+            if [fingerprint(source.lstat()) for source in sources] != [fingerprint(info) for info in before]:
+                raise ValueError(f'Database or WAL changed during copy: {path}')
+            db = open_snapshot(directory / path.name, 'rw')
+        yield db
+
+
+def scan_stage3_records(core_db: Path, session_host_dir: Path | None = None):
+    epoch, late, retirement = STAGE3_CAPABILITIES
+    commands, retirements = "'confirmed','rejected','reconciled'", "'cold','confirmed'"
+    core_tables = (('hosted_subscription_epochs', epoch, 'subscription_epoch', "'closed','retired','expired'"),
+                   ('hosted_command_states', late, 'late_command', commands),
+                   ('hosted_retirements', retirement, 'retirement', retirements))
+    host_tables = (('operation_late_states', late, 'host_late_command', commands),
+                   ('host_retirements', retirement, 'host_retirement', retirements))
+
+    def scan(path, specs, host_key=None):
+        mode = lstat_mode(path)
+        if not mode:
+            return []
+        if not stat.S_ISREG(mode):
+            raise ValueError(f'Expected regular database file: {path}')
+        with core_or_journal_snapshot(path) as db:
+            db.row_factory = sqlite3.Row
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            records = []
+            for table, capability, kind, settled in specs:
+                if table not in tables:
+                    continue
+                predicate = f'state IS NULL OR state NOT IN ({settled})'
+                if kind == 'subscription_epoch' and not any(
+                    column[1] == 'state' for column in db.execute(f'PRAGMA table_info({table})')
+                ):
+                    predicate = '1'
+                for entry in db.execute(f'SELECT * FROM {table} WHERE {predicate}'):
+                    row = dict(entry)
+                    if kind == 'host_late_command' and 'instance_id' not in row and 'host_state' in tables:
+                        instance = db.execute("SELECT value_json FROM host_state WHERE key='instanceId'").fetchone()
+                        row['instance_id'] = json.loads(instance[0], parse_constant=invalid_constant) if instance else None
+                    if kind == 'late_command' and 'session_id' in row:
+                        sql = "SELECT value -> '$.native' FROM sessions WHERE id=?"
+                        session = db.execute(sql, (row['session_id'],)).fetchone() if 'sessions' in tables else None
+                        row['native'] = json.loads(session[0], parse_constant=invalid_constant) if session and session[0] else None
+                    records.append((path, table, capability, kind, host_key, row))
+            return records
+
+    records = scan(core_db, core_tables)
+    directory = session_host_dir if session_host_dir is not None else core_db.parent / 'session-host'
+    mode = lstat_mode(directory) if session_host_dir is None else directory.lstat().st_mode
+    if not mode:
+        return records
+    if not stat.S_ISDIR(mode):
+        raise ValueError(f'Expected session host directory: {directory}')
+    for host in sorted(directory.iterdir()):
+        mode = host.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise ValueError(f'Symlink in session host directory: {host}')
+        if stat.S_ISDIR(mode):
+            records.extend(scan(host / 'journal.sqlite', host_tables, host.name))
+    return records
+
+
 def active_host_work(core_db: Path):
     try:
         core_db.stat()
     except FileNotFoundError:
         return []
-    with closing(sqlite3.connect(core_db.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-        db.execute('PRAGMA query_only=ON')
-        db.execute('BEGIN')
+    with core_or_journal_snapshot(core_db) as db:
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         join = ' LEFT JOIN sessions s ON s.id=w.session_id' if 'sessions' in tables else ''
         native = "json_extract(s.value,'$.native')" if join else 'NULL'
@@ -229,7 +322,11 @@ def host_for_work(db, native, kind, operation_id, state, payload, context):
     return rows[0]
 
 
-def verify_host(db, host, runtime_dir: Path, test_override: bool, boot_id: str, kind) -> None:
+def invalid_constant(value):
+    raise ValueError(f'invalid JSON constant {value}')
+
+
+def verify_host(db, host, runtime_dir: Path, test_override: bool, boot_id: str, kind) -> dict | None:
     # Stage 1 publishes metadata after listen(), but keeps unbound creates
     # in "starting" until the runner supplies a native session ID.
     unbound_create = kind == 'createSession' and host['key_native_id'] is None and host['state'] == 'starting'
@@ -274,6 +371,7 @@ def verify_host(db, host, runtime_dir: Path, test_override: bool, boot_id: str, 
         if (host['unit_name'] != unit or os.fsencode(release / HOST_ENTRY) not in cmdline
                 or not any(unit in Path(line.split(':', 2)[-1]).parts for line in cgroups)):
             raise RuntimeError(f'PID {pid} is not running the session host entry in {unit}')
+    metadata = None
     metadata_path = runtime_dir / f'{key}.json'
     try:
         with closing(os.fdopen(os.open(metadata_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb')) as file:
@@ -284,7 +382,7 @@ def verify_host(db, host, runtime_dir: Path, test_override: bool, boot_id: str, 
             data = file.read(64 * 1024 + 1)
             if len(data) > 64 * 1024:
                 raise RuntimeError('session host metadata exceeds 64 KiB')
-            metadata = json.loads(data)
+            metadata = json.loads(data, parse_constant=invalid_constant)
     except FileNotFoundError:
         if not test_override or unbound_create:
             raise RuntimeError(f'missing session host metadata: {metadata_path}') from None
@@ -296,12 +394,18 @@ def verify_host(db, host, runtime_dir: Path, test_override: bool, boot_id: str, 
                 or type(metadata.get('pid')) is not int
                 or any(name not in metadata or metadata[name] != host[column] for name, column in fields.items())):
             raise RuntimeError('live session host metadata differs from registry')
+        capabilities = metadata.get('capabilities', {})
+        if not isinstance(capabilities, dict) or any(
+            key not in {'query', *STAGE3_CAPABILITIES} or type(value) is not bool for key, value in capabilities.items()
+        ):
+            raise RuntimeError('invalid session host metadata capabilities')
     # The same release can be independently protected by a running process or unit.
     if not db.execute('SELECT 1 FROM release_pins WHERE host_key=? AND release_dir=?',
                       (key, str(release))).fetchone():
         protected = unit_releases(read_unit()) | running_releases() | systemd_host_releases()
         if release.resolve() not in protected:
             raise RuntimeError(f'session host release is not pinned or protected: {release}')
+    return metadata
 
 
 def check_seamless_work(core_db: Path, host_registry: Path, runtime_dir: Path, test_override: bool) -> bool:
@@ -614,11 +718,84 @@ def stage_dependencies(source: Path, deps_sha: str) -> Path:
     return destination
 
 
+def target_stage3_capabilities(release: Path | None) -> frozenset[str]:
+    if release is None:
+        return frozenset(CURRENT_STAGE3_CAPABILITIES)
+    if not stat.S_ISDIR(lstat_mode(release)):
+        raise ValueError(f'Expected existing target release directory: {release}')
+    manifest = release / 'generation.json'
+    mode = lstat_mode(manifest)
+    if not mode:
+        return frozenset()
+    if not stat.S_ISREG(mode):
+        raise ValueError(f'Expected regular generation manifest: {manifest}')
+    with os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError(f'Expected regular generation manifest: {manifest}')
+        generation = json.load(file, parse_constant=invalid_constant)
+    capabilities = generation.get('stage3Capabilities', []) if isinstance(generation, dict) else None
+    if (not isinstance(capabilities, list) or any(cap not in STAGE3_CAPABILITIES for cap in capabilities)
+            or len(capabilities) != len(set(capabilities))):
+        raise ValueError(f'{manifest}: expected unique known stage3Capabilities')
+    return frozenset(capabilities)
+
+
+def stage3_work_blocked(args, test_override=False):
+    target_caps = target_stage3_capabilities(args.target_release)
+    if not args.check_active_only:
+        target_caps = target_caps.intersection(CURRENT_STAGE3_CAPABILITIES)
+    with ExitStack() as stack:
+        db = None
+        for path, table, capability, kind, host_key, row in scan_stage3_records(args.core_db, args.session_host_dir):
+            state = row.get('state')
+            try:
+                if capability not in target_caps:
+                    raise RuntimeError(f'target release lacks {capability}')
+                if kind in ('retirement', 'host_retirement'):
+                    raise RuntimeError('retirement must be closed or reconciled')
+                if capability != 'late_command_reconcile':
+                    continue
+                if not args.seamless or state not in ('submitted', 'waiting_late_result', 'unsettled', 'pending', 'in_flight'):
+                    raise RuntimeError('late command needs reconciliation or a verified seamless handoff')
+                if db is None:
+                    db = stack.enter_context(registry_snapshot(args.host_registry))
+                    boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                key = row.get('host_key', host_key)
+                if db is None or not nonempty_string(key) or host_key not in (None, key):
+                    raise RuntimeError('missing registry or inconsistent host key')
+                host = db.execute("""
+                    SELECT k.host_key, k.provider AS key_provider, k.host_id, k.service_id,
+                           k.native_session_id AS key_native_id, k.create_operation_id, k.identity_json, h.*
+                    FROM session_keys k JOIN host_instances h ON h.host_key=k.host_key WHERE k.host_key=?
+                """, (key,)).fetchone()
+                instance_id = row.get('instance_id')
+                if host is None or not nonempty_string(instance_id) or instance_id != host['instance_id']:
+                    raise RuntimeError('no matching session host instance for late command')
+                if host['state'] == 'draining':
+                    raise RuntimeError('session host is draining')
+                ref = tuple(host[col] for col in ('key_provider', 'host_id', 'service_id', 'key_native_id'))
+                if not all(map(nonempty_string, ref)):
+                    raise RuntimeError('incomplete native session reference')
+                if kind == 'late_command' and 'session_id' in row:
+                    native, fields = row['native'], ('provider', 'hostId', 'serviceId', 'nativeSessionId')
+                    if not isinstance(native, dict) or tuple(native.get(k) for k in fields) != ref:
+                        raise RuntimeError('core session native reference differs from host')
+                metadata = verify_host(db, host, args.runtime_dir, test_override, boot_id, None)
+                if metadata is None or metadata.get('capabilities', {}).get('late_command_reconcile') is not True:
+                    raise RuntimeError('live session host lacks late_command_reconcile')
+            except (OSError, sqlite3.Error, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f'Deploy blocked by Stage 3 {kind} in {path} ({table}, state={state}): {exc}', file=sys.stderr)
+                return True
+    return False
+
+
 def active_work_blocked(args):
+    test_override = (args.seamless and args.check_active_only and args.core_db.resolve() != CORE_DB.resolve()
+                     and args.runtime_dir.resolve() != RUNTIME_DIR.resolve()
+                     and args.host_registry.resolve() != HOST_REGISTRY.resolve())
+    if stage3_work_blocked(args, test_override):
+        return True
     if args.seamless:
-        test_override = (args.check_active_only and args.core_db.resolve() != CORE_DB.resolve()
-                         and args.runtime_dir.resolve() != RUNTIME_DIR.resolve()
-                         and args.host_registry.resolve() != HOST_REGISTRY.resolve())
         return check_seamless_work(args.core_db, args.host_registry, args.runtime_dir, test_override)
     return not args.force and check_active_work(args.core_db)
 
@@ -663,6 +840,7 @@ def stage_release(staging: Path, commit: str, branch: str):
         "sourceManifestSha256": source_manifest_sha,
         "release": release_name,
         "sessionHostProtocolVersion": HOST_PROTOCOL,
+        "stage3Capabilities": list(CURRENT_STAGE3_CAPABILITIES),
         "depsSha256": deps_sha,
         "depsDir": str(deps_dir),
     }
@@ -694,6 +872,7 @@ WantedBy=default.target
 """
     (staging / 'feishu-unified-production.service').write_text(unit_content, encoding='utf-8')
 
+    # The preflight expression is also evaluated in an isolated AST test scope.
     preflight_code = f'''#!/usr/bin/env python3
 """Offline launch preflight. No network, native process, or database writes."""
 import argparse, hashlib, json, os, shutil, sqlite3, subprocess, sys
@@ -752,6 +931,7 @@ def validate_manifests(r):
     generation = json.loads((RELEASE / 'generation.json').read_text())
     ok(type(generation['sessionHostProtocolVersion']) is int
        and generation['sessionHostProtocolVersion'] == {HOST_PROTOCOL!r}, 'invalid session host protocol version')
+    ok(generation.get('stage3Capabilities') == {list(globals().get('CURRENT_STAGE3_CAPABILITIES', ()))!r}, 'invalid Stage 3 capabilities')
     deps_sha = hashlib.sha256((RELEASE / 'package-lock.json').read_bytes()).hexdigest()[:16]
     deps_root = RELEASE.parent.parent / 'deps'
     deps_dir = deps_root / deps_sha
@@ -913,6 +1093,8 @@ def deploy_release(args, staging: Path, commit: str, branch: str) -> int:
     validate_agy_sandbox(cfg['runtime'])
     tmp_cfg = None
     tmp_unit = None
+    promoted = published = False
+    has_core = getattr(args, 'core_db', None) is not None
     try:
         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=CONF_DIR,
                                 prefix='.config.json.', suffix='.tmp', delete=False) as f:
@@ -927,9 +1109,11 @@ def deploy_release(args, staging: Path, commit: str, branch: str) -> int:
             ['/usr/local/node-v24.11.1-linux-x64/bin/node', '--no-warnings', str(staging / 'scripts/unified-start.mjs'), '--config', str(tmp_cfg)],
             check=True,
         )
-        if args.seamless and active_work_blocked(args):
+        blocked = active_work_blocked(args) if args.seamless else has_core and stage3_work_blocked(args)
+        if blocked:
             return 2
         os.rename(staging, release_dir)
+        promoted = True
         if not args.skip_guard:
             try:
                 run_post_deploy_guard(REPO, release_dir / 'feishu-unified-production.service')
@@ -943,13 +1127,18 @@ def deploy_release(args, staging: Path, commit: str, branch: str) -> int:
             f.write(unit_content)
         if CONF_FILE.read_bytes() != orig_bytes or read_unit() != previous_unit:
             raise RuntimeError('Live config or unit changed during validation; refusing to replace them')
+        if has_core and stage3_work_blocked(args):
+            return 2
         os.replace(tmp_cfg, CONF_FILE)
         try:
             os.replace(tmp_unit, UNIT_FILE)
+            published = True
         except OSError:
             _atomic_restore_bytes(CONF_FILE, orig_bytes, 0o600)
             raise
     finally:
+        if promoted and not published:
+            shutil.rmtree(release_dir, ignore_errors=True)
         for path in (tmp_cfg, tmp_unit):
             if path is not None:
                 path.unlink(missing_ok=True)
@@ -981,9 +1170,11 @@ def deploy_release(args, staging: Path, commit: str, branch: str) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     active_gate = parser.add_mutually_exclusive_group()
-    active_gate.add_argument('--force', action='store_true', help='Bypass the active-work check')
+    active_gate.add_argument('--force', action='store_true', help='Bypass the v1 active-work check')
     active_gate.add_argument('--seamless', action='store_true', help='Allow active work backed by compatible live session hosts')
     parser.add_argument('--core-db', type=Path, default=CORE_DB, help='Path to the bridge core SQLite database')
+    parser.add_argument('--target-release', type=Path, help='Use the capabilities of this release for the Stage 3 gate')
+    parser.add_argument('--session-host-dir', type=Path, help='Directory containing per-host journals')
     parser.add_argument('--host-registry', type=Path, default=HOST_REGISTRY, help='Path to the session host registry')
     parser.add_argument('--runtime-dir', type=Path, default=RUNTIME_DIR, help='Directory containing live session host metadata')
     parser.add_argument('--keep-releases', type=int, default=8, help='Number of newest old releases to keep (default: 8)')
@@ -996,7 +1187,7 @@ def main(argv=None) -> int:
     try:
         if active_work_blocked(args):
             return 2
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
         print(f'Cannot check active bridge work in {args.core_db}: {exc}', file=sys.stderr)
         return 1
     if args.check_active_only:
