@@ -8,6 +8,7 @@ import { HistoryArchive } from './history-archive.js';
 import type { MigrationManifest } from './migration.js';
 import { encodeCursor, UnifiedStore } from './store.js';
 import { UnifiedCore } from './service.js';
+import { RuntimeObservationShadow, type RuntimeObservationShadowOptions } from './runtime-observation-shadow.js';
 import { ClaudeAdapter } from './claude-adapter.js';
 import { codexFilesystemProof, isLocalCodexEndpoint, runtimeApprovalScope } from './codex-approval.js';
 import { CodexAdapter } from './codex-adapter.js';
@@ -222,6 +223,7 @@ const sessionRecoveryFailure = 'one or more sessions could not be restored; insp
 
 /** The caller must ensure inbound envelopes originate from authenticated transport. */
 export class UnifiedRuntime {
+  readonly runtimeObservationShadow?: RuntimeObservationShadow;
   readonly store:UnifiedStore; readonly core:UnifiedCore; readonly channel:FeishuChannel;
   private readonly interactive:RuntimeInteractive;
   private _watchHub:WatchHub|undefined; private _pendingHub:PendingHub|undefined; private _decisionSync:DecisionSyncStore|undefined; private _usageHub:UsageHub|undefined; private _taskChannel:TaskTopicChannel|undefined; private _taskHandoff:TaskHandoffService|undefined;
@@ -240,7 +242,7 @@ export class UnifiedRuntime {
   private legacyEventKeysSlimmed = false;
   private unknownDeliveryChangeSince: number | undefined;
   private baselinePreparing=false; private readonly recoveryFailedSessions=new Set<string>(); private readonly unavailableProviders=new Set<Provider>(); private readonly providerEverConnected=new Set<Provider>(); private readonly providerWasDisconnected=new Set<Provider>(); private readonly lowQuotaActive=new Set<Provider>(); private lastUnknownDeliverySnapshot={deliveries:0,inbox:0}; private readonly alertedUnknownOperations=new Set<string>(); private readonly inFlightUnknownOpAlerts=new Set<string>(); private readonly restartPending:string[]; private recoveryFailure:string|null=null; private recoveryStarted:Promise<void>|undefined; private timer:ReturnType<typeof setTimeout>|undefined; private usageTimer:ReturnType<typeof setTimeout>|undefined; private polling=false; private inPollCycle=false; private wakePending=false; private wakeScheduled=false; private lastActivityAt=Date.now(); private readonly pollRunner=()=>void this.runPollCycle(); private running:Promise<void>|undefined; private lastError:string|null=null; private closed=false; private closing=false; private closePromise:Promise<void>|undefined; private readonly intakes=new Set<Promise<unknown>>(); private readonly hubTasks=new Set<Promise<unknown>>(); private readonly lock:DatabaseSync; private readonly providers:PlatformPort[]; private readonly sendPort:Pick<FeishuPort,'send'|'update'>; private readonly port:FeishuPort & {authorizedDestination?:(destination:string)=>boolean;lookupTaskTopic?:(destination:string,owner:string)=>unknown;createTaskTopic?:(chatId:string,taskId:string,operationId:string,owner:string)=>Promise<TaskTopicToken>;drainInbound?:(handle:(e:TrustedEnvelope,a:ChannelAction,scope?:string)=>Promise<unknown>)=>Promise<void>;resourceIssues?:()=>Array<{eventId:string;state:string;attempts:number;reason:string}>};
-  constructor(readonly config:RuntimeConfig, port:FeishuPort, providers:PlatformPort[], private readonly options:{canDiscover?:(s:Session)=>boolean;resolveDiscoveryProject?:(native:Omit<Session['native'],'nativeSessionId'>,project:string|null)=>string|null;allowDiscovered?:(id:string)=>boolean;canInspectCandidate?:(native:Session['native'],project:string)=>boolean;requireReadonlyHydration?:boolean;allowedProjectRoots?:readonly string[];refresh?:(runtime:UnifiedRuntime)=>Promise<void>;cleanup?:()=>void;isTrustedAgyCliHolder?:(holder:{pid:number;tty:string;cmdline:string;kind:'external_cli'|'bridge_acp';exe?:string})=>boolean;usageHub?:{now?:()=>number;collectSnapshot?:()=>Promise<UsageDashboardPayload|void>;refreshCooldownMs?:number;collectTimeoutMs?:number}}={}) {
+  constructor(readonly config:RuntimeConfig, port:FeishuPort, providers:PlatformPort[], private readonly options:{runtimeObservationShadow?:false|Partial<RuntimeObservationShadowOptions>;canDiscover?:(s:Session)=>boolean;resolveDiscoveryProject?:(native:Omit<Session['native'],'nativeSessionId'>,project:string|null)=>string|null;allowDiscovered?:(id:string)=>boolean;canInspectCandidate?:(native:Session['native'],project:string)=>boolean;requireReadonlyHydration?:boolean;allowedProjectRoots?:readonly string[];refresh?:(runtime:UnifiedRuntime)=>Promise<void>;cleanup?:()=>void;isTrustedAgyCliHolder?:(holder:{pid:number;tty:string;cmdline:string;kind:'external_cli'|'bridge_acp';exe?:string})=>boolean;usageHub?:{now?:()=>number;collectSnapshot?:()=>Promise<UsageDashboardPayload|void>;refreshCooldownMs?:number;collectTimeoutMs?:number}}={}) {
     this.providers=providers; this.port=port; validateRuntimeConfig(config);
     const channelPath=resolve(config.channelDb); const canonical=existsSync(channelPath) ? realpathSync(channelPath) : join(realpathSync(dirname(channelPath)),basename(channelPath));
     this.lock=new DatabaseSync(`${canonical}.runtime-lock`);
@@ -261,6 +263,14 @@ export class UnifiedRuntime {
         this.restartPending=this.store.pendingOutbox();
         const allowedProjectRoots = options.allowedProjectRoots ?? config.allowedProjectRoots ?? [];
         const agyConfig = config.agy;
+        if (options.runtimeObservationShadow !== false) {
+          const shadow = this.runtimeObservationShadow = new RuntimeObservationShadow({
+            logPath: join(dirname(resolve(config.coreDb)), 'runtime-observation-shadow.jsonl'),
+            conversationsDir: agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir),
+            ...options.runtimeObservationShadow,
+          });
+          this.core.onHostedRuntimeEvent = event => shadow.record(event);
+        }
         const measuredPort=new Proxy(port,{get:(target,key)=>{const value=Reflect.get(target,key); if(typeof value!=='function') return value; if(['send','sendText','update','sendFile'].includes(String(key))) return async (...args:unknown[])=>{let guardFailed=false;const last=args.length-1; if(typeof args[last]==='function') {const guard=args[last] as ()=>Promise<void>;args[last]=async()=>{try {await guard();} catch(error) {guardFailed=true;throw error;}};} try {const result=await Reflect.apply(value,target,args); try {this.channel.recordHealth('feishu_delivery',(key==='send' && !result)?'unverified':'healthy',(key==='send' && !result)?'消息回执未确认':null);} catch {} return result;} catch(error) {const e=error && typeof error==='object' ? error as {deliveryKind?:unknown;platformCode?:unknown} : {}; const rejected=e.deliveryKind==='api_rejected' && typeof e.platformCode==='number' && Number.isSafeInteger(e.platformCode); const reason=guardFailed?'发送前权限或绑定变化':rejected?`平台拒绝（代码 ${e.platformCode}）`:'投递结果未知'; const deliveryId=args[key==='send'||key==='sendText'?2:3];const isWatchDelivery=typeof deliveryId==='string' && (deliveryId.startsWith('watch-') || deliveryId.startsWith('watch:') || deliveryId.startsWith('usage-') || deliveryId.startsWith('usage:'));try {if(typeof deliveryId==='string') this.channel.recordDeliveryDiagnostic(deliveryId,guardFailed?'guard_rejected':rejected?'api_rejected':'unknown',rejected?e.platformCode as number:null);} catch {} try {this.channel.recordHealth('feishu_delivery','degraded',reason);} catch {} if(!guardFailed && !rejected && !isWatchDelivery) this.emitWatchEvent({source:'watch',objectId:`delivery:unknown:${typeof deliveryId==='string'?deliveryId:'feishu'}`,state:'alert',severity:'high',title:'飞书消息投递结果未知',summary:`飞书消息投递结果未知（${reason}），请核对目标话题是否已收到消息。`}); throw error;}}; return value.bind(target);}}); this.sendPort=measuredPort; try { this.channel = new FeishuChannel(this.core,measuredPort,async (identity,destination,sessionId)=>{ if(!owner(identity) || !(this.port.authorizedDestination?.(destination) ?? destinations.has(destination))) return false; if(!sessionId || !options.canDiscover) return true; try {return options.canDiscover(this.store.getSession(sessionId));} catch {return options.allowDiscovered?.(sessionId) ?? false;} },config.channelDb,undefined,options.requireReadonlyHydration === true,{
           ...(allowedProjectRoots[0] ? { defaultCreateProject: allowedProjectRoots[0] } : {}),
           allowedProjectRoots, enabledProviders: providers.map(port => port.provider),
@@ -827,6 +837,7 @@ export class UnifiedRuntime {
   }
 
   compactEventHistory(now = Date.now()): void {
+    this.runtimeObservationShadow?.sweep({ store: this.store }, now);
     if (this.lastCompactionAt !== undefined && now - this.lastCompactionAt < 5 * 60_000) return;
     if (!this.legacyEventKeysSlimmed) this.legacyEventKeysSlimmed = this.store.slimLegacyEventKeys(5000) < 5000;
     const minimum = this.channel.minBoundEventCursorBySession();

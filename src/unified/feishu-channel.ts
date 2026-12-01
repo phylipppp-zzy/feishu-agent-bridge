@@ -64,14 +64,18 @@ export interface FeishuPort {
   topicLinkForTask?(destination:string,taskId:string):Promise<string | null>;
 }
 function isExternallyWorking(snap: SessionSnapshot): boolean {
-  if (snap.session.status !== 'read_only') return false;
-  const agy = snap.session.native.provider === 'agy';
-  if (!agy && snap.turns?.some(turn => turn.status === 'running')) return true;
-  if (!snap.session.updatedAt) return false;
-  const ageMs = Date.now() - Date.parse(snap.session.updatedAt);
+  return isExternallyWorkingState(snap.session, snap.turns, snap.messages.at(-1)?.role ?? null);
+}
+export function isExternallyWorkingState(session: Session, turns: readonly Turn[] | undefined,
+  lastMessageRole: Message['role'] | null, nowMs = Date.now()): boolean {
+  if (session.status !== 'read_only') return false;
+  const agy = session.native.provider === 'agy';
+  if (!agy && turns?.some(turn => turn.status === 'running')) return true;
+  if (!session.updatedAt) return false;
+  const ageMs = nowMs - Date.parse(session.updatedAt);
   if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= 120_000) return false;
-  return snap.messages.at(-1)?.role === 'user' ||
-    (agy && !!snap.turns?.some(turn => turn.status === 'running' && /^(?:step|line)-\d+$/.test(turn.turnId)));
+  return lastMessageRole === 'user' ||
+    (agy && !!turns?.some(turn => turn.status === 'running' && /^(?:step|line)-\d+$/.test(turn.turnId)));
 }
 
 class BindingManagementDenied extends Error {}
