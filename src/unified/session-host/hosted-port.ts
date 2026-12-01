@@ -1,3 +1,4 @@
+import { DEFAULT_LOAD_SESSION_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS } from '../agy/transport-common.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -44,6 +45,7 @@ export interface HostedContinuityProbe {
   protocolVersion?: number;
   activeTurnId?: string | null;
   pendingInteractionCount?: number;
+  nativeActive?: boolean;
   state?: unknown;
 }
 
@@ -192,7 +194,8 @@ export class HostedPlatformPort implements PlatformPort {
     return {
       key, expectedRef, runtimeDir: this.launcher.runtimeDir,
       clientId: this.clientId, bridgeEpoch: this.options.bridgeEpoch,
-      requestTimeoutMs: this.options.requestTimeoutMs ?? 60_000,
+      requestTimeoutMs: this.options.requestTimeoutMs ??
+        (this.provider === 'agy' ? DEFAULT_LOAD_SESSION_TIMEOUT_MS + DEFAULT_REQUEST_TIMEOUT_MS + 15_000 : 60_000),
     };
   }
 
@@ -214,7 +217,7 @@ export class HostedPlatformPort implements PlatformPort {
     }
     const continuity = (hello.capabilities as { continuity?: ContinuitySummary } | null)?.continuity;
     return { status: 'alive', ...info, state: hello.state, ...(continuity ? {
-      activeTurnId: continuity.activeTurnId, pendingInteractionCount: continuity.pendingInteractionCount,
+      activeTurnId: continuity.activeTurnId, pendingInteractionCount: continuity.pendingInteractionCount, nativeActive: continuity.nativeActive,
     } : {}) };
   }
 
@@ -628,7 +631,13 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
     if (snapshot && this.ref && (!snapshot.session || sameRef(hostRef(snapshot.session.native), hostRef(this.ref)))) {
       if (snapshot.session) this.session = { ...snapshot.session, status: 'read_only',
         control: { ...snapshot.session.control, owner: null, input: 'unavailable', reason: 'provider host exited' } };
-      for (const turn of snapshot.turns) this.turns.set(turn.turnId, turn);
+      this.activeTurnId = null;
+      const endedAt = new Date().toISOString();
+      for (const turn of snapshot.turns) {
+        this.turns.set(turn.turnId, turn.status === 'running' || turn.status === 'queued'
+          ? { ...turn, status: 'failed', endedAt: turn.endedAt ?? endedAt }
+          : turn);
+      }
       for (const message of snapshot.messages) this.messages.set(message.messageId, message);
       for (const interaction of snapshot.interactions) {
         this.interactions.set(interaction.interactionId, isPending(interaction) ? {

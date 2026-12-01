@@ -37,7 +37,7 @@ import type {
   TurnResidual,
 } from '../contracts.js';
 import { contractError } from '../errors.js';
-import { resolvePositiveMs } from './transport-common.js';
+import { DEFAULT_LOAD_SESSION_TIMEOUT_MS, resolvePositiveMs } from './transport-common.js';
 import {
   ack,
   AGY_REASONING_EFFORTS,
@@ -121,6 +121,9 @@ export class AgyAdapter implements PlatformPort {
   private readonly acpTitles = new Map<string, string>();
   private readonly lastActivityAt = new Map<string, number>();
   private readonly contextUsageCache = new Map<string, ContextUsageInfo>();
+  private readonly inFlightLoads = new Map<string, { generation: number; promise: Promise<PlatformAcknowledgement> }>();
+  private readonly abandonedLoads = new Map<string, number>();
+  private readonly loadSessionTimeoutMs: number;
   private readonly promptMaxTimeoutMs: number | null;
   private readonly promptIdleTimeoutMs: number;
   private readonly wakeupIdleMs: number;
@@ -140,6 +143,7 @@ export class AgyAdapter implements PlatformPort {
     readonly quotaClient?: AgyQuotaClient,
     options: {
       approvalPolicy?: AdapterContext['approvalPolicy'];
+      loadSessionTimeoutMs?: number;
       promptMaxTimeoutMs?: number | null;
       promptIdleTimeoutMs?: number;
       wakeupIdleMs?: number;
@@ -152,6 +156,7 @@ export class AgyAdapter implements PlatformPort {
     if (!isString(hostId) || !isString(serviceId)) {
       throw contractError('invalid_request', 'hostId and serviceId are required');
     }
+    this.loadSessionTimeoutMs = resolvePositiveMs(options.loadSessionTimeoutMs, DEFAULT_LOAD_SESSION_TIMEOUT_MS, 'loadSessionTimeoutMs');
     const maxTimeout = options.promptMaxTimeoutMs ?? null;
     this.promptMaxTimeoutMs = maxTimeout === null
       ? null
@@ -239,6 +244,9 @@ export class AgyAdapter implements PlatformPort {
       try {
         prevDisconnect(generation, reason);
       } catch {}
+      for (const [id, abandonedGeneration] of this.abandonedLoads) {
+        if (abandonedGeneration === generation) this.abandonedLoads.delete(id);
+      }
       handleTransportDisconnect(this.ctx, generation, reason);
       options.onHostedStateChange?.();
     };
@@ -727,27 +735,40 @@ export class AgyAdapter implements PlatformPort {
 
   private async resumeSession(ref: NativeSessionRef, guard?: DispatchGuard): Promise<PlatformAcknowledgement> {
     const id = this.check(ref);
+    if (!this.transport.connected) {
+      throw contractError('temporarily_unavailable', 'ACP transport not connected');
+    }
+    const generation = this.transport.connectionGeneration;
+    const inFlight = this.inFlightLoads.get(id);
+    if (inFlight?.generation === generation) {
+      guard?.assertCurrent();
+      const receipt = await inFlight.promise;
+      this.assertConnection(generation);
+      guard?.assertCurrent();
+      return receipt;
+    }
+    if (this.abandonedLoads.get(id) === generation) {
+      throw contractError('outcome_unknown', 'previous ACP session/load is awaiting cleanup');
+    }
     if (this.controlChanges.has(id) || this.activeTurns.has(id) || this.pendingRequests(id).length > 0) {
       throw contractError('busy', 'session has an active turn, pending interaction, or control change');
     }
     this.controlChanges.add(id);
+    const promise = this.loadSession(ref, id, generation, guard);
+    this.inFlightLoads.set(id, { generation, promise });
     try {
-      return await this.loadSession(ref, id, guard);
+      return await promise;
     } finally {
+      this.inFlightLoads.delete(id);
       this.controlChanges.delete(id);
     }
   }
 
-  private async loadSession(ref: NativeSessionRef, id: string, guard?: DispatchGuard): Promise<PlatformAcknowledgement> {
-    if (!this.transport.connected) {
-      throw contractError('temporarily_unavailable', 'ACP transport not connected');
-    }
+  private async loadSession(ref: NativeSessionRef, id: string, generation: number, guard?: DispatchGuard): Promise<PlatformAcknowledgement> {
     const externalHolder = this.detectExternalHolder(id);
     if (externalHolder) {
       throw contractError('control_conflict', formatExternalAgyHolderError(externalHolder));
     }
-    const generation = this.transport.connectionGeneration;
-
     if (!this.knownSessions.has(id)) await this.catalog.refreshAsync();
     const summary = this.catalog.get(id);
     const liveMeta = this.knownSessions.get(id);
@@ -774,6 +795,26 @@ export class AgyAdapter implements PlatformPort {
       sessionId: id,
       cwd,
       mcpServers: [],
+    }, {
+      timeoutMs: this.loadSessionTimeoutMs,
+      onSettled: outcome => {
+        if (!outcome.ok && isRecord(outcome.error) && outcome.error.code === 'outcome_unknown' &&
+            outcome.error.message === 'ACP request timed out: session/load' &&
+            this.transport.connected && this.transport.connectionGeneration === generation) {
+          this.abandonedLoads.set(id, generation);
+        }
+      },
+      onLateResponse: outcome => {
+        if (this.closed || !this.transport.connected || this.transport.connectionGeneration !== generation ||
+            this.abandonedLoads.get(id) !== generation) return;
+        if (!outcome.ok || this.active.has(id)) {
+          this.abandonedLoads.delete(id);
+          return;
+        }
+        void this.transport.request('session/close', { sessionId: id }).then(() => {
+          if (this.abandonedLoads.get(id) === generation) this.abandonedLoads.delete(id);
+        }).catch(() => {});
+      },
     })) as Obj;
     if (isRecord(res) && isString(res.sessionId) && res.sessionId !== id) {
       throw contractError('outcome_unknown', 'ACP session/load returned mismatched sessionId');

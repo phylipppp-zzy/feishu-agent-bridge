@@ -66,6 +66,7 @@ export class FeishuSessionBinding {
   private readonly advancing = new Map<string, Promise<Operation | null>>();
   private readonly writing = new Map<string, Promise<void>>();
   private readonly registeringDrafts = new Map<string, Promise<Operation | undefined>>();
+  private readonly submittingUpgrades = new Map<string, Promise<Operation | null>>();
   private readonly submittingFirstPrompts = new Map<string, Promise<Operation | null>>();
 
   constructor(
@@ -233,7 +234,7 @@ export class FeishuSessionBinding {
     const context = this.channel.context(e,`new:${destination}`,0,0);
     if (existing?.access_mode === 'interactive' && this.interactiveReady(session)) {
       if (pendingInput?.text.trim()) {
-        return this.submitUpgradeInput(context.operationId,e,session,scope,pendingInput);
+        return this.submitUpgradeInput(context.operationId,e,sessionId,scope,pendingInput,session);
       }
       if (e.cardMessageId) {
         this.rememberDelivery(context.operationId,destination,session,scope,e,sessionCard(session,'interactive'));
@@ -468,7 +469,7 @@ export class FeishuSessionBinding {
     const automatic = e.eventId === `auto-finish:${operationId}`;
     if (pending.state === 'completed') {
       if (!automatic) {
-        const child = await this.advanceFirstPrompt(operationId);
+        const child = await this.advanceFirstPrompt(operationId) ?? await this.advanceUpgradePendingInput(operationId);
         if (child) return child;
       }
       if (!automatic) await this.flushDeliveries(operationId);
@@ -615,29 +616,43 @@ export class FeishuSessionBinding {
     if (deliverNow) {
       const child = await this.advanceFirstPrompt(op.operationId);
       if (child) return child;
-      const upgradeChild = await this.advanceUpgradePendingInput(op.operationId,finalScope);
+      const upgradeChild = await this.advanceUpgradePendingInput(op.operationId);
       await this.flushDeliveries(op.operationId);
       if (upgradeChild) return upgradeChild;
     }
     return {sessionId,accessMode:mode,destination};
   }
 
-  private async advanceUpgradePendingInput(operationId: string, bindingScope: string): Promise<Operation | null> {
-    const row = this.db.prepare('SELECT destination,session_id,text,mode,envelope FROM channel_upgrade_pending_inputs WHERE operation_id=?')
-      .get(operationId) as { destination: string; session_id: string; text: string; mode: UpgradeInputMode; envelope: string } | undefined;
-    if (!row) return null;
-    this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(operationId);
-    const original = JSON.parse(row.envelope) as TrustedEnvelope;
-    if (row.destination !== original.destination || bindingScope !== this.channel.scope(row.destination)) return null;
-    const current = await this.service.getSession(row.session_id);
-    if (!this.interactiveReady(current)) return null;
-    return this.submitUpgradeInput(operationId,original,current,bindingScope,row);
+  private advanceUpgradePendingInput(operationId: string): Promise<Operation | null> {
+    const inFlight = this.submittingUpgrades.get(operationId);
+    if (inFlight) return inFlight;
+    const work = this.submitPendingUpgrade(operationId).finally(() => this.submittingUpgrades.delete(operationId));
+    this.submittingUpgrades.set(operationId, work);
+    return work;
   }
 
-  private async submitUpgradeInput(operationId: string, original: TrustedEnvelope, current: Session, bindingScope: string,
-    input: { text: string; mode: UpgradeInputMode }): Promise<Operation | null> {
+  private async submitPendingUpgrade(operationId: string): Promise<Operation | null> {
+    // The binding delivery records the scope committed with the upgrade, even after delivery.
+    const row = this.db.prepare(`SELECT p.destination,p.session_id,p.text,p.mode,p.envelope,d.scope
+      FROM channel_upgrade_pending_inputs p JOIN channel_binding_deliveries d
+        ON d.operation_id=p.operation_id AND d.delivery_id=p.operation_id || ':topic-reply'
+      WHERE p.operation_id=?`).get(operationId) as
+      { destination: string; session_id: string; text: string; mode: UpgradeInputMode; envelope: string; scope: string } | undefined;
+    if (!row) return null;
+    const original = JSON.parse(row.envelope) as TrustedEnvelope;
+    const remove = () => this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(operationId);
+    if (row.destination !== original.destination || row.scope !== this.channel.scope(row.destination)) {
+      remove();
+      return null;
+    }
+    const child = await this.submitUpgradeInput(operationId, original, row.session_id, row.scope, row);
+    if (child !== undefined) remove();
+    return child ?? null;
+  }
+
+  private async submitUpgradeInput(operationId: string, original: TrustedEnvelope, sessionId: string, bindingScope: string,
+    input: { text: string; mode: UpgradeInputMode }, current?: Session): Promise<Operation | null | undefined> {
     const { destination, identity } = original;
-    const { sessionId } = current;
     const owned = () => {
       const binding = this.ownerRow(destination);
       return binding?.session_id === sessionId && binding.access_mode === 'interactive' &&
@@ -652,6 +667,14 @@ export class FeishuSessionBinding {
       ownerSubject: identity.subject,
     };
     const childId = `${operationId}:auto-input`;
+    if (!current) {
+      const existing = await this.readOperation(childId);
+      if (!owned()) return null;
+      if (existing) return existing;
+      current = await this.service.getSession(sessionId);
+      if (!owned()) return null;
+      if (!this.interactiveReady(current)) return undefined;
+    }
     const context = {
       operationId: childId,
       idempotencyKey: childId,
@@ -848,6 +871,10 @@ export class FeishuSessionBinding {
     const rows = (table: string) => (this.db.prepare(`SELECT operation_id FROM ${table} WHERE state='pending' ORDER BY rowid`)
       .all() as Array<{operation_id:string}>).map(row=>row.operation_id);
     const recovery = new Set([...this.drafts.firstPromptOperations(), ...rows('channel_pending'), ...rows('channel_binding_deliveries')]);
+    for (const row of this.db.prepare(`SELECT p.operation_id FROM channel_upgrade_pending_inputs p
+      JOIN channel_pending c USING(operation_id) WHERE c.state='completed'`).all()) {
+      recovery.add(String(row.operation_id));
+    }
     const errors: unknown[] = [];
     for (const operationId of recovery) {
       if (skip?.(operationId)) continue;
@@ -870,7 +897,7 @@ export class FeishuSessionBinding {
   }
 
   private async advance(operationId: string): Promise<Operation | null> {
-    const first = await this.advanceFirstPrompt(operationId);
+    const first = await this.advanceFirstPrompt(operationId) ?? await this.advanceUpgradePendingInput(operationId);
     if (first) return first;
     await this.flushDeliveries(operationId);
     const pending = this.pending(operationId);
@@ -927,7 +954,7 @@ export class FeishuSessionBinding {
       {...original,eventId:`auto-finish:${operationId}`},
       {action:'finish',operationId},
     );
-    const child = await this.advanceFirstPrompt(operationId);
+    const child = await this.advanceFirstPrompt(operationId) ?? await this.advanceUpgradePendingInput(operationId);
     if (child) return child;
     await this.flushDeliveries(operationId);
     return operationFromReceipt(result);

@@ -37,6 +37,7 @@ import {
   type JsonRpcId,
 } from './transport-common.js';
 
+const MAX_LATE_RESPONSES = 256;
 const MAX_TIMEOUT_CHUNK_MS = 2_147_483_647;
 
 function scheduleTimeout(timeoutMs: number, expire: () => void, setTimer: (timer: ReturnType<typeof setTimeout>) => void): void {
@@ -59,7 +60,8 @@ type PendingRpc = {
   sessionId?: string;
   isWaitingForUser?: () => boolean;
   onSuccess?: (result: unknown) => void;
-  onSettled?: (outcome: { ok: true; result: unknown } | { ok: false; error: unknown }) => void;
+  onSettled?: AgyRequestOptions['onSettled'];
+  onLateResponse?: AgyRequestOptions['onLateResponse'];
 };
 
 type PendingServerRequest = {
@@ -94,6 +96,7 @@ export class AgyAcpTransport {
   private disconnectEmittedForProc: ChildProcess | null = null;
 
   private readonly pending = new Map<number, PendingRpc>();
+  private readonly lateResponses = new Map<number, NonNullable<AgyRequestOptions['onLateResponse']>>();
   private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
   private readonly respondedServerRequestKeys = new Set<string>();
 
@@ -347,6 +350,7 @@ export class AgyAcpTransport {
     let sessionId: string | undefined;
     let isWaitingForUser: (() => boolean) | undefined;
     let onSettled: AgyRequestOptions['onSettled'];
+    let onLateResponse: AgyRequestOptions['onLateResponse'];
     try {
       if (typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null) {
         if (timeoutOrOptions.timeoutMs === null) {
@@ -363,6 +367,7 @@ export class AgyAcpTransport {
         sessionId = timeoutOrOptions.sessionId;
         isWaitingForUser = timeoutOrOptions.isWaitingForUser;
         onSettled = timeoutOrOptions.onSettled;
+        onLateResponse = timeoutOrOptions.onLateResponse;
       } else {
         effectiveTimeout = resolvePositiveMs(timeoutOrOptions, this.requestTimeoutMs, 'timeoutMs');
       }
@@ -378,6 +383,7 @@ export class AgyAcpTransport {
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(isWaitingForUser !== undefined ? { isWaitingForUser } : {}),
       ...(onSettled !== undefined ? { onSettled } : {}),
+      ...(onLateResponse !== undefined ? { onLateResponse } : {}),
     });
   }
 
@@ -555,6 +561,7 @@ export class AgyAcpTransport {
       sessionId?: string;
       isWaitingForUser?: () => boolean;
       onSettled?: AgyRequestOptions['onSettled'];
+      onLateResponse?: AgyRequestOptions['onLateResponse'];
     },
   ): Promise<unknown> {
     const id = ++this.serial;
@@ -568,6 +575,7 @@ export class AgyAcpTransport {
         ...(activity?.sessionId !== undefined ? { sessionId: activity.sessionId } : {}),
         ...(activity?.isWaitingForUser !== undefined ? { isWaitingForUser: activity.isWaitingForUser } : {}),
         ...(activity?.onSettled !== undefined ? { onSettled: activity.onSettled } : {}),
+        ...(activity?.onLateResponse !== undefined ? { onLateResponse: activity.onLateResponse } : {}),
         ...(onSuccess !== undefined ? { onSuccess } : {}),
       };
       this.pending.set(id, entry);
@@ -578,6 +586,11 @@ export class AgyAcpTransport {
           this.clearPendingTimers(entry);
           this.markDegraded(`request timed out: ${method}`);
           const err = contractError('outcome_unknown', `ACP request timed out: ${method}`);
+          if (entry.onLateResponse) {
+            if (this.lateResponses.size < MAX_LATE_RESPONSES) this.lateResponses.set(id, entry.onLateResponse);
+            // Drop this generation if we can no longer track all responses that need cleanup.
+            else void this.close().catch(() => {});
+          }
           try {
             entry.onSettled?.({ ok: false, error: err });
           } catch {}
@@ -689,10 +702,13 @@ export class AgyAcpTransport {
     const hasMethod = typeof parsed.method === 'string' && parsed.method.length > 0;
     const hasId = parsed.id !== undefined && parsed.id !== null;
 
-    if (!hasMethod && typeof parsed.id === 'number' && this.pending.has(parsed.id)) {
-      const entry = this.pending.get(parsed.id)!;
+    if (!hasMethod && typeof parsed.id === 'number') {
+      const entry = this.pending.get(parsed.id);
+      const late = this.lateResponses.get(parsed.id);
+      if (!entry && !late) return;
       this.pending.delete(parsed.id);
-      this.clearPendingTimers(entry);
+      this.lateResponses.delete(parsed.id);
+      if (entry) this.clearPendingTimers(entry);
 
       if ('error' in parsed && parsed.error !== undefined && parsed.error !== null) {
         const errPayload: JsonRpcErrorPayload = isRecord(parsed.error)
@@ -704,12 +720,18 @@ export class AgyAcpTransport {
           : { code: -32000, message: String(parsed.error) };
         const mapped = mapJsonRpcError(errPayload);
         try {
-          entry.onSettled?.({ ok: false, error: mapped });
+          (entry?.onSettled ?? late)?.({ ok: false, error: mapped });
         } catch {}
-        entry.reject(mapped);
+        entry?.reject(mapped);
         return;
       }
 
+      if (!entry) {
+        try {
+          late?.({ ok: true, result: parsed.result });
+        } catch {}
+        return;
+      }
       if (entry.onSuccess) {
         try {
           entry.onSuccess(parsed.result);
@@ -839,6 +861,7 @@ export class AgyAcpTransport {
   }
 
   private rejectAllPending(error: ContractError): void {
+    this.lateResponses.clear();
     for (const [id, entry] of this.pending) {
       this.pending.delete(id);
       this.clearPendingTimers(entry);
