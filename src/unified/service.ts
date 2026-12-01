@@ -4,7 +4,7 @@ import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, read
 import type { AttachOptions, InputScopeValidator, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
 import { contractError, isProviderRejection, type ContractError } from './errors.js';
-import { recoveryReleaseConfirmed, responseLeaseKey, StoreError, UnifiedStore, type HistoryRefreshOptions } from './store.js';
+import { recoveryReleaseConfirmed, recoveryReleaseUnknown, responseLeaseKey, StoreError, UnifiedStore, type HistoryRefreshOptions, type HostedSubscriptionEpoch } from './store.js';
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import { sameRef } from './session-host/protocol.js';
 import type { HostedRuntimeEvent } from './runtime-observation-shadow.js';
@@ -14,7 +14,6 @@ export type Authorize = (identity: WriteContext['identity'], session: Session, a
 const sessionIdFor = (native: Session['native']): string => `session_${payloadDigest(native)}`;
 type AttachRequest = Parameters<UnifiedService['attachSession']>[0];
 const recoveryAttachRequired = 'recovery quarantine requires an explicit interactive attach';
-const recoveryReleaseUnknown = 'recovery verification failed; subscription release outcome unknown';
 type ResumeAttempt = { started: boolean; generation?: number };
 type RestoreOptions = { skipIdleColdRestore?: boolean; restartResumeCandidate?: boolean; canColdRestore?: () => boolean };
 const confirmsRelease = (receipt: Awaited<ReturnType<PlatformPort['control']>>): boolean =>
@@ -474,6 +473,8 @@ export class UnifiedCore implements UnifiedService {
     const openHostedLink = interactiveHosted && !(port.hostedInstanceId
       ? port.hostedInstanceId(ref) : port.hasActiveNativeSession?.(ref));
     const readGeneration = observed.connectionGeneration;
+    const validReadGeneration = readGeneration !== undefined && Number.isSafeInteger(readGeneration) && readGeneration >= 0
+      ? readGeneration : undefined;
     // A passive session can expose its first connection generation through the resume receipt.
     if (quarantine && !interactiveHosted && readGeneration !== undefined && (!Number.isSafeInteger(readGeneration) ||
       readGeneration < quarantine.generation || (readGeneration === quarantine.generation && !quarantine.releaseConfirmed))) {
@@ -485,6 +486,7 @@ export class UnifiedCore implements UnifiedService {
     let offset: HostedGenerationOffset | undefined;
     let adjustment: HostedGenerationOffset | undefined;
     let expectedInstanceId: string | undefined;
+    let reopenedActive = false;
     try {
       if (openHostedLink) {
         if (!port.attachHosted) return fail('temporarily_unavailable', 'hosted continuity unavailable');
@@ -494,14 +496,28 @@ export class UnifiedCore implements UnifiedService {
           port.setHostedGenerationOffset?.(ref, null);
           this.pendingHostedVerification.add(existing.sessionId);
         }
-        await port.attachHosted(ref, null);
+        const attachment = await port.attachHosted(ref, null);
+        // The host port hides native activity until the new lease's barrier is acknowledged.
+        reopenedActive = (attachment.snapshot?.state.data as HostedLiveSnapshot | undefined)?.session?.control.input === 'available';
         if (stillAuthorized && !await stillAuthorized()) return fail('unauthorized','attach authorization changed');
+      }
+      if (interactiveHosted && quarantine && (reopenedActive || port.hasActiveNativeSession?.(ref))) {
+        const liveRead = openHostedLink ? await port.read(ref) : observed;
+        if (payloadDigest(liveRead.session.native) !== payloadDigest(ref) || liveRead.session.project !== candidate.project ||
+            (stillAuthorized && !await stillAuthorized())) return fail('unauthorized', 'attach authorization changed');
+        this.store.quarantineRecovery(candidate.sessionId, recoveryReleaseUnknown, validReadGeneration ?? quarantine.generation);
+        const release = await port.control(ref, 'release', {
+          expectedControlGeneration: liveRead.session.control.generation,
+          expectedConnectionGeneration: liveRead.connectionGeneration ?? null, assertCurrent() {},
+        }).catch(() => null);
+        if (!release || !confirmsRelease(release)) return fail('outcome_unknown', 'quarantined subscription release could not be confirmed');
+        if (stillAuthorized && !await stillAuthorized()) return fail('unauthorized', 'attach authorization changed');
       }
       if (request.payload.mode === 'interactive' && (interactiveHosted || quarantine || provider !== 'claude' || observed.session.control.input !== 'available')) {
         if (existing) port.seedControlGeneration?.(ref,existing.control.generation);
-        if (quarantine) this.store.quarantineRecovery(candidate.sessionId,recoveryReleaseUnknown,readGeneration ?? quarantine.generation);
+        if (quarantine) this.store.quarantineRecovery(candidate.sessionId,recoveryReleaseUnknown,validReadGeneration ?? quarantine.generation);
         if (recoveryResume) {
-          if (readGeneration !== undefined && Number.isSafeInteger(readGeneration) && readGeneration >= 0) recoveryResume.generation = readGeneration;
+          if (validReadGeneration !== undefined) recoveryResume.generation = validReadGeneration;
           recoveryResume.started = true;
         }
         resumeAttempted = true;
@@ -524,8 +540,10 @@ export class UnifiedCore implements UnifiedService {
         observed = await port.read(ref);
         if (payloadDigest(observed.session.native) !== payloadDigest(ref) || observed.session.project !== candidate.project || (this.canDiscover && !this.canDiscover(observed.session)) || !this.authorize(request.context.identity,{...observed.session,sessionId:candidate.sessionId},'attachSession')) return fail('unauthorized','session metadata changed during resume');
         if (observed.connectionGeneration !== receipt.connectionGeneration || observed.session.control.input !== 'available') return fail('control_conflict','resume did not establish an interactive subscription');
+        const maxEpoch = existing && interactiveHosted ? this.store.maxHostedSubscriptionEpoch(existing.sessionId) : 0;
         if (existing && interactiveHosted && (openHostedLink ||
             resumedGeneration < this.store.connectionGeneration(existing.sessionId) ||
+            (maxEpoch > 0 && resumedGeneration <= maxEpoch) ||
             observed.session.control.generation <= existing.control.generation ||
             (quarantine && resumedGeneration <= quarantine.generation))) {
           adjustment = this.hostedOffset(existing, resumedGeneration, observed.session.control.generation, quarantine?.generation);
@@ -553,7 +571,9 @@ export class UnifiedCore implements UnifiedService {
         await this.commitHostedAttachment(this.store.getSession(candidate.sessionId), port, async () =>
           (!stillAuthorized || await stillAuthorized()) && this.authorize(request.context.identity, this.store.getSession(candidate.sessionId), 'attachSession'),
         expectedInstanceId ? { instanceId: expectedInstanceId } : undefined, offset !== undefined,
-        { offset: this.store.getHostedGenerationOffset(candidate.sessionId) });
+        { offset: this.store.getHostedGenerationOffset(candidate.sessionId),
+          recoveryGeneration: quarantine ? this.store.getRecoveryQuarantine(candidate.sessionId)?.generation ??
+            fail('control_conflict', 'hosted recovery quarantine changed') : undefined });
         const verified = this.store.getSession(candidate.sessionId);
         if (verified.control.input !== 'available' || !verified.control.owner) {
           await port.detachHosted?.(ref).catch(() => {});
@@ -569,6 +589,12 @@ export class UnifiedCore implements UnifiedService {
         this.onRecoveryReconciled?.(candidate.sessionId);
       }
       return result ?? fail('outcome_unknown', 'attach receipt missing');
+    } catch (error) {
+      if (interactiveHosted && quarantine && attached && this.store.recoveryQuarantined(candidate.sessionId)) {
+        this.store.quarantineRecovery(candidate.sessionId, recoveryReleaseUnknown,
+          Math.max(quarantine.generation, this.store.connectionGeneration(candidate.sessionId)));
+      }
+      throw error;
     } finally {
       // Startup recovery owns cleanup through its final authorization and snapshot checks.
       if (resumed && !attached && !recoveryResume) {
@@ -592,7 +618,7 @@ export class UnifiedCore implements UnifiedService {
           return fail('outcome_unknown','attach failed and subscription release could not be confirmed');
         }
       } else if (quarantine && resumeAttempted && !resumed && !attached && !recoveryResume) {
-        const generation = readGeneration ?? quarantine.generation;
+        const generation = validReadGeneration ?? quarantine.generation;
         if (cleanResumeRejection && quarantine.releaseConfirmed) {
           this.store.quarantineRecovery(candidate.sessionId,recoveryReleaseConfirmed,generation);
         } else if (!cleanResumeRejection) {
@@ -617,27 +643,42 @@ export class UnifiedCore implements UnifiedService {
   }
   private hostedOffset(current: Session, connection: number, control: number, quarantineGeneration = 0): HostedGenerationOffset {
     return {
-      connection: Math.max(0, Math.max(this.store.connectionGeneration(current.sessionId), quarantineGeneration) + 1 - connection),
+      connection: Math.max(0, Math.max(this.store.connectionGeneration(current.sessionId),
+        this.store.maxHostedSubscriptionEpoch(current.sessionId), quarantineGeneration) + 1 - connection),
       control: Math.max(0, current.control.generation + 1 - control),
     };
   }
   private async commitHostedAttachment(current: Session, port: PlatformPort, authorized: () => Promise<boolean>,
     expectedHost?: { instanceId?: string; releaseDir?: string; nativeActive?: boolean }, coldAttachment = false,
-    resumedAttachment?: { offset: HostedGenerationOffset | null }): Promise<boolean> {
+    resumedAttachment?: { offset: HostedGenerationOffset | null; recoveryGeneration?: number | undefined }): Promise<boolean> {
     const id = current.sessionId;
     this.pendingHostedVerification.add(id);
     this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
     try {
       if (!port.attachHosted || !port.commitAck) return fail('temporarily_unavailable', 'hosted continuity unavailable');
+      const recoveryGeneration = resumedAttachment?.recoveryGeneration;
       const valid = async () => !this.closed && await authorized() && !this.closed &&
-        !this.store.isDetached(id) && !this.store.recoveryQuarantined(id) &&
+        !this.store.isDetached(id) && this.store.getRecoveryQuarantine(id)?.generation === recoveryGeneration &&
         this.store.hasInteractiveIntent(id) && (!this.canDiscover || this.canDiscover(current));
       if (!await valid()) return fail('unauthorized', 'hosted restore authorization changed');
       const prior = this.store.getHostedCursor(id);
       const cursor = !resumedAttachment && prior && expectedHost?.instanceId === prior.instanceId ? prior : null;
-      const attachment = await port.attachHosted(current.native, cursor ? { instanceId: cursor.instanceId, seq: cursor.lastSeq } : null);
-      if (expectedHost && (attachment.instanceId !== expectedHost.instanceId || (expectedHost.releaseDir !== undefined && attachment.releaseDir !== expectedHost.releaseDir))) {
-        return fail('snapshot_required', 'host identity changed after probe');
+      let attachment = await port.attachHosted(current.native, cursor ? { instanceId: cursor.instanceId, seq: cursor.lastSeq } : null);
+      let negotiated: boolean;
+      let subId: string | undefined;
+      let existingEpoch: HostedSubscriptionEpoch | null;
+      for (let attempt = 0; ; attempt++) {
+        if (expectedHost && (attachment.instanceId !== expectedHost.instanceId || (expectedHost.releaseDir !== undefined && attachment.releaseDir !== expectedHost.releaseDir))) {
+          return fail('snapshot_required', 'host identity changed after probe');
+        }
+        negotiated = attachment.negotiatedCapabilities?.subscription_epoch === true;
+        subId = negotiated ? attachment.subscriptionId : undefined;
+        existingEpoch = subId === undefined ? null : this.store.findHostedSubscriptionEpoch(id, attachment.instanceId, subId);
+        if (existingEpoch && existingEpoch.state !== 'active') return fail('control_conflict', 'hosted subscription already closed');
+        if (!negotiated || attachment.mode !== 'replay' || existingEpoch) break;
+        if (attempt || !cursor) return fail('snapshot_required', 'hosted subscription changed during replay');
+        if (!await valid()) return fail('unauthorized', 'hosted restore authorization changed');
+        attachment = await port.attachHosted(current.native, null);
       }
       // A new host whose first native load failed can answer hello before it has any session snapshot.
       const snapshot = attachment.snapshot;
@@ -650,22 +691,70 @@ export class UnifiedCore implements UnifiedService {
       }
       const replacingHost = !!prior && prior.instanceId !== attachment.instanceId;
       const offset = resumedAttachment ? resumedAttachment.offset : replacingHost ? null : this.store.getHostedGenerationOffset(id);
-      let projection = hostedProjection(current, attachment, prior, offset);
-      const live = projection.snapshot;
       let newOffset = resumedAttachment?.offset ?? undefined;
-      if (expectedHost && !offset && prior?.instanceId !== attachment.instanceId &&
+      let subscription: { id: string; epoch: number } | undefined;
+      const raw = snapshot?.state.data as HostedLiveSnapshot | undefined;
+      if (negotiated && attachment.mode === 'snapshot') {
+        if ((raw?.subscriptionId ?? undefined) !== subId) return fail('snapshot_required', 'hosted subscription mismatch between attach and snapshot');
+        if (subId === undefined && raw?.session?.control.input === 'available') {
+          return fail('snapshot_required', 'interactive hosted snapshot missing subscription identity');
+        }
+      }
+      if (subId !== undefined) {
+        const generation = this.store.connectionGeneration(id);
+        const maxEpoch = this.store.maxHostedSubscriptionEpoch(id);
+        let epoch = existingEpoch?.epoch ?? generation;
+        if (attachment.mode === 'replay') {
+          if (epoch !== generation) return fail('snapshot_required', 'hosted replay epoch changed');
+        } else {
+          if (!raw?.session || typeof raw.connectionGeneration !== 'number' ||
+              !Number.isSafeInteger(raw.connectionGeneration) || raw.connectionGeneration < 0 ||
+              !Number.isSafeInteger(raw.controlGeneration) || raw.controlGeneration < 0 ||
+              !Number.isSafeInteger(raw.session.control.generation) || raw.session.control.generation < 0) {
+            return fail('snapshot_required', 'invalid hosted subscription snapshot generations');
+          }
+          if (existingEpoch) {
+            if (epoch < generation) return fail('control_conflict', 'hosted snapshot epoch regressed');
+            newOffset = { connection: epoch - raw.connectionGeneration, control: current.control.generation - raw.controlGeneration };
+            coldAttachment = false;
+          } else if (resumedAttachment) {
+            coldAttachment = true;
+          } else if (maxEpoch === 0 && !replacingHost && !offset &&
+              current.control.input === 'available' && raw.connectionGeneration === generation && generation > 0) {
+            epoch = raw.connectionGeneration;
+            if (raw.controlGeneration !== current.control.generation) {
+              newOffset = { connection: 0, control: current.control.generation - raw.controlGeneration };
+            }
+          } else {
+            epoch = Math.max(maxEpoch + 1, generation + 1, raw.connectionGeneration);
+            newOffset = { connection: epoch - raw.connectionGeneration, control: Math.max(0, current.control.generation + 1 - raw.controlGeneration) };
+            coldAttachment = true;
+          }
+          if (existingEpoch && newOffset && (newOffset.connection < 0 ||
+              (offset && (newOffset.connection !== offset.connection || newOffset.control > offset.control)))) {
+            return fail('control_conflict', 'hosted subscription translator regressed');
+          }
+        }
+        subscription = { id: subId, epoch };
+      }
+      let projection = hostedProjection(current, attachment, prior, newOffset ?? offset);
+      const live = projection.snapshot;
+      if (!subscription && expectedHost && !offset && prior?.instanceId !== attachment.instanceId &&
           live?.session && live.connectionGeneration !== null && port.setHostedGenerationOffset &&
           (live.connectionGeneration < this.store.connectionGeneration(id) ||
            ((replacingHost || current.control.input !== 'available') && live.session.control.input === 'available'))) {
         newOffset = this.hostedOffset(current, live.connectionGeneration, live.controlGeneration);
         projection = hostedProjection(current, attachment, prior, newOffset);
         coldAttachment = true;
-      } else if (live && port.setHostedGenerationOffset && live.connectionGeneration === this.store.connectionGeneration(id) &&
+      } else if (!subscription && live && port.setHostedGenerationOffset && live.connectionGeneration === this.store.connectionGeneration(id) &&
           live.controlGeneration !== current.control.generation) {
         // Keep old callback generations while translating a verified native control change on this connection.
         newOffset = { connection: offset?.connection ?? 0,
           control: (offset?.control ?? 0) + current.control.generation - live.controlGeneration };
         projection = hostedProjection(current, attachment, prior, newOffset);
+      }
+      if (recoveryGeneration !== undefined && (live?.session?.control.input !== 'available' || !live.session.control.owner)) {
+        return fail('control_conflict', 'hosted recovery snapshot is not interactive');
       }
       if (!await valid()) return fail('unauthorized', 'hosted restore authorization changed');
       const accepted: PlatformObservation[] = [];
@@ -680,9 +769,12 @@ export class UnifiedCore implements UnifiedService {
         ...projection, sessionId: id, expectedRevision: current.revision, controlGeneration: current.control.generation,
         instanceId: attachment.instanceId, barrierSeq: attachment.barrierSeq, releaseDir: attachment.releaseDir,
         ...(newOffset ? { generationOffset: newOffset } : {}),
-        coldAttachment,
+        coldAttachment, subscription, recoveryGeneration,
         receipts,
-        applyObservation: observation => this.applyObservationInTransaction(observation, accepted, true),
+        applyObservation: observation => {
+          if (subscription && coldAttachment && observation.type === 'interaction' && observation.responseEvidence) return;
+          this.applyObservationInTransaction(observation, accepted, true, recoveryGeneration !== undefined);
+        },
       });
       if (!restored.applied) return fail('stale_revision', 'hosted restore state changed');
       if (newOffset) port.setHostedGenerationOffset?.(current.native, newOffset);
@@ -699,9 +791,11 @@ export class UnifiedCore implements UnifiedService {
         }
         throw error;
       }
-      if (port.hostedInstanceId && port.hostedInstanceId(current.native) !== attachment.instanceId) {
+      if (recoveryGeneration !== undefined && !await valid()) return fail('unauthorized', 'hosted restore authorization changed');
+      if ((subscription || port.hostedInstanceId) && port.hostedInstanceId?.(current.native) !== attachment.instanceId) {
         return fail('temporarily_unavailable', 'hosted session disconnected during barrier acknowledgement');
       }
+      if (recoveryGeneration !== undefined) this.store.clearHostedRecoveryQuarantine(id, recoveryGeneration);
       this.pendingHostedVerification.delete(id);
       this.preResumeRecoveryFailures.delete(id);
       if (this.onHostedRuntimeEvent) this.publishHostedRuntimeEvent({
@@ -1124,6 +1218,7 @@ export class UnifiedCore implements UnifiedService {
         }
       }
       const receipt = await port.control(session.native,acquire ? 'acquire' : 'release',controlGuard);
+      const expectedInstanceId = port.hostedInstanceId?.(session.native) ?? activeInstance;
       let offset: HostedGenerationOffset | undefined;
       if (hosted && guarded() && receipt.status === 'submitted') {
         // The awaitable observation handler cannot reduce events while this dispatch owns the session tail.
@@ -1131,9 +1226,14 @@ export class UnifiedCore implements UnifiedService {
         if (payloadDigest(snapshot.session.native) !== payloadDigest(session.native) || snapshot.session.project !== session.project) {
           return this.store.markDeliveryUnknown(id);
         }
-        if (prepared && !this.store.hasHostedCursor(session.sessionId) && snapshot.connectionGeneration !== undefined) {
-          offset = this.hostedOffset(session, snapshot.connectionGeneration, snapshot.session.control.generation);
-          snapshot = offsetHostedSessionSnapshot(snapshot, offset);
+        const maxEpoch = this.store.maxHostedSubscriptionEpoch(session.sessionId);
+        if (acquire && snapshot.connectionGeneration !== undefined &&
+            ((prepared && !this.store.hasHostedCursor(session.sessionId)) ||
+             (maxEpoch > 0 && snapshot.connectionGeneration <= maxEpoch))) {
+          const adjustment = this.hostedOffset(session, snapshot.connectionGeneration, snapshot.session.control.generation);
+          const previous = this.store.getHostedGenerationOffset(session.sessionId);
+          offset = { connection: adjustment.connection + (previous?.connection ?? 0), control: adjustment.control + (previous?.control ?? 0) };
+          snapshot = offsetHostedSessionSnapshot(snapshot, adjustment);
         }
         observed.session = { type: 'session', ref: session.native, session: snapshot.session };
         if (snapshot.connectionGeneration !== undefined) observed.connection = {
@@ -1151,12 +1251,20 @@ export class UnifiedCore implements UnifiedService {
       if (offset) port.setHostedGenerationOffset?.(session.native, offset);
       this.syncedSettings.delete(session.sessionId);
       persisted = true;
-      if (hosted && acquire && (prepared || !activeInstance || cursor?.instanceId !== activeInstance)) {
+      if (hosted && acquire) {
         const context = this.store.getOutbox(id).context;
         await this.commitHostedAttachment(this.store.getSession(session.sessionId), port, async () =>
-          this.authorize(context.identity, this.store.getSession(session.sessionId), 'requestControl')).catch(() => {
+          this.authorize(context.identity, this.store.getSession(session.sessionId), 'requestControl'),
+        expectedInstanceId ? { instanceId: expectedInstanceId } : undefined, false,
+        { offset: this.store.getHostedGenerationOffset(session.sessionId) }).catch(() => {
           this.observationFailure = 'hosted control needs continuity verification';
         });
+        const verified = this.store.getSession(session.sessionId);
+        if (verified.control.input !== 'available' || !verified.control.owner) {
+          await port.detachHosted?.(session.native).catch(() => {});
+          this.fenceHostedSession(session.sessionId);
+          this.observationFailure = 'hosted control needs continuity verification';
+        }
       }
       if (observed.connection && connection !== guard.expectedConnectionGeneration) this.onAcceptedObservation?.(observed.connection);
       return op;
@@ -1276,11 +1384,11 @@ export class UnifiedCore implements UnifiedService {
     } else return false;
     return true;
   }
-  private applyObservationInTransaction(observation: PlatformObservation, accepted: PlatformObservation[], hosted = false): void {
+  private applyObservationInTransaction(observation: PlatformObservation, accepted: PlatformObservation[], hosted = false, authorizedRecovery = false): void {
     if (this.closed) return;
     const mapped = this.store.findSession(observation.ref);
     if (!mapped || this.store.isDetached(mapped.sessionId)) return fail('invalid_request', 'observation native session is not attached');
-    if (this.store.recoveryQuarantined(mapped.sessionId)) return;
+    if (!authorizedRecovery && this.store.recoveryQuarantined(mapped.sessionId)) return;
     if (observation.type !== 'connection') {
       const object = observation.type === 'session' ? observation.session : observation.type === 'turn' ? observation.turn : observation.type === 'message' ? observation.message : observation.type === 'interaction' ? observation.interaction : observation.event;
       if (object.sessionId !== observation.ref.nativeSessionId && object.sessionId !== mapped.sessionId) return fail('invalid_request','observation session mismatch');
@@ -1291,6 +1399,9 @@ export class UnifiedCore implements UnifiedService {
       if (hosted && observation.connectionGeneration < previous) return;
       if (!Number.isSafeInteger(observation.connectionGeneration) || observation.connectionGeneration < previous) return fail('control_conflict');
       if (observation.connectionGeneration > previous) {
+        if (hosted && this.store.getActiveHostedSubscriptionEpoch(mapped.sessionId)) {
+          return fail('snapshot_required', 'hosted subscription changed; snapshot required');
+        }
         this.store.setConnectionGeneration(mapped.sessionId,previous,observation.connectionGeneration);
         this.syncedSettings.delete(mapped.sessionId);
         accepted.push(observation);
@@ -1323,6 +1434,9 @@ export class UnifiedCore implements UnifiedService {
       if (evidence && (!prior || i.status !== 'resolved' || !i.nativeResult)) return fail('invalid_request','response evidence needs an existing resolved request');
       const connection = this.store.connectionGeneration(mapped.sessionId);
       if (!evidence && i.connectionGeneration > connection) {
+        if (hosted && this.store.getActiveHostedSubscriptionEpoch(mapped.sessionId)) {
+          return fail('snapshot_required', 'hosted subscription changed; snapshot required');
+        }
         this.store.setConnectionGeneration(mapped.sessionId,connection,i.connectionGeneration);
         accepted.push({type:'connection',ref:observation.ref,connectionGeneration:i.connectionGeneration});
       } else if (!evidence && i.connectionGeneration < connection) return fail('interaction_expired');

@@ -88,6 +88,13 @@ test('every Stage 3 side table blocks legacy rollback, force and upgrade until s
   await gate(0);
   await gate(0, ...rollback);
   using db = new DatabaseSync(core);
+  db.exec(`INSERT INTO sessions(id,value,revision,control_generation) VALUES ('epoch-session','{}',0,0);
+    INSERT INTO hosted_subscription_epochs VALUES ('epoch-session','instance','subscription',1,'active','2026-01-01');`);
+  await gate(2, ...rollback);
+  db.exec("UPDATE hosted_subscription_epochs SET state='closed'");
+  await gate(0, ...rollback);
+  // Use a permissive fixture to check the scanner on states the production schema rejects.
+  db.exec('DROP TABLE hosted_subscription_epochs');
   const host = join(hosts, 'host');
   mkdirSync(host);
   using journal = new DatabaseSync(join(host, 'journal.sqlite'));

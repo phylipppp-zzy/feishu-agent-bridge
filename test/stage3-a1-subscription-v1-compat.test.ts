@@ -7,6 +7,8 @@ import type { PlatformObservation, PlatformPort } from '../src/unified/adapter.j
 import { answerDigest, type Answer, type Interaction, type NativeSessionRef, type Session } from '../src/unified/contracts.js';
 import { contractError } from '../src/unified/errors.js';
 import { createHostedBridgePort, createHostedV1Translator } from '../src/unified/hosted-restore.js';
+import { UnifiedCore } from '../src/unified/service.js';
+import { UnifiedStore } from '../src/unified/store.js';
 import { SessionHostClient } from '../src/unified/session-host/client.js';
 import { AdapterSessionHostRunner, HostedPlatformPort, type HostedLiveSnapshot } from '../src/unified/session-host/hosted-port.js';
 import { SessionHostJournal } from '../src/unified/session-host/journal.js';
@@ -52,12 +54,12 @@ async function fixture(t: TestContext, oldHost: boolean, listen: boolean) {
     async resume() {
       active = true;
       control++;
-      emit({ type: 'session', ref, session }); // Codex can replay before returning the load acknowledgement.
+      emit({ type: 'session', ref, session: { ...session, control: { ...session.control, generation: control } } }); // Codex can replay before returning the load acknowledgement.
       replaySubscription = snapshot().subscriptionId;
       emit({ type: 'connection', ref, connectionGeneration: nativeGeneration });
       return ack;
     },
-    async read() { return { session, connectionGeneration: nativeGeneration, interactions: question ? [question] : [], messages: [] }; },
+    async read() { return { session: { ...session, control: { ...session.control, generation: control } }, connectionGeneration: nativeGeneration, interactions: question ? [question] : [], messages: [] }; },
     async respond(_ref, interaction, value, guard) {
       guard.assertCurrent();
       if (!active || question?.status !== 'awaiting_answer' || interaction.nativeRequestId !== question.nativeRequestId ||
@@ -71,9 +73,10 @@ async function fixture(t: TestContext, oldHost: boolean, listen: boolean) {
       assert.equal(action, 'release');
       guard.assertCurrent();
       assert.notEqual(question?.status, 'awaiting_answer');
+      question = undefined;
       active = false;
       control++;
-      return ack;
+      return { ...ack, nativeReference: 'unsubscribed' };
     },
   };
   class Runner extends AdapterSessionHostRunner {
@@ -183,6 +186,43 @@ for (const oldHost of [false, true]) {
     assert.equal((disconnected.snapshot!.state.data as HostedLiveSnapshot).subscriptionId, undefined);
   });
 }
+
+test('real UDS preserves the epoch across lease rotation and renews it after quarantine', async t => {
+  const f = await fixture(t, false, true);
+  await f.execute('resume');
+  f.ask();
+  const bridge = createHostedBridgePort(f.options);
+  const store = new UnifiedStore(join(f.options.stateDir, 'core.sqlite'));
+  const identity = { source: 'feishu', subject: 'owner' };
+  const sessionId = session.sessionId;
+  const core = new UnifiedCore(store, [bridge], () => true);
+  t.after(async () => { core.close(); await bridge.close?.(); store.close(); });
+  const context = { operationId: 'seed', idempotencyKey: 'seed', targetId: sessionId,
+    identity, expectedRevision: 0, controlGeneration: 0 };
+  store.attachSession(context, session, { mode: 'interactive' }, nativeGeneration);
+  const restore = () => core.restoreInteractiveWithOutcome(sessionId, identity, async () => true);
+  assert.equal(await restore(), 'restored');
+  const epoch = store.getActiveHostedSubscriptionEpoch(sessionId);
+  assert.equal(epoch?.subscriptionId, f.snapshot().subscriptionId);
+  assert.equal(epoch?.epoch, nativeGeneration);
+  await bridge.detachHosted!(ref);
+  assert.equal(await restore(), 'restored');
+  assert.deepEqual(store.getActiveHostedSubscriptionEpoch(sessionId), epoch);
+  const interaction = store.getInteraction(pending.interactionId);
+  await core.resolveInteraction({ context: { ...context, operationId: 'answer', idempotencyKey: 'answer',
+    expectedRevision: interaction.revision, controlGeneration: store.getSession(sessionId).control.generation },
+  interactionId: interaction.interactionId, expectedConnectionGeneration: nativeGeneration, toolInputDigest: null, answer });
+  assert.equal((await core.dispatch('answer')).status, 'accepted');
+  store.quarantineRecovery(sessionId, 'lost release');
+  assert.equal(store.findHostedSubscriptionEpoch(sessionId, epoch!.hostInstanceId, epoch!.subscriptionId)?.state, 'expired');
+  assert.equal(bridge.hasActiveNativeSession?.(ref), true);
+  await bridge.detachHosted!(ref);
+  assert.equal((await core.attachSession({ context: { ...context, operationId: 'recover', idempotencyKey: 'recover' },
+    payload: { ...ref, mode: 'interactive' } })).status, 'completed');
+  assert.equal(store.getActiveHostedSubscriptionEpoch(sessionId)?.epoch, nativeGeneration + 1);
+  assert.notEqual(store.getActiveHostedSubscriptionEpoch(sessionId)?.subscriptionId, epoch!.subscriptionId);
+  assert.equal(store.recoveryQuarantined(sessionId), false);
+});
 
 test('rejects malformed capability on the authenticated wire', async t => {
   const client = await (await fixture(t, false, true)).connect();

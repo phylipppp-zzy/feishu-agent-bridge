@@ -920,6 +920,7 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
       assert.deepEqual(f.offsets, [null]);
       return { status: 'submitted', nativeReference: native.nativeSessionId, connectionGeneration: 1 };
     });
+    t.mock.method(f.port, 'control', async () => ({ status: 'submitted', nativeReference: 'unsubscribed' }));
     const op = await core.attachSession({
       context: { operationId: 'recover-quarantine', idempotencyKey: 'recover-quarantine', targetId: id,
         expectedRevision: f.session.revision, controlGeneration: f.session.control.generation, identity },
@@ -1164,6 +1165,7 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.equal(store.connectionGeneration(id), 45);
     assert.equal(store.getSession(id).control.generation, 45);
 
+    t.mock.method(f.port, 'control', async () => ({ status: 'submitted', nativeReference: 'unsubscribed' }));
     store.quarantineRecovery(id, 'unknown release', 45);
     f.failAck(new Error('barrier acknowledgment lost'));
     await assert.rejects(core.attachSession(request('lost-barrier')), /barrier acknowledgment lost/);

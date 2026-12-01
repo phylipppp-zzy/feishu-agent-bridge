@@ -17,6 +17,7 @@ export class StoreError extends Error {
 const fail = (code: ErrorCode, message?: string): never => { throw new StoreError(contractError(code, message)); };
 const parse = <T>(value: unknown): T => JSON.parse(String(value)) as T;
 export const recoveryReleaseConfirmed = 'recovery verification failed; subscription released; reconciliation required';
+export const recoveryReleaseUnknown = 'recovery verification failed; subscription release outcome unknown';
 const STOPPED_QUEUE = 'queued input cancelled by stop';
 /** Responses have their own lease so the native input waiting for an answer cannot block it. */
 export const responseLeaseKey = (interactionId: string): string => `interaction:${interactionId}`;
@@ -24,6 +25,19 @@ export const encodeCursor = (sessionId: string, sequence: number): string => Buf
 export function decodeCursor(value: string, sessionId: string): number {
   try { const c: unknown = JSON.parse(Buffer.from(value, 'base64url').toString()); if (Array.isArray(c) && c.length === 2 && c[0] === sessionId && Number.isSafeInteger(c[1]) && c[1] >= 0 && encodeCursor(sessionId, c[1]) === value) return c[1]; } catch { /* invalid cursor */ }
   return fail('invalid_request', 'invalid cursor');
+}
+
+export interface HostedSubscriptionEpoch {
+  sessionId: string;
+  hostInstanceId: string;
+  subscriptionId: string;
+  epoch: number;
+  state: 'active' | 'closed' | 'retired' | 'expired';
+  updatedAt: string;
+}
+
+function validateHostedEpochKeys(...keys: string[]): void {
+  if (keys.some(key => typeof key !== 'string' || !key.trim())) return fail('invalid_request', 'invalid hosted subscription identity');
 }
 
 export interface HistoryRefreshOptions {
@@ -77,6 +91,18 @@ export class UnifiedStore {
       CREATE UNIQUE INDEX IF NOT EXISTS sessions_native_unique ON sessions(json_extract(value,'$.native.provider'),json_extract(value,'$.native.hostId'),json_extract(value,'$.native.serviceId'),json_extract(value,'$.native.nativeSessionId'));
       CREATE TABLE IF NOT EXISTS hosted_cursors (session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, last_seq INTEGER NOT NULL, release_dir TEXT, updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS hosted_generation_offsets (session_id TEXT PRIMARY KEY, connection_offset INTEGER NOT NULL, control_offset INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS hosted_subscription_epochs (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        host_instance_id TEXT NOT NULL,
+        subscription_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('active','closed','retired','expired')),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(session_id, host_instance_id, subscription_id),
+        UNIQUE(session_id, epoch)
+      );
+      CREATE INDEX IF NOT EXISTS idx_hosted_subscription_epochs_active
+        ON hosted_subscription_epochs(session_id, state, epoch);
       CREATE TABLE IF NOT EXISTS session_settings(session_id TEXT PRIMARY KEY REFERENCES sessions(id), value TEXT NOT NULL, revision INTEGER NOT NULL, operation_id TEXT NOT NULL REFERENCES operations(id));
       CREATE TABLE IF NOT EXISTS migration_receipts(migration_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS operation_turns(operation_id TEXT PRIMARY KEY REFERENCES operations(id), session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL, UNIQUE(session_id,turn_id));
@@ -205,6 +231,7 @@ export class UnifiedStore {
     if (session.status !== 'idle' && session.status !== 'read_only') return fail('busy');
     if (this.listTurns(session.sessionId).some(t => t.status === 'running' || t.status === 'queued') || this.snapshotInteractions(session.sessionId).some(i => i.status === 'awaiting_answer' || i.status === 'answer_pending_delivery') || this.pendingOutbox().some(id=>this.getOutbox(id).context.targetId === session.sessionId)) return fail('busy');
     const op = this.receipt(context,'detachSession',prior.digest,{}); this.run('INSERT INTO tracking_state(session_id,detached) VALUES(?,1) ON CONFLICT(session_id) DO UPDATE SET detached=1',session.sessionId);
+    this.closeHostedSubscriptionEpochsInTransaction(session.sessionId);
     const done: Operation = {...op,status:'completed',revision:1}; this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(done),op.operationId); this.run("UPDATE outbox SET state='done' WHERE operation_id=?",op.operationId); this.eventFor(session.sessionId,op.operationId,1,'session.detached',op.operationId,done); return done;
   }); }
   private snapshotInteractions(id: string): Interaction[] { return (this.db.prepare('SELECT value FROM interactions WHERE session_id=?').all(id) as Record<string,unknown>[]).map(r=>parse<Interaction>(r.value)); }
@@ -236,8 +263,17 @@ export class UnifiedStore {
     const done: Operation = {...op,status:'completed',revision:1,result:{kind:'session',sessionId:session.sessionId}}; this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(done),id); this.run("UPDATE outbox SET state='done' WHERE operation_id=?",id); this.eventFor(session.sessionId,id,1,'operation.completed',id,done); return done;
   }); }
   quarantineRecovery(id:string, reason:string, generation=this.connectionGeneration(id)):void {
-    this.run(`INSERT INTO recovery_quarantine(session_id,reason,connection_generation) VALUES(?,?,?)
-      ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,connection_generation=MAX(connection_generation,excluded.connection_generation)`,id,reason,generation);
+    if (!Number.isSafeInteger(generation) || generation < 0) return fail('invalid_request', 'invalid quarantine generation');
+    this.transaction(() => {
+      this.run(`INSERT INTO recovery_quarantine(session_id,reason,connection_generation) VALUES(?,?,?)
+        ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,connection_generation=MAX(connection_generation,excluded.connection_generation)`,id,reason,generation);
+      this.closeHostedSubscriptionEpochsInTransaction(id, 'expired');
+    });
+  }
+  clearHostedRecoveryQuarantine(id: string, generation: number): void {
+    const result = this.db.prepare('DELETE FROM recovery_quarantine WHERE session_id=? AND connection_generation=? AND reason=?')
+      .run(id, generation, recoveryReleaseUnknown);
+    if (result.changes !== 1) return fail('control_conflict', 'hosted recovery quarantine changed');
   }
   getRecoveryQuarantine(id:string):{generation:number;releaseConfirmed:boolean}|null {
     const row=this.row('SELECT reason,connection_generation FROM recovery_quarantine WHERE session_id=?',id);
@@ -268,6 +304,44 @@ export class UnifiedStore {
     this.run(`INSERT INTO hosted_generation_offsets VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET
       connection_offset=excluded.connection_offset,control_offset=excluded.control_offset`, sessionId, offset.connection, offset.control);
   }
+  private hostedSubscriptionEpoch(where: string, ...keys: string[]): HostedSubscriptionEpoch | null {
+    validateHostedEpochKeys(...keys);
+    const row = this.row(`SELECT session_id AS sessionId, host_instance_id AS hostInstanceId,
+      subscription_id AS subscriptionId, epoch, state, updated_at AS updatedAt
+      FROM hosted_subscription_epochs WHERE session_id=? AND ${where}`, ...keys) as unknown as HostedSubscriptionEpoch | undefined;
+    if (row && (!Number.isSafeInteger(row.epoch) || row.epoch < 1)) return fail('control_conflict', 'invalid persisted hosted epoch');
+    return row ?? null;
+  }
+  getActiveHostedSubscriptionEpoch(sessionId: string): HostedSubscriptionEpoch | null {
+    return this.hostedSubscriptionEpoch("state='active' ORDER BY epoch DESC LIMIT 1", sessionId);
+  }
+  findHostedSubscriptionEpoch(sessionId: string, hostInstanceId: string, subscriptionId: string): HostedSubscriptionEpoch | null {
+    return this.hostedSubscriptionEpoch('host_instance_id=? AND subscription_id=?', sessionId, hostInstanceId, subscriptionId);
+  }
+  maxHostedSubscriptionEpoch(sessionId: string): number {
+    validateHostedEpochKeys(sessionId);
+    const epoch = this.row('SELECT MAX(epoch) AS epoch FROM hosted_subscription_epochs WHERE session_id=?', sessionId)?.epoch;
+    if (epoch === null) return 0;
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 1) return fail('control_conflict', 'invalid persisted hosted epoch');
+    return epoch;
+  }
+  private closeHostedSubscriptionEpochsInTransaction(sessionId: string, state: 'closed' | 'retired' | 'expired' = 'closed'): void {
+    this.run("UPDATE hosted_subscription_epochs SET state=?,updated_at=? WHERE session_id=? AND state='active'",
+      state, new Date().toISOString(), sessionId);
+  }
+  private commitHostedSubscriptionEpochInTransaction(sessionId: string, hostInstanceId: string, subscriptionId: string, targetEpoch: number): void {
+    if (!Number.isSafeInteger(targetEpoch) || targetEpoch < 1) return fail('control_conflict', 'invalid hosted epoch');
+    const prior = this.findHostedSubscriptionEpoch(sessionId, hostInstanceId, subscriptionId);
+    if (prior) {
+      if (prior.state !== 'active') return fail('control_conflict', 'hosted subscription already closed');
+      if (prior.epoch !== targetEpoch) return fail('control_conflict', 'hosted subscription epoch changed');
+      return;
+    }
+    if (targetEpoch <= this.maxHostedSubscriptionEpoch(sessionId)) return fail('control_conflict', 'hosted epoch must advance');
+    this.closeHostedSubscriptionEpochsInTransaction(sessionId);
+    this.run("INSERT INTO hosted_subscription_epochs VALUES(?,?,?,?,'active',?)",
+      sessionId, hostInstanceId, subscriptionId, targetEpoch, new Date().toISOString());
+  }
   commitHostedObservation(sessionId: string, instanceId: string, seq: number, apply: () => void): boolean {
     return this.transaction(() => {
       const cursor = this.getHostedCursor(sessionId);
@@ -285,6 +359,8 @@ export class UnifiedStore {
     snapshot?: HostedLiveSnapshot | undefined; verifiedEvidence?: VerifiedHostedLiveEvidence; replayedEvents: PlatformObservation[];
     generationOffset?: HostedGenerationOffset;
     coldAttachment?: boolean;
+    subscription?: { id: string; epoch: number } | undefined;
+    recoveryGeneration?: number | undefined;
     inputReceipts?: ReadonlyArray<{ operationId: string; turnId: string }>;
     receipts?: ReadonlyArray<{ operationId: string; receipt: unknown }>;
     applyObservation: (observation: PlatformObservation) => void;
@@ -295,18 +371,26 @@ export class UnifiedStore {
       const generation = this.connectionGeneration(sessionId);
       const cursor = this.getHostedCursor(sessionId);
       if (current.revision !== params.expectedRevision || current.control.generation !== params.controlGeneration ||
-          !this.hasInteractiveIntent(sessionId) || this.isDetached(sessionId) || this.recoveryQuarantined(sessionId) ||
+          !this.hasInteractiveIntent(sessionId) || this.isDetached(sessionId) ||
+          this.getRecoveryQuarantine(sessionId)?.generation !== params.recoveryGeneration ||
           (cursor?.instanceId === params.instanceId && params.barrierSeq < cursor.lastSeq) ||
           (!snapshot && cursor?.instanceId !== params.instanceId)) {
         return { applied: false, activeTurnIds: [], completedTurnIds: [], pendingInteractionIds: [], connectionGeneration: generation };
       }
       if (snapshot) this.mergeHostedSnapshot(current, generation, snapshot, params.verifiedEvidence);
+      if (params.subscription) {
+        const { id, epoch } = params.subscription;
+        this.commitHostedSubscriptionEpochInTransaction(sessionId, params.instanceId, id, epoch);
+      } else this.closeHostedSubscriptionEpochsInTransaction(sessionId);
       for (const observation of params.replayedEvents) params.applyObservation(observation);
       for (const { operationId, turnId } of params.inputReceipts ?? []) {
         this.reconcileHostedReceipt(sessionId, operationId, { status: 'submitted', nativeReference: turnId }, snapshot);
       }
       for (const { operationId, receipt } of params.receipts ?? []) {
         this.reconcileHostedReceipt(sessionId, operationId, receipt, snapshot);
+      }
+      if (params.subscription && this.connectionGeneration(sessionId) !== params.subscription.epoch) {
+        return fail('control_conflict', 'hosted epoch does not match connection generation');
       }
       if (snapshot && params.coldAttachment) {
         for (const turn of this.listTurns(sessionId)) {
@@ -404,7 +488,10 @@ export class UnifiedStore {
           current.control.input !== (acquired ? 'available' : 'unavailable') ||
           current.control.owner !== (acquired ? current.native.serviceId : null)) return;
       if (acquired) this.run('INSERT OR IGNORE INTO interactive_intent(session_id) VALUES(?)', sessionId);
-      else this.run('DELETE FROM interactive_intent WHERE session_id=?', sessionId);
+      else {
+        this.run('DELETE FROM interactive_intent WHERE session_id=?', sessionId);
+        this.closeHostedSubscriptionEpochsInTransaction(sessionId);
+      }
       this.reconcileOperation(id, 'completed');
     }
   }
@@ -413,6 +500,7 @@ export class UnifiedStore {
     const native = snapshot.session;
     const nextGeneration = snapshot.connectionGeneration;
     if (!native || payloadDigest(native.native) !== payloadDigest(current.native) || native.project !== current.project ||
+        !Number.isSafeInteger(native.control.generation) || native.control.generation < 0 ||
         nextGeneration === null || !Number.isSafeInteger(nextGeneration) || nextGeneration < generation) return fail('control_conflict', 'hosted native connection changed');
     if (snapshot.interactions.some(row => row.sessionId !== current.native.nativeSessionId && row.sessionId !== sessionId)) {
       return fail('invalid_request', 'hosted snapshot session mismatch');
@@ -464,6 +552,7 @@ export class UnifiedStore {
   abandonHostedSession(sessionId: string): void {
     this.transaction(() => {
       this.clearHostedCursor(sessionId);
+      this.closeHostedSubscriptionEpochsInTransaction(sessionId);
       this.run('DELETE FROM hosted_generation_offsets WHERE session_id=?', sessionId);
     });
   }
@@ -472,6 +561,7 @@ export class UnifiedStore {
     const row = this.row(`SELECT MAX(value) AS value FROM (
       SELECT MAX(connection_generation) AS value FROM sessions
       UNION ALL SELECT MAX(connection_generation) FROM recovery_quarantine
+      UNION ALL SELECT MAX(epoch) FROM hosted_subscription_epochs
     )`);
     return Number(row?.value ?? 0);
   }
@@ -509,7 +599,7 @@ export class UnifiedStore {
       for (const native of observed.interactions) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM interactions WHERE id=?',value.interactionId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','interaction id belongs to another session'); if(!prior) { if(value.connectionGeneration !== this.connectionGeneration(mapped.sessionId)) { if(hostedOffset && native.status !== 'awaiting_answer') continue; return fail('interaction_expired'); } this.run('INSERT INTO interactions(id,session_id,value) VALUES(?,?,?)',value.interactionId,mapped.sessionId,JSON.stringify(value)); if(native.status === 'awaiting_answer') this.run('INSERT INTO native_interactions(id,value) VALUES(?,?)',value.interactionId,JSON.stringify(native)); this.eventFor(mapped.sessionId,value.interactionId,value.revision,'interaction.created',null,value); } }
     }
     if ((payload as {mode?:string}).mode === 'interactive') this.run('INSERT OR IGNORE INTO interactive_intent(session_id) VALUES(?)',mapped.sessionId);
-    if (recoverQuarantine) this.run('DELETE FROM recovery_quarantine WHERE session_id=?',mapped.sessionId);
+    if (recoverQuarantine && !deferReceipt) this.run('DELETE FROM recovery_quarantine WHERE session_id=?',mapped.sessionId);
     if (hostedOffset) this.setHostedGenerationOffset(mapped.sessionId, hostedOffset);
     if (deferReceipt) return null;
     const op: Operation = {operationId:context.operationId,idempotencyKey:context.idempotencyKey,targetId:context.targetId,action:'attachSession',payloadDigest:old.digest,status:'completed',revision:1,error:null,result:{kind:'session',sessionId:mapped.sessionId}};
@@ -641,6 +731,7 @@ export class UnifiedStore {
       this.setConnectionGenerationInTransaction(current.sessionId,out.connectionGeneration,connectionGeneration);
     }
     this.updateSessionInTransaction({...observed,revision:current.revision+1},current);
+    if (observed.control.input !== 'available') this.closeHostedSubscriptionEpochsInTransaction(current.sessionId);
     if (offset) this.setHostedGenerationOffset(current.sessionId, offset);
     return done;
   }); }
@@ -874,6 +965,7 @@ export class UnifiedStore {
     if (old.control.generation !== expectedControlGeneration) return fail('control_conflict');
     if (session.revision !== old.revision + 1 || session.control.generation < old.control.generation) return fail('invalid_request', 'invalid new session revision or generation');
     this.updateSessionInTransaction(session,old);
+    if (session.control.input !== 'available') this.closeHostedSubscriptionEpochsInTransaction(session.sessionId);
   }); }
   private updateSessionInTransaction(session: Session, old: Session, interactionsReconciled = false): void {
     if (session.archived === undefined && old.archived !== undefined) session = {...session, archived:old.archived};
