@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { HostedContinuityPort, PlatformObservation, PlatformPort } from './adapter.js';
-import { payloadDigest, type Interaction, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
+import { messageEvidenceDigest, payloadDigest, type Interaction, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
 import { contractError } from './errors.js';
 import { HostedPlatformPort, localHostedRead, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
 import { errno, HostError, sameRef, sessionKey, string } from './session-host/protocol.js';
@@ -10,6 +10,10 @@ import { inspectReadOnly, SessionHostJournal } from './session-host/journal.js';
 const tuple = (ref: NativeSessionRef) => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId] as const;
 
 export interface HostedGenerationOffset { connection: number; control: number }
+export interface VerifiedHostedLiveEvidence {
+  messages: ReadonlyMap<string, string>;
+  turns: ReadonlySet<string>;
+}
 const nativeControl = (session: Session, offset: HostedGenerationOffset): Session =>
   ({ ...session, control: { ...session.control, generation: session.control.generation + offset.control } });
 const nativeInteraction = (interaction: Interaction, connection: number): Interaction =>
@@ -204,6 +208,7 @@ export function hostedProjection(session: Session, attachment: HostedAttachment,
     if (!snapshot || snapshot.barrierSeq !== barrierSeq || !sameRef(snapshot.ref, expectedRef)) throw contractError('snapshot_required');
     live = snapshot.state.data as HostedLiveSnapshot | undefined;
     if (!live?.session || live.session.project !== session.project || payloadDigest(live.session.native) !== payloadDigest(session.native) ||
+        typeof live.session.sessionId !== 'string' || !live.session.sessionId.length ||
         live.session.control.serviceId !== session.control.serviceId ||
         !Array.isArray(live.turns) || !Array.isArray(live.messages) || !Array.isArray(live.interactions)) throw contractError('unauthorized', 'hosted snapshot scope changed');
   } else if (snapshot || !cursor || cursor.instanceId !== instanceId ||
@@ -211,16 +216,61 @@ export function hostedProjection(session: Session, attachment: HostedAttachment,
     throw contractError('snapshot_required');
   }
   let seq = attachment.mode === 'replay' ? cursor!.lastSeq : 0;
-  for (const event of snapshot?.events ?? attachment.replayedEvents) {
-    if (event.instanceId !== instanceId || event.seq > barrierSeq || event.seq <= seq ||
-        (attachment.mode === 'replay' && (event.seq !== seq + 1 || !('ref' in event) || !sameRef(event.ref, expectedRef)))) {
+  const events = snapshot?.events ?? attachment.replayedEvents;
+  const liveGen = live?.connectionGeneration != null && Number.isSafeInteger(live.connectionGeneration) ? live.connectionGeneration : null;
+  const connGens: Array<{ seq: number; gen: number }> = [];
+  for (const e of liveGen === null ? [] : events) {
+    const obs = e.observation as PlatformObservation | { type: 'session_bound' };
+    if (obs.type === 'connection' && Number.isSafeInteger(e.seq) && e.seq <= barrierSeq && Number.isSafeInteger(obs.connectionGeneration) &&
+        obs.connectionGeneration >= 0 && obs.connectionGeneration <= liveGen! && (!connGens.length || obs.connectionGeneration > connGens.at(-1)!.gen)) {
+      connGens.push({ seq: e.seq, gen: obs.connectionGeneration });
+    }
+  }
+  const firstConn = connGens[0];
+  let preConnGen = -1;
+  for (const e of firstConn ? events : []) {
+    if (e.seq >= firstConn!.seq) break;
+    const obs = e.observation as PlatformObservation | { type: 'session_bound' };
+    const g = (obs.type === 'message' || obs.type === 'turn') ? obs.connectionGeneration : undefined;
+    if (typeof g === 'number' && Number.isSafeInteger(g) && g >= 0 && g < firstConn!.gen) preConnGen = Math.max(preConnGen, g);
+  }
+  const liveMessages = new Map(live?.messages.map(message => [message.messageId, message]));
+  const messages = new Map<string, string>();
+  const turns = new Map<string, Turn>();
+  for (const event of events) {
+    if (event.instanceId !== instanceId || !Number.isSafeInteger(event.seq) || event.seq > barrierSeq || event.seq <= seq ||
+        ('ref' in event && !sameRef(event.ref, expectedRef)) ||
+        (attachment.mode === 'replay' && (event.seq !== seq + 1 || !('ref' in event)))) {
       throw contractError('snapshot_required', 'invalid hosted replay sequence');
     }
     seq = event.seq;
     const observation = event.observation as PlatformObservation | { type: 'session_bound' };
     if (observation.type === 'session_bound') continue;
     if (payloadDigest(observation.ref) !== payloadDigest(session.native)) throw contractError('unauthorized', 'hosted observation scope changed');
+    const generation = 'connectionGeneration' in observation ? observation.connectionGeneration : undefined;
+    const inRange = generation !== undefined && Number.isSafeInteger(generation) && generation >= 0 && liveGen !== null && generation <= liveGen;
     if (cursor?.instanceId === instanceId && seq <= cursor.lastSeq) continue;
+    // Snapshot pages have already passed the authenticated client's digest and lease checks.
+    // Compare the journal's native generation before applying any Core generation offset.
+    if (live && (observation.type === 'message' || observation.type === 'turn')) {
+      const value = observation.type === 'message' ? observation.message : observation.turn;
+      if (typeof value.sessionId !== 'string' || !value.sessionId.length ||
+          (value.sessionId !== session.sessionId && value.sessionId !== session.native.nativeSessionId &&
+           value.sessionId !== live.session!.sessionId)) {
+        throw contractError('unauthorized', 'hosted observation entity scope changed');
+      }
+      const ceil = connGens.find(c => c.seq > seq);
+      const floor = connGens.findLast(c => c.seq < seq);
+      const expectedGen = !ceil ? liveGen : floor ? floor.gen : preConnGen;
+      if (inRange && generation === expectedGen) {
+        if (observation.type === 'message') {
+          const { message } = observation;
+          const projected = liveMessages.get(message.messageId);
+          const digest = messageEvidenceDigest(message);
+          if (projected && messageEvidenceDigest(projected) === digest) messages.set(message.messageId, digest);
+        } else turns.set(observation.turn.turnId, observation.turn);
+      }
+    }
     // The snapshot already contains the final entity values. Keep native response
     // receipts and event-only evidence that the state projection cannot carry.
     if (!snapshot || observation.type === 'event' ||
@@ -232,7 +282,14 @@ export function hostedProjection(session: Session, attachment: HostedAttachment,
     interactions: live.interactions.map(interaction => nativeInteraction(interaction, offset.connection)),
     toolProgress: live.toolProgress.map(progress => ({ ...progress, connectionGeneration: progress.connectionGeneration + offset.connection })),
   };
-  return { snapshot: live, replayedEvents: observations };
+  const verifiedEvidence: VerifiedHostedLiveEvidence = {
+    messages,
+    turns: new Set(live?.turns.filter(turn => {
+      const recorded = turns.get(turn.turnId);
+      return recorded && recorded.status === turn.status;
+    }).map(turn => turn.turnId)),
+  };
+  return { snapshot: live, replayedEvents: observations, verifiedEvidence };
 }
 
 function invokeWithNativeGenerations(
