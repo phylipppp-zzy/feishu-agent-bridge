@@ -466,7 +466,7 @@ async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send(
     runtime, session, additional, nativeInteraction, emit, inputReceipts, journalReceipts, live, port, offsets,
     setInstance(value: string) { instanceId = value; },
     setDead(value: boolean) { dead = value; },
-    failAck(error: Error) { ackFailure = error; },
+    failAck(error?: Error) { ackFailure = error; },
     setBeforeCommit(callback: () => void) { mutateBeforeCommit = callback; },
     get acks() { return acks; }, get attaches() { return attachCalls; }, get detaches() { return detachCalls; },
     get closeOptions() { return closeOptions; },
@@ -708,6 +708,33 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
 
   });
 
+  for (const via of ['attach', 'refresh'] as const) {
+    test(`AGY ${via} reconciles stored live rows echoed beside the transcript`, async t => {
+      const f = await sessionFixture(t);
+      const { store } = f.runtime;
+      const session = store.getSession(f.session.sessionId);
+      const message = (turnId: string, role: 'user' | 'assistant', text: string, sequence: number): Message => ({
+        messageId: `${turnId}:${role}`, sessionId: ref.nativeSessionId, turnId, role, sequence,
+        source: 'agy', final: true, revision: 1, blocks: [{ type: 'text', text }],
+      });
+      const prompt = message('live-turn', 'user', 'prompt', 1);
+      const reply = message('live-turn', 'assistant', 'partial reply', 2);
+      for (const row of [prompt, reply]) store.putMessage({ ...row, sessionId: session.sessionId }, null);
+      const observed = { session: f.live.session!, turns: [], interactions: [],
+        messages: [message('step-1', 'user', 'prompt', 3), message('step-2', 'assistant', 'partial reply enriched', 4), prompt, reply] };
+      if (via === 'attach') {
+        store.attachSession({ operationId: 'history-attach', idempotencyKey: 'history-attach', targetId: session.sessionId,
+          expectedRevision: session.revision, controlGeneration: session.control.generation, identity },
+        { ...session, control: { ...session.control, generation: session.control.generation + 1 } },
+        { mode: 'interactive' }, 5, observed);
+      } else {
+        assert.equal(store.applyHistoryRefresh(session, 5, observed), true);
+      }
+      assert.deepEqual(store.snapshot(session.sessionId).value.messages.map(row => row.messageId), [prompt.messageId, reply.messageId]);
+      assert.deepEqual(store.findMessage(session.sessionId, reply.messageId)?.blocks, [{ type: 'text', text: 'partial reply enriched' }]);
+    });
+  }
+
   test('hosted read methods negotiate queries and keep legacy disk reads off the host', async t => {
     const f = await sessionFixture(t);
     const { port: local, runtime } = f;
@@ -779,9 +806,11 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
       return readLocal();
     });
     assert.deepEqual(store.getRecoveryQuarantine(id), { generation: 12, releaseConfirmed: false });
+    const supplied = await readLocal();
+    assert.equal(await core.refreshReadOnlySession(id, supplied), false);
     assert.equal(await core.refreshReadOnlySession(id), true);
     assert.equal(await core.hydrateSessionHistory(id), true);
-    assert.equal(readLocal.mock.callCount(), 2);
+    assert.equal(readLocal.mock.callCount(), 3);
     await channel.sync(destination);
     assert.equal(cards.filter(card => card.text.includes('new CLI reply during quarantine')).length, 1);
     assert.deepEqual((await core.readHistory(id, { limit: 10 })).items.map(row => row.messageId), ['quarantine-history']);
@@ -1032,6 +1061,79 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.equal(resume.mock.callCount(), 2);
   });
 
+  test('AGY half-open restore retries other candidates after session conflict and resets on success', async t => {
+    const f = await sessionFixture(t, undefined, false, true);
+    const { runtime } = f;
+    const ids = [f.session, ...f.additional].map(session => session.sessionId);
+    bindFixture(f);
+    f.additional.forEach((session, index) => bindFixture(f, session, `chat-${index + 2}`));
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    let phase: 'ipc' | 'auth' | 'half-open' = 'ipc';
+    const cold: string[] = [];
+    t.mock.method(runtime.core, 'restoreInteractiveWithOutcome', async (
+      ...[id, , , options]: Parameters<UnifiedCore['restoreInteractiveWithOutcome']>
+    ) => {
+      if (!options?.canColdRestore?.()) return 'deferred';
+      cold.push(id);
+      if (phase === 'ipc') {
+        if (cold.length === 1) throw contractError('unauthorized', 'client challenge verification failed');
+        throw contractError('unauthorized', 'attach authorization changed');
+      }
+      if (phase === 'auth') throw Object.assign(contractError('unauthorized', 'auth'), { providerRejection: true });
+      if (id === ids[0]) throw contractError('control_conflict', 'session is open in another terminal');
+      if (id === ids[1]) {
+        assert.equal(runtime['agyAuthProbeInFlight'], true);
+        assert.equal(runtime['agyAuthRetryAt'], now - 1);
+      }
+      if (id === ids[2]) {
+        assert.equal(runtime['agyAuthProbeInFlight'], false);
+        assert.equal(runtime['agyAuthRetryAt'], 0);
+      }
+      return 'restored';
+    });
+    await runtime.restoreBindings();
+    assert.deepEqual(cold, ids);
+    assert.equal(runtime['agyAuthRetryAt'], 0);
+    phase = 'auth';
+    cold.length = 0;
+    await runtime.restoreProviderAfterReconnect('agy');
+    assert.deepEqual(cold, ids.slice(0, 1));
+    assert.equal(runtime['agyAuthRetryAt'], now + 45_000);
+    phase = 'half-open';
+    cold.length = 0;
+    now += 45_001;
+    const result = await runtime.restoreProviderAfterReconnect('agy');
+    assert.deepEqual(cold, ids);
+    assert.deepEqual(result, { restored: ids.slice(1), failed: ids.slice(0, 1) });
+    assert.equal(runtime['agyAuthRetryAt'], 0);
+  });
+
+  test('hosted generation shift keeps resolved interaction identity and rejects shifted pending requests', async t => {
+    const f = await sessionFixture(t);
+    const { store } = f.runtime;
+    const original = f.nativeInteraction;
+    const id = f.session.sessionId;
+    const current = store.getSession(id);
+    const pending = { ...original, interactionId: 'pending-request', nativeRequestId: 'pending-native' };
+    store.insertInteraction({ ...pending, sessionId: id }, pending);
+    const resolved = store.recordNativeResult(original.interactionId, original.connectionGeneration, original.nativeRequestId,
+      { status: 'accepted', source: 'test', answer: null }, true);
+    const shifted = { ...resolved, sessionId: ref.nativeSessionId, connectionGeneration: 12, revision: resolved.revision + 1 };
+    const commit = (interactions: Interaction[]) => store.commitHostedRestore({
+      sessionId: id, instanceId: 'shifted-host', barrierSeq: 6, releaseDir,
+      expectedRevision: current.revision, controlGeneration: current.control.generation,
+      snapshot: { ...f.live, connectionGeneration: 12, interactions },
+      replayedEvents: [], applyObservation() {},
+    });
+    assert.throws(() => commit([shifted, { ...pending, connectionGeneration: 12 }]), /hosted request identity changed/);
+    assert.equal(store.connectionGeneration(id), 5);
+    assert.equal(store.getInteraction(pending.interactionId).status, 'awaiting_answer');
+    assert.throws(() => commit([{ ...shifted, toolInputDigest: 'different' }]), /hosted request identity changed/);
+    assert.equal(commit([shifted]).applied, true);
+    assert.deepEqual(store.getInteraction(original.interactionId), resolved);
+  });
+
   test('first takeover with an already linked replacement translates generations and fences a failed barrier', async t => {
     const f = await sessionFixture(t);
     const { store, core } = f.runtime;
@@ -1068,6 +1170,45 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.equal(store.hasOperation('lost-barrier'), false);
     assert.equal(core.isPendingHostedVerification(id), true);
     assert.equal(f.port.hostedInstanceId(), undefined);
+  });
+
+  test('first takeover preserves its parent intent and input after the hosted barrier ACK is lost', async t => {
+    const f = await sessionFixture(t, undefined, true);
+    const { store, core, channel } = f.runtime;
+    const id = f.session.sessionId;
+    finishFixtureWork(f);
+    f.live.session = { ...f.live.session!, status: 'idle' };
+    channel.importMigrationBinding('ack-loss-upgrade', { destination, sessionId: id, bindingId: 'readonly', owner: identity });
+    using db = new DatabaseSync(f.runtime.config.channelDb);
+    db.exec("CREATE TRIGGER fail_upgrade_input BEFORE INSERT ON channel_upgrade_pending_inputs BEGIN SELECT RAISE(ABORT,'fixture insert failed'); END");
+    await assert.rejects(channel.handle({ eventId: 'atomicity', destination, identity },
+      { action: 'input', mode: 'new', text: 'transaction probe' }), /fixture insert failed/);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM channel_pending').get()?.n, 0);
+    db.exec('DROP TRIGGER fail_upgrade_input');
+    f.failAck(Object.assign(new Error('barrier ACK lost'), { code: 'temporarily_unavailable' }));
+    const submit = t.mock.method(core, 'submitInput');
+    const result = await channel.handle({ eventId: 'ack-loss', destination, identity }, { action: 'input', mode: 'new', text: 'keep this input' });
+    assert.deepEqual(result, { status: 'unknown', reason: 'temporarily_unavailable' });
+    const readPending = () => db.prepare('SELECT p.operation_id, p.state, i.text FROM channel_pending p JOIN channel_upgrade_pending_inputs i USING (operation_id)').get();
+    const row = readPending();
+    assert.ok(row);
+    const parent = String(row.operation_id);
+    assert.equal(row.state, 'pending');
+    assert.equal(row.text, 'keep this input');
+    assert.equal(store.hasOperation(parent), false);
+    assert.equal(channel.accessMode(destination), 'read_only');
+    assert.equal(submit.mock.callCount(), 0);
+    await channel.advanceCompleted();
+    assert.equal(readPending()?.state, 'pending');
+    f.failAck();
+    await channel.advanceCompleted();
+    await channel.advanceCompleted();
+    assert.equal(store.getOperation(parent).status, 'completed');
+    assert.equal(store.getOperation(`${parent}:auto-input`).action, 'submitInput');
+    assert.equal(channel.accessMode(destination), 'interactive');
+    assert.equal(submit.mock.callCount(), 1);
+    assert.deepEqual(submit.mock.calls[0]!.arguments[0].blocks, [{ type: 'text', text: 'keep this input' }]);
+    assert.equal(readPending(), undefined);
   });
 
   test('upgrade input survives a transient submit failure and is registered once on sync retry', async t => {
@@ -1133,25 +1274,33 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     const { store, core } = f.runtime;
     const id = f.session.sessionId;
     await core.restoreInteractive(id, identity, async () => true);
-    for (const [code, status] of [['stale_revision', 'failed'], ['temporarily_unavailable', 'unknown'], ['outcome_unknown', 'unknown']] as const) {
+    for (const [code, status, providerRejected] of [
+      ['stale_revision', 'failed', false], ['temporarily_unavailable', 'unknown', false],
+      ['outcome_unknown', 'unknown', false], ['control_conflict', 'unknown', false], ['control_conflict', 'failed', true],
+    ] as const) {
       const current = store.getSession(id);
-      const turnId = `turn-${code}`;
+      const operationId = `${code}:${providerRejected}`;
+      const turnId = `turn-${operationId}`;
       store.putTurn({ ...store.listTurns(id)[0]!, turnId, status: 'running' });
       t.mock.method(f.port, 'interrupt', async (_ref: NativeSessionRef, _turn: string, guard: DispatchGuard) => {
         guard.assertCurrent();
-        throw contractError(code, 'turn is no longer running');
+        const rejection = contractError(code, providerRejected ? 'provider rejected cancellation' : undefined);
+        throw providerRejected ? Object.assign(rejection, { providerRejection: true }) : rejection;
       });
-      const operation = await core.interruptTurn({ context: { operationId: code, idempotencyKey: code, targetId: id,
+      const operation = await core.interruptTurn({ context: { operationId, idempotencyKey: operationId, targetId: id,
         expectedRevision: current.revision, controlGeneration: current.control.generation, identity }, payload: { turnId } });
       const result = await core.dispatch(operation.operationId);
       assert.equal(result.status, status);
       assert.equal(result.error?.code, status === 'failed' ? code : 'outcome_unknown');
-      store.putTurn({ ...store.listTurns(id).find(turn => turn.turnId === turnId)!, status: 'completed' });
+      store.putTurn({ ...store.listTurns(id).find(turn => turn.turnId === turnId)!, status: 'interrupted' });
+      if (status === 'unknown') assert.equal(store.getOperation(operationId).status, 'completed');
     }
   });
 
-  for (const shortTimeout of [false, true]) {
-    test(`ACP session/load ${shortTimeout ? 'closes a late worker before retry' : 'uses a 120s deadline and coalesces concurrent calls'}`, async t => {
+  for (const mode of ['coalesced', 'late-close', 'load-wedged', 'close-rejected', 'close-wedged'] as const) {
+    test(`ACP session/load cleanup (${mode})`, async t => {
+      const shortTimeout = mode !== 'coalesced';
+      const resetsTransport = mode !== 'coalesced' && mode !== 'late-close';
       const dir = mkdtempSync(join(tmpdir(), 'hr-agy-load-'));
       const bin = join(dir, 'agy.mjs');
       const log = join(dir, 'rpc.log');
@@ -1159,6 +1308,7 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
         import { createInterface } from 'node:readline';
         import { appendFileSync, createReadStream, writeSync } from 'node:fs';
         let loadId;
+        let lateLoad = false;
         const reply = (id, result) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
         createInterface({ input: createReadStream(undefined, { fd: 0, autoClose: false }), crlfDelay: Infinity }).on('line', line => {
           const { id, method } = JSON.parse(line);
@@ -1167,13 +1317,16 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
           else if (method === 'session/new') reply(id, { sessionId: ${JSON.stringify(ref.nativeSessionId)} });
           else if (method === 'session/load') loadId = id;
           else if (method === 'fixture/release') {
+            lateLoad = true;
             reply(loadId, { sessionId: ${JSON.stringify(ref.nativeSessionId)} });
             reply(id, {});
-          } else reply(id, {});
+          } else if (method === 'session/close' && lateLoad && ${JSON.stringify(mode)} === 'close-rejected') {
+            writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32602, message: 'close rejected' } }) + '\\n');
+          } else if (!(method === 'session/close' && lateLoad && ${JSON.stringify(mode)} === 'close-wedged')) reply(id, {});
         });`, { mode: 0o700 });
-      const transport = new AgyAcpTransport({ agyBin: bin });
+      const transport = new AgyAcpTransport({ agyBin: bin, closeTimeoutMs: 100 });
       const adapter = new AgyAdapter(transport, new AgyCatalog({ brainDir: dir }), ref.hostId, ref.serviceId,
-        undefined, { disableIdleSweep: true, externalHolderDetector: () => null, ...(shortTimeout ? { loadSessionTimeoutMs: 250 } : {}) });
+        undefined, { disableIdleSweep: true, externalHolderDetector: () => null, ...(shortTimeout ? { loadSessionTimeoutMs: 250, ...(resetsTransport ? { abandonedLoadCleanupMs: 400 } : {}) } : {}) });
       t.after(async () => {
         try { await adapter.close(); }
         finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1199,10 +1352,20 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
         await Promise.all([first, second].map(load => assert.rejects(load, { code: 'outcome_unknown', message: /request timed out/ })));
         assert.deepEqual(deadlines, [250]);
         await assert.rejects(adapter.resume(ref), { code: 'outcome_unknown', message: /awaiting cleanup/ });
-        await transport.request('fixture/release');
-        await until(() => rpcCount('session/close') === 2, 'orphaned worker close');
-        // Flush the close acknowledgement before issuing another load.
-        await transport.request('fixture/checkpoint');
+        const generation = transport.connectionGeneration;
+        if (mode !== 'load-wedged') {
+          await transport.request('fixture/release');
+          await until(() => rpcCount('session/close') === 2, 'orphaned worker close');
+        }
+        if (resetsTransport) {
+          await until(() => !transport.connected, 'bounded abandoned-load cleanup');
+          await transport.close();
+          await transport.connect();
+          assert.ok(transport.connectionGeneration > generation);
+        } else {
+          // Flush the close acknowledgement before issuing another load.
+          await transport.request('fixture/checkpoint');
+        }
         assert.equal(adapter.hasActiveNativeSession(ref), false);
         const retry = adapter.resume(ref);
         await until(() => rpcCount('session/load') === 2, 'retry after a confirmed close');

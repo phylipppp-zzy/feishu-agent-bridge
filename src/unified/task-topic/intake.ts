@@ -139,7 +139,7 @@ export function resolveTargetForIntake(
       const mounted = firstMountedTargets(db,binding.task_id);
       if (mounted.length === 1) return mounted[0]!;
     }
-    if (a.action === 'panel' || a.action === 'help' || a.action === 'legacy_stop') {
+    if (a.action === 'panel' || a.action === 'help' || a.action === 'legacy_stop' || a.action === 'bridge_command_notice') {
       return {
         task_id: binding.task_id,
         target_id: '',

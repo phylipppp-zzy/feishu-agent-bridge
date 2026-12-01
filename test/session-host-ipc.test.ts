@@ -7,9 +7,13 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { collectSnapshot, SessionHostClient, type ClientOptions, type HostEvent } from '../src/unified/session-host/client.js';
+import type { PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
+import type { NativeSessionRef, SessionSnapshot } from '../src/unified/contracts.js';
+import { contractError } from '../src/unified/errors.js';
+import { AdapterSessionHostRunner, HostedPlatformPort } from '../src/unified/session-host/hosted-port.js';
 import { SessionHostJournal } from '../src/unified/session-host/journal.js';
 import {
-  chunkPayload, commandDigest, currentUid, handshakeMac, HostError, joinChunks, json, MAX_FRAME_BYTES, nonce, object,
+  chunkPayload, commandDigest, currentUid, handshakeMac, HostError, joinChunks, json, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, nonce, object,
   privateDirectory, rpcRequest, RpcWire, runtimePaths, sessionKey, sha256, writePrivateAtomic,
   type Fields, type HostRef, type RpcMessage,
 } from '../src/unified/session-host/protocol.js';
@@ -36,7 +40,10 @@ async function fixture(
   overrides: Partial<Pick<SessionHostServerOptions, 'maxRingEntries' | 'maxRingBytes' | 'snapshotPageBytes' | 'heartbeatMs'>> = {},
   runner?: SessionHostRunner,
   listen = true,
+  fixtureRef: HostRef = ref,
 ) {
+  const ref = fixtureRef;
+  const key = sessionKey(ref);
   const dir = mkdtempSync(join(tmpdir(), 'fshi-'));
   const runtimeDir = join(dir, 'run');
   const paths = runtimePaths(runtimeDir, key);
@@ -542,6 +549,107 @@ test('v1 read-only queries validate the lease and never journal or extend idle w
     assert.equal(db.prepare('PRAGMA data_version').get()?.data_version, dataVersion);
   } finally { db.close(); }
 });
+
+for (const listen of [false, true]) {
+  test(`hosted AGY query through the adapter runner (${listen ? 'Unix socket' : 'in-process RPC'})`, async t => {
+    const native: NativeSessionRef = { provider: 'agy', hostId: 'test-host', serviceId: 'test-service', nativeSessionId: 'query' };
+    const hostRef: HostRef = [native.provider, native.hostId, native.serviceId, native.nativeSessionId];
+    const hostKey = sessionKey(hostRef);
+    let observe!: (observation: PlatformObservation) => void;
+    const session: SessionSnapshot['session'] = {
+      native, sessionId: native.nativeSessionId, project: '/work', title: 'Disk transcript', status: 'read_only', revision: 1,
+      control: { serviceId: native.serviceId, owner: null, generation: 0, input: 'unavailable', operationId: null, reason: null },
+      capabilities: Object.fromEntries(['view', 'send', 'queue', 'steer', 'answer', 'approve', 'interrupt', 'handoff', 'files', 'config']
+        .map(name => [name, name === 'view' ? { status: 'available' } : { status: 'unsupported', reason: 'read-only' }])) as SessionSnapshot['session']['capabilities'],
+    };
+    const snapshot = { session, turns: [], messages: [], interactions: [] };
+    let oversized = false;
+    let rejectModels = false;
+    const adapter = {
+      provider: 'agy',
+      onObservation(listener) { observe = listener; return () => {}; },
+      async read() {
+        observe({ type: 'session', ref: native, session });
+        return oversized ? { ...snapshot, session: { ...session, title: 'x'.repeat(MAX_PAYLOAD_BYTES - 64 * 1024) } } : snapshot;
+      },
+      async listModels() {
+        observe({ type: 'connection', ref: native, connectionGeneration: 19 });
+        if (rejectModels) throw contractError('unsupported', 'models unavailable');
+        return [{ id: 'agy-model', label: 'AGY model' }];
+      },
+    } satisfies Partial<PlatformPort> as unknown as PlatformPort;
+    const connects = t.mock.fn(async () => {});
+    class QueryRunner extends AdapterSessionHostRunner {
+      protected override connectProvider = connects;
+      protected inspect() { return {}; }
+      override refreshState(): void { super.refreshState(); }
+    }
+    const runner = new QueryRunner(adapter, native);
+    const refreshes = t.mock.method(runner, 'refreshState');
+    const { dir, runtimeDir, server, journal, registry, secret, connect } = await fixture(t, {}, runner, listen, hostRef);
+    registry.reserveKeyForRef(hostRef);
+    registry.upsertInstance(hostKey, { instanceId, provider: native.provider, hostId: native.hostId, serviceId: native.serviceId,
+      sessionId: native.nativeSessionId, keyId: sha256(Buffer.from(secret, 'hex')), releaseDir: dir, unit: null, pid: process.pid,
+      bootId: 'fixture', startTicks: '1', protocolVersion: 1, startedAt: new Date().toISOString() }, 'ready');
+    const port = new HostedPlatformPort({ hostId: native.hostId, serviceId: native.serviceId,
+      bridgeEpoch: 1, local: { ...adapter, read() { throw new Error('unexpected bridge-side read'); },
+        listModels() { throw new Error('unexpected bridge-side model query'); } }, stateDir: dir, runtimeDir, releaseDir: dir });
+
+    let client: SessionHostClient;
+    if (listen) {
+      client = await connect();
+      await client.attach();
+    } else {
+      // Substitute the socket only. The real server authenticates and dispatches every RPC.
+      runner.start(server['context']);
+      const peer = inProcessPeer(t, server);
+      const request = async (method: string, params: Fields) => {
+        const id = peer.send(method, params);
+        await server['serial'];
+        const reply = peer.replies.get(id);
+        assert.ok(reply && !('method' in reply));
+        if ('error' in reply) throw new HostError(reply.error.code, reply.error.message);
+        return reply.result;
+      };
+      const handshake = { versions: [1], key: hostKey, clientNonce: nonce(), clientId: 'bridge-query', bridgeEpoch: 1 };
+      const greeting = object(await request('hello', handshake));
+      const params = { ...handshake, instanceId, hostNonce: String(greeting.hostNonce) };
+      const attachment = object(await request('attach', { ...params, lastSeq: null, expectedRef: hostRef,
+        clientMac: handshakeMac(Buffer.from(secret, 'hex'), 'client', params) }));
+      client = Object.assign(Object.create(SessionHostClient.prototype),
+        { request, greeting, attachment, currentRef: hostRef }) as SessionHostClient;
+    }
+    const scope = client['attached']();
+    port['links'].set(hostKey, { client, ref: hostRef, pending: [], draining: false, waitingForCommit: false,
+      closing: false, nativeActive: false, attachment: { ...scope, instanceId, releaseDir: dir, replayedEvents: [] } });
+    assert.equal(client.hello.version, 1);
+    assert.equal(client.supportsQuery, true);
+
+    using db = new DatabaseSync(journal.path, { readOnly: true });
+    const idleSince = server['lastWork'];
+    const sequence = server['seq'];
+    const state = server['state'];
+    const refreshCount = refreshes.mock.callCount();
+    const dataVersion = db.prepare('PRAGMA data_version').get()?.data_version;
+    assert.deepEqual(await port.read(native), snapshot);
+    assert.deepEqual(await port.listModels(native), [{ id: 'agy-model', label: 'AGY model' }]);
+    rejectModels = true;
+    await assert.rejects(port.listModels(native), { code: 'unsupported', message: 'models unavailable', providerRejection: true });
+    await assert.rejects(client['request']('query', { ...scope, ref: hostRef, kind: 'read', args: {}, attachment: null }),
+      hasCode('invalid_request'));
+    oversized = true;
+    await assert.rejects(port.read(native), { code: 'invalid_request', message: 'provider query result too large' });
+    server['controlGeneration']++;
+    await assert.rejects(port.read(native), { code: 'control_conflict' });
+    assert.equal(connects.mock.callCount(), 0);
+    assert.equal(refreshes.mock.callCount(), refreshCount);
+    assert.equal(server['lastWork'], idleSince);
+    assert.equal(server['seq'], sequence);
+    assert.equal(server['state'], state);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+    assert.equal(db.prepare('PRAGMA data_version').get()?.data_version, dataVersion);
+  });
+}
 
 test('shutdown and retired-release GC wait for turns, interactions, residuals, wakeups, subagents, and terminal ack', async t => {
   const { connect, server, journal } = await fixture(t);

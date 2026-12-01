@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, readHostedLocal, type HostedGenerationOffset } from './hosted-restore.js';
 import type { AttachOptions, InputScopeValidator, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
-import { contractError, type ContractError } from './errors.js';
+import { contractError, isProviderRejection, type ContractError } from './errors.js';
 import { recoveryReleaseConfirmed, responseLeaseKey, StoreError, UnifiedStore } from './store.js';
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import { sameRef } from './session-host/protocol.js';
@@ -385,13 +385,14 @@ export class UnifiedCore implements UnifiedService {
       if (this.store.isDetached(id) || (quarantine && !readonly)) return false;
       const generation = this.store.connectionGeneration(id);
       const port = this.port(current);
-      const readLocal = readonly && quarantine && isHostedContinuity(port);
+      const readLocal = readonly && !!quarantine && isHostedContinuity(port);
+      if (current.native.provider === 'agy' && quarantine && !quarantine.releaseConfirmed && (supplied || !readLocal)) return false;
       const observed = readLocal ? await readHostedLocal(port, current.native) : supplied ?? await port.read(current.native);
       if (payloadDigest(observed.session.native)!==payloadDigest(current.native) || observed.session.project!==current.project) return fail('invalid_request','provider returned wrong native session or project');
       if (!readLocal && observed.connectionGeneration !== undefined && (observed.connectionGeneration < generation || current.control.input === 'available' && observed.connectionGeneration !== generation)) return fail('control_conflict','stale connection generation');
       if ((observed.turns ?? []).some(t=>t.sessionId!==current!.native.nativeSessionId)) return fail('invalid_request','snapshot turn namespace mismatch');
       if (this.closed) return false;
-      const committed = this.store.applyHistoryRefresh(current,generation,observed);
+      const committed = this.store.applyHistoryRefresh(current,generation,observed,{ localDiskRead: readLocal });
       if(committed && this.observationFailure==='read-only refresh failed') this.observationFailure=null;
       return committed;
     } catch (error) {
@@ -1025,9 +1026,9 @@ export class UnifiedCore implements UnifiedService {
         if (out.kind === 'interruptTurn' && this.store.getOutbox(id).state !== 'in_flight') return this.store.getOperation(id);
         if (out.kind === 'interruptTurn') {
           const rejected = responsePrewriteError(error);
-          if (rejected && ['stale_revision', 'unsupported', 'invalid_request', 'busy', 'control_conflict'].includes(rejected.code)) {
-            return failBatch(rejected);
-          }
+          if (isProviderRejection(error)) return failBatch(contractError(error.code, error.message));
+          if (rejected && (['stale_revision', 'unsupported', 'invalid_request', 'busy'].includes(rejected.code) ||
+              (!guarded && rejected.code === 'control_conflict'))) return failBatch(rejected);
         }
         if (!guarded && (out.kind === 'requestControl' || out.kind === 'releaseControl')) {
           const rejected = responsePrewriteError(error);
@@ -1090,8 +1091,6 @@ export class UnifiedCore implements UnifiedService {
       }
       const receipt = await port.control(session.native,acquire ? 'acquire' : 'release',controlGuard);
       let offset: HostedGenerationOffset | undefined;
-    let adjustment: HostedGenerationOffset | undefined;
-    let expectedInstanceId: string | undefined;
       if (hosted && guarded() && receipt.status === 'submitted') {
         // The awaitable observation handler cannot reduce events while this dispatch owns the session tail.
         let snapshot = await port.read(session.native);
