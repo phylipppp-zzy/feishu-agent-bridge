@@ -44,7 +44,7 @@ type ChannelAccess = {
   checkBinding(destination: string, sessionId: string, scope: string): Promise<void>;
   deliver(destination: string, card: ChannelCard, id: string, guard?: Guard): Promise<string | void>;
   stamp(destination: string, card: ChannelCard): ChannelCard;
-  bindingChanged?(destination: string): void;
+  bindingChanged?(destination: string, sessionId: string, snapshotCursor?: string, priorScope?: string): void;
   handle(envelope: TrustedEnvelope, action: ChannelAction): Promise<unknown>;
 };
 
@@ -152,7 +152,6 @@ export class FeishuSessionBinding {
         access_mode=excluded.access_mode
     `).run(destination,sessionId,randomUUID(),e.identity.source,e.identity.subject,mode);
     this.db.prepare('DELETE FROM channel_cursors WHERE destination=?').run(destination);
-    this.channel.bindingChanged?.(destination);
   }
 
   async bindReadOnly(e: TrustedEnvelope, sessionId: string, scope: string, reply: Reply): Promise<unknown> {
@@ -171,6 +170,7 @@ export class FeishuSessionBinding {
     await this.checkOwner(e,destination,existing);
     await guard();
 
+    const snapshotCursor = !this.service.eventWatermark && typeof this.service.getSnapshot === 'function' ? (await this.service.getSnapshot(sessionId)).cursor : undefined;
     let autoExistingInteractive = false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -185,6 +185,7 @@ export class FeishuSessionBinding {
       if (autoExistingInteractive) this.db.prepare('DELETE FROM channel_auto_baselines WHERE event_id=?').run(e.eventId);
       else this.db.prepare('UPDATE channel_auto_baselines SET destination=?,binding_scope=? WHERE event_id=? AND session_id=? AND destination IS NULL')
         .run(destination,this.channel.scope(destination),e.eventId,sessionId);
+      if (!existing || existing.session_id !== sessionId || auto && !autoExistingInteractive) this.channel.bindingChanged?.(destination, sessionId, snapshotCursor);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -612,6 +613,7 @@ export class FeishuSessionBinding {
     }
 
     const replace = !existing || existing.session_id !== sessionId;
+    const snapshotCursor = !this.service.eventWatermark && typeof this.service.getSnapshot === 'function' ? (await this.service.getSnapshot(sessionId)).cursor : undefined;
     const initialCursor = draft?.initial_prompt ? await this.initialEmptyCursor(sessionId) : undefined;
     let finalScope: string;
     const adoptedUpgradeIds: string[] = [];
@@ -621,11 +623,12 @@ export class FeishuSessionBinding {
       if (replace) {
         if (this.port.isTopicDestination?.(destination)) this.port.reassignTopic?.(destination,sessionId);
         this.setBinding(destination,sessionId,original,mode);
+        this.channel.bindingChanged?.(destination, sessionId, snapshotCursor);
       }
       else if (existing.access_mode !== mode) {
         this.db.prepare('UPDATE channel_bindings SET access_mode=?,binding_id=?,revision=revision+1 WHERE destination=?')
           .run(mode,randomUUID(),destination);
-        this.channel.bindingChanged?.(destination);
+        this.channel.bindingChanged?.(destination, sessionId, snapshotCursor, targetScope);
       }
       finalScope = this.channel.scope(destination);
       this.completePending(op.operationId);

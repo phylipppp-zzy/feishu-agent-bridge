@@ -812,7 +812,7 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.equal(await core.hydrateSessionHistory(id), true);
     assert.equal(readLocal.mock.callCount(), 3);
     await channel.sync(destination);
-    assert.equal(cards.filter(card => card.text.includes('new CLI reply during quarantine')).length, 1);
+    assert.equal(cards.filter(card => card.text.includes('new CLI reply during quarantine')).length, 0);
     assert.deepEqual((await core.readHistory(id, { limit: 10 })).items.map(row => row.messageId), ['quarantine-history']);
     const current = store.getSession(id);
     await assert.rejects(core.submitInput({ context: { operationId: 'blocked', idempotencyKey: 'blocked', targetId: id,

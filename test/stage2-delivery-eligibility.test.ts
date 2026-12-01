@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import type { PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
+import type { Message, Session, Turn } from '../src/unified/contracts.js';
+import { parseCursorSeqStrict } from '../src/unified/turn-card-delivery.js';
+import { FeishuChannel, type FeishuPort } from '../src/unified/feishu-channel.js';
+import { hostedProjection } from '../src/unified/hosted-restore.js';
+import { UnifiedCore } from '../src/unified/service.js';
+import { SessionHostJournal } from '../src/unified/session-host/journal.js';
+import { sessionKey } from '../src/unified/session-host/protocol.js';
+import { idleRunnerState, parseRunnerState } from '../src/unified/session-host/server.js';
+import { encodeCursor, UnifiedStore } from '../src/unified/store.js';
+
+const id = 'session', identity = { source: 'feishu', subject: 'owner' };
+const native = { provider: 'agy', hostId: 'host', serviceId: 'agy', nativeSessionId: 'native' } as const;
+const ref = ['agy', 'host', 'agy', 'native'] as const;
+const msg = (messageId: string, turnId: string, text = messageId, role: Message['role'] = 'assistant'): Message =>
+  ({ messageId, turnId, sessionId: id, role, blocks: [{ type: 'text', text }], sequence: 1, revision: 1, final: true, source: 'agy' });
+const finished = (turnId: string): Turn =>
+  ({ turnId, sessionId: id, status: 'completed', inputId: null, startedAt: null, endedAt: null, model: null, outputIds: [] });
+const observation = (message: Message): PlatformObservation =>
+  ({ type: 'message', ref: native, message: { ...message, sessionId: native.nativeSessionId }, connectionGeneration: 0 });
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'stage2-delivery-')), coreDb = join(dir, 'core'), channelDb = join(dir, 'channel');
+  const session: Session = {
+    sessionId: id, native, project: dir, title: 'Fixture', status: 'idle', revision: 0,
+    capabilities: Object.fromEntries(['view', 'send', 'queue', 'steer', 'answer', 'approve', 'interrupt', 'handoff', 'files', 'config']
+      .map(key => [key, { status: key === 'steer' ? 'unsupported' : 'available' }])) as Session['capabilities'],
+    control: { serviceId: 'agy', owner: 'agy', generation: 0, input: 'available', operationId: null, reason: null },
+  };
+  let store = new UnifiedStore(coreDb);
+  store.insertSession(session);
+  const platform = { provider: 'agy', onObservation: () => () => {} } as unknown as PlatformPort;
+  let core = new UnifiedCore(store, [platform], () => true);
+  const output: { destination: string; id: string; text: string; update: boolean }[] = [];
+  let fault: 'cli-prompt' | 'turn-reply' | undefined, reconciled: string | undefined;
+  const port: FeishuPort = {
+    send: async (destination, card, id) => {
+      output.push({ destination, id, text: card.text, update: false });
+      if (fault && id.startsWith(fault + ':')) {
+        if (fault === 'turn-reply') reconciled = id;
+        fault = undefined;
+        throw new Error('receipt lost');
+      }
+      return 'card-' + output.length;
+    },
+    update: async (destination, _cardId, card, id) => { output.push({ destination, id, text: card.text, update: true }); },
+    sendFile: async () => {}, lookupDelivery: async id => id === reconciled ? 'sent' : 'unknown',
+  };
+  const open = () => new FeishuChannel(core, port, async () => true, channelDb);
+  let regular = open();
+  const close = () => { regular.close(); core.close(); store.close(); };
+  const db = new DatabaseSync(channelDb);
+  t.after(() => { close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  return {
+    dir, coreDb, channelDb, port, db, output, session, get core() { return core; }, get store() { return store; },
+    get regular() { return regular; },
+    reopen() {
+      close();
+      store = new UnifiedStore(coreDb); core = new UnifiedCore(store, [platform], () => true);
+      regular = open();
+    },
+    bind: (eventId = 'bind', destination = 'regular') =>
+      regular.handle({ identity, destination, eventId }, { action: 'bind', sessionId: id, mode: 'read_only' }),
+    sync: () => regular.sync('regular'),
+    refresh: (messages: Message[]) => assert.ok(store.applyHistoryRefresh(store.getSession(id), 0, { session, messages, interactions: [] })),
+    loseReceipt(kind: typeof fault) { fault = kind; },
+    replies(destination: string, update = false) {
+      return output.filter(row => row.destination === destination && row.update === update &&
+        /^(turn-reply|task-stream)(?:-update)?:/.test(row.id)).map(row => row.text);
+    },
+  };
+}
+test('strict cursor rejects malformed, foreign, negative, unsafe and future cuts', () => {
+  for (const cursor of ['garbage', encodeCursor('other', 1), encodeCursor(id, -1), encodeCursor(id, 2 ** 53), encodeCursor(id, 9), encodeCursor(id, 1) + '=']) {
+    assert.deepEqual(parseCursorSeqStrict(cursor, id, 8), { ok: false });
+  }
+  assert.deepEqual(parseCursorSeqStrict(encodeCursor(id, 0), id, 8), { ok: true, seq: 0 });
+});
+for (const scenario of ['old', 'echo', 'duplicate', 'divergent', 'user-only', 'offline'] as const) {
+  test(`AGY per-target delivery oracle — ${scenario}`, async t => {
+    const f = fixture(t);
+    await f.bind();
+    const user = msg('live-user', 'live-turn', 'question', 'user');
+    const reply = msg('live-reply', 'live-turn', 'answer');
+    const old = msg('old-user', 'step-1', 'question', 'user');
+    const other = msg('old-reply', 'line-2', 'divergent response');
+    if (scenario === 'offline') {
+      const control = f.session.control;
+      const context = { operationId: 'attach', idempotencyKey: 'attach', targetId: id, expectedRevision: 0, controlGeneration: 0, identity };
+      f.store.attachSession(context, { ...f.session, control: { ...control, generation: 1 } }, { mode: 'interactive' }, 0);
+      const journal = new SessionHostJournal(f.dir, sessionKey(ref));
+      journal.beginInstance('host');
+      const data = { session: { ...f.session, sessionId: native.nativeSessionId, control: { ...control, generation: 1 } },
+        messages: [old, other, reply].map(m => ({ ...m, sessionId: native.nativeSessionId })),
+        turns: [{ ...finished('live-turn'), sessionId: native.nativeSessionId }], interactions: [], activeTurnId: null,
+        connectionGeneration: 0, controlGeneration: 1, toolProgress: [], hasResidual: false, residualUnknown: false };
+      journal.recordUnackedEvent({ instanceId: 'host', seq: 1, terminal: true, observation: observation(reply) }, { ...idleRunnerState, data });
+      journal.close();
+      f.reopen();
+      const reader = new SessionHostJournal(f.dir, sessionKey(ref));
+      t.after(() => reader.close());
+      const current = f.store.getSession(id);
+      const projection = hostedProjection(current, { mode: 'snapshot', instanceId: 'host', barrierSeq: 1,
+        releaseDir: '/release', replayedEvents: [], connectionGeneration: 0, controlGeneration: 1,
+        snapshot: { snapshotId: 'offline', ref, barrierSeq: 1, events: reader.listUnackedEvents('host', 1),
+          state: parseRunnerState(reader.getState('snapshot')) } }, null);
+      assert.ok(f.store.commitHostedRestore({ ...projection, sessionId: id, expectedRevision: current.revision,
+        controlGeneration: 1, instanceId: 'host', barrierSeq: 1, releaseDir: '/release', applyObservation: () => assert.fail() }).applied);
+      assert.equal(f.store.snapshot(id).value.messageDeliveryMeta?.[reply.messageId]?.basis, 'hosted_journal_evidence');
+    } else {
+      if (scenario !== 'old') await f.core.observe(observation(user));
+      if (['echo', 'duplicate', 'divergent'].includes(scenario)) await f.core.observe(observation(reply));
+      if (scenario === 'echo') await f.sync();
+      if (scenario === 'echo') f.refresh([old, msg('echo', 'line-2', 'answer enriched')]);
+      else if (scenario === 'duplicate') f.refresh([old, other, { ...old, messageId: 'second-user', turnId: 'step-3' },
+        msg('matching', 'line-4', 'answer enriched')]);
+      else f.refresh([old, other]);
+    }
+    await f.sync(); await f.sync();
+    const expected = ['old', 'user-only'].includes(scenario) ? 0 : 1;
+    assert.equal(f.replies('regular').length, expected);
+    assert.equal(f.replies('regular', true).length, scenario === 'echo' ? 1 : 0);
+    assert.equal(f.output.filter(row => row.id.startsWith('cli-prompt:')).length, ['old', 'offline'].includes(scenario) ? 0 : 1);
+    if (expected) assert.deepEqual(f.replies('regular'), [scenario === 'duplicate' ? 'answer enriched' : 'answer']);
+    if (scenario === 'echo') assert.deepEqual(f.replies('regular', true), ['answer enriched']);
+    if (scenario !== 'echo') assert.ok((await f.core.readHistory(id, { limit: 100 })).items.some(m => m.messageId === 'old-reply'));
+    assert.equal(f.db.prepare("SELECT count(*) n FROM channel_deliveries WHERE state='unknown'").get()?.n, 0);
+  });
+}
+test('fixed cuts, expired scans and in-place eligibility promotion', async t => {
+  const f = fixture(t);
+  f.store.putMessage(msg('old', 'mixed'), null, 'history_only');
+  await f.bind();
+  const before = f.store.eventWatermark(id);
+  assert.equal(f.db.prepare('SELECT start_event_seq FROM channel_binding_watermarks').get()?.start_event_seq, before);
+  const live = msg('mount-gap', 'mixed');
+  f.store.putMessage(live, null);
+  f.store.putTurn(finished('mixed'));
+  const later = msg('promoted', 'slotless');
+  f.store.putMessage(later, null, 'history_only');
+  const coreDb = new DatabaseSync(f.coreDb);
+  coreDb.exec("UPDATE message_delivery_meta SET origin='snapshot_reconcile', basis='snapshot_only' WHERE message_id='promoted'");
+  coreDb.close();
+  f.store.putTurn(finished('historical'));
+  f.store.putTurn({ ...finished('live-tool'), status: 'running' });
+  f.store.compactEvents(id, f.store.snapshot(id).cursor);
+  const now = new Date().toISOString();
+  f.store.appendObservedEvent({ eventId: 'tool-event', sessionId: id, objectId: 'tool', objectRevision: 1, type: 'tool.updated',
+    occurredAt: now, receivedAt: now, operationId: null, data: { turnId: 'live-tool', callId: 'tool', tool: 'shell', phase: 'running', summary: 'working' } }, 0);
+  await f.sync();
+  assert.equal(f.replies('regular').length, 1);
+  assert.equal(f.output.filter(row => row.id.startsWith('stream:')).length, 1);
+  assert.equal(f.db.prepare("SELECT 1 FROM channel_known_messages WHERE message_id='promoted'").get(), undefined);
+  f.store.putTurn({ ...finished('historical-event'), status: 'running' });
+  f.store.putTurn(finished('historical-event'));
+  f.store.putMessage(msg('historical-event', 'historical-event'), null, 'history_only');
+  f.store.putMessage(later, later.revision);
+  await f.sync();
+  assert.deepEqual(f.replies('regular').length, 2);
+  assert.match(f.replies('regular')[0]!, /mount-gap/);
+  assert.doesNotMatch(f.replies('regular')[0]!, /old/);
+  assert.match(f.replies('regular')[1]!, /promoted/);
+  assert.equal(f.db.prepare("SELECT 1 FROM channel_turn_card_views WHERE turn_id='historical-event' UNION ALL SELECT 1 FROM channel_turn_reply_cards WHERE turn_id='historical-event'").get(), undefined);
+  assert.equal(f.db.prepare('SELECT start_event_seq FROM channel_binding_watermarks').get()?.start_event_seq, before);
+});
+for (const mode of ['existing replay', 'new replay', 'proven mirror'] as const) {
+  test(`durable scoped cut — ${mode}`, async t => {
+    const f = fixture(t);
+    f.store.putMessage(msg('old', 'step-1'), null, 'history_only');
+    const proven = { ...msg('proven', mode === 'proven mirror' ? 'wakeup:proven' : 'line-2'), final: mode !== 'proven mirror' };
+    f.store.putMessage(proven, null, 'history_only');
+    if (mode === 'existing replay') {
+      await f.bind();
+      f.loseReceipt('turn-reply');
+      await assert.rejects(Promise.all([f.regular.sync('regular'), f.regular.replayReadonlyHistoryOnce(id)]), /receipt lost/);
+      assert.equal(f.db.prepare('SELECT replay_completed FROM channel_binding_watermarks').get()?.replay_completed, 0);
+      f.reopen();
+    } else {
+      const snapshot = await f.core.getSnapshot(id);
+      await f.regular.prepareAutoBaseline('bind', id, mode === 'new replay' ? { snapshot, replayHistory: true } :
+        { snapshot, provenNewIds: ['proven'] });
+      await f.bind();
+      f.reopen();
+    }
+    if (mode === 'proven mirror') {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      await f.sync();
+      assert.equal(f.output.filter(row => row.id.startsWith('stream:')).length, 1);
+      assert.equal(f.db.prepare('SELECT auto_mirror_proven_ids FROM channel_binding_watermarks').get()?.auto_mirror_proven_ids, '["proven"]');
+      t.mock.timers.tick(10_000);
+      f.store.putMessage({ ...proven, revision: 2, final: true }, 1, 'history_only');
+    }
+    f.store.putMessage(msg('late-history', 'line-3'), null, 'history_only');
+    f.store.putMessage(msg('late-live', 'live-turn'), null);
+    await Promise.all([f.regular.sync('regular'), f.regular.sync('regular')]);
+    f.reopen(); await f.regular.sync('regular');
+    assert.deepEqual(f.replies('regular').sort(), (mode === 'proven mirror' ? ['late-live', 'proven'] : ['late-live', 'old', 'proven']));
+    const cut = f.db.prepare('SELECT * FROM channel_binding_watermarks').get()!;
+    assert.equal(cut.replay_completed, mode === 'proven mirror' ? 0 : 1);
+    assert.equal(cut.auto_mirror_proven_ids, null);
+  });
+}
+test('unknown CLI prompt claim survives restart without becoming known', async t => {
+  const f = fixture(t);
+  await f.bind();
+  f.loseReceipt('cli-prompt');
+  f.store.putMessage(msg('cli', 'step-1', 'prompt', 'user'), null);
+  await assert.rejects(f.regular.sync('regular'), /receipt lost/);
+  f.reopen(); await f.regular.sync('regular');
+  assert.equal(f.output.filter(x => x.id.startsWith('cli-prompt:')).length, 1);
+  assert.equal(f.db.prepare("SELECT state FROM channel_deliveries WHERE delivery_id LIKE 'cli-prompt:%'").get()?.state, 'unknown');
+  assert.equal(f.db.prepare("SELECT 1 FROM channel_known_messages WHERE message_id='cli'").get(), undefined);
+  f.port.lookupDelivery = async () => 'not_sent';
+  await f.sync(); await f.sync();
+  assert.equal(f.output.filter(x => x.id.startsWith('cli-prompt:')).length, 2);
+  assert.equal(f.db.prepare("SELECT state FROM channel_deliveries WHERE delivery_id LIKE 'cli-prompt:%'").get()?.state, 'sent');
+  assert.equal(f.db.prepare("SELECT revision FROM channel_known_messages WHERE message_id='cli'").get()?.revision, 1);
+});
+test('upgrade carries forward the prior consumed cut and delivers the gap', async t => {
+  const f = fixture(t);
+  await f.bind(); await f.sync();
+  const cut = f.store.eventWatermark(id);
+  f.store.putMessage(msg('upgrade-gap', 'gap-turn'), null);
+  const env = { identity, destination: 'regular' };
+  t.mock.method(f.core, 'attachSession', async ({ context }: { context: { operationId: string; targetId: string } }) =>
+    ({ ...context, action: 'attachSession', status: 'completed', result: { kind: 'session', sessionId: id } }));
+  const op = await f.regular.handle({ ...env, eventId: 'upgrade' }, { action: 'upgrade' }) as { operationId: string };
+  t.mock.method(f.core, 'getOperation', async () => op);
+  await f.regular.handle({ ...env, eventId: 'finish' }, { action: 'finish', operationId: op.operationId });
+  assert.equal(f.regular.accessMode('regular'), 'interactive');
+  assert.equal(f.db.prepare('SELECT MAX(start_event_seq) AS seq FROM channel_binding_watermarks').get()?.seq, cut);
+  await f.sync();
+  assert.deepEqual(f.replies('regular'), ['upgrade-gap']);
+});
+test('both DBs round-trip through the legacy release for regular bindings', async t => {
+  const release = process.env.STAGE2_LEGACY_RELEASE;
+  if (!release) return t.skip('set STAGE2_LEGACY_RELEASE to the built ec57310 release');
+  const f = fixture(t);
+  f.store.putMessage(msg('old', 'step-1'), null, 'history_only');
+  await f.bind(); await f.sync();
+  const { UnifiedStore: OldStore } = await import(`${release}/dist/src/unified/store.js`);
+  const { UnifiedCore: OldCore } = await import(`${release}/dist/src/unified/service.js`);
+  const { FeishuChannel: OldChannel } = await import(`${release}/dist/src/unified/feishu-channel.js`);
+  const old = new OldStore(f.coreDb), core = new OldCore(old, [], () => true);
+  const regular = new OldChannel(core, f.port, async () => true, f.channelDb);
+  try {
+    await regular.sync('regular');
+    old.putMessage(msg('rollback-live', 'new-turn'), null);
+  } finally { regular.close(); core.close(); old.close(); }
+  f.reopen(); await f.sync();
+  assert.deepEqual(f.replies('regular').map(text => text.includes('rollback-live')), [true]);
+  const coreDb = new DatabaseSync(f.coreDb);
+  try {
+    for (const db of [f.db, coreDb]) {
+      assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    }
+  } finally { coreDb.close(); }
+});

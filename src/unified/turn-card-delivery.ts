@@ -1,6 +1,40 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { UnifiedService } from './adapter.js';
-import { payloadDigest, type Artifact, type Event, type Message, type SessionSnapshot, type Turn } from './contracts.js';
+import { payloadDigest, type Artifact, type Event, type Message, type MessageDeliveryMeta, type SessionSnapshot, type Turn } from './contracts.js';
+import { decodeCursor } from './store.js';
+
+export function parseCursorSeqStrict(cursor: string | undefined, sessionId: string, maxEventSeq: number):
+  { ok: true; seq: number } | { ok: false } {
+  if (!cursor) return { ok: false };
+  try {
+    const seq = decodeCursor(cursor, sessionId);
+    return seq <= maxEventSeq ? { ok: true, seq } : { ok: false };
+  } catch { return { ok: false }; }
+}
+export interface DeliveryWatermark {
+  startEventSeq: number;
+  baselineIds?: ReadonlySet<string> | undefined;
+  knownIds?: ReadonlySet<string> | undefined;
+  provenNewIds?: ReadonlySet<string> | undefined;
+  replayUntilEventSeq?: number | null;
+  replayIds?: ReadonlySet<string> | undefined;
+  inFlightIds?: ReadonlySet<string> | undefined;
+  messageEventSeq?: number | undefined;
+}
+export function evaluateMessageDelivery(message: Message, meta: MessageDeliveryMeta | undefined, cut: DeliveryWatermark): boolean {
+  const id = message.messageId;
+  if (cut.provenNewIds?.has(id) || cut.replayUntilEventSeq != null &&
+      (cut.replayIds?.has(id) || !cut.replayIds && cut.messageEventSeq !== undefined && cut.messageEventSeq <= cut.replayUntilEventSeq)) return true;
+  if (meta?.deliveryEligible === true) return meta.eligibleEventSeq !== null && meta.eligibleEventSeq > cut.startEventSeq;
+  if (meta?.deliveryEligible === false) return false;
+  return !cut.baselineIds?.has(id) && (cut.inFlightIds?.has(id) === true ||
+    !cut.knownIds?.has(id) && cut.messageEventSeq !== undefined && cut.messageEventSeq > cut.startEventSeq);
+}
+export function messageEventSequences(events: readonly Event[], snapshot: SessionSnapshot): Map<string, number> {
+  const revisions = new Map(snapshot.messages.map(m => [m.messageId, m.revision]));
+  return new Map(events.filter(e => e.type === 'message.updated' && e.objectRevision === revisions.get(e.objectId))
+    .map(e => [e.objectId, e.sequence]));
+}
 import type { FeishuPort } from './feishu-channel.js';
 import type { ChannelCard } from './feishu-cards.js';
 import { isTerminalTurn, readToolProgress, type ToolProgress } from './tool-progress.js';
@@ -932,7 +966,9 @@ export class TurnCardDelivery {
 
   async sync(key: BindingKey, snapshot: SessionSnapshot, events: readonly Event[],
     messages: readonly Message[], _allowed: () => boolean, expiredFrom?: number,
-    options?: { isCliReadonly?: boolean; skipTurnIds?: ReadonlySet<string> }): Promise<void> {
+    options?: { isCliReadonly?: boolean; skipTurnIds?: ReadonlySet<string>;
+      eligible: (message: Message) => boolean; startEventSeq?: number | undefined; opaque?: boolean }): Promise<Set<string>> {
+    const handled = new Set<string>();
     const [destination, sessionId, scope] = key;
     await this.backfillReadonlyBaseline(key);
     const turns = new Map(snapshot.turns?.map(turn => [turn.turnId, turn]));
@@ -951,21 +987,31 @@ export class TurnCardDelivery {
       tools.set(tool.turnId, entries);
     }
     const ids = new Set(messages.map(message => message.turnId || message.messageId));
+    const start = options ? options.startEventSeq ?? Infinity : -1;
+    const liveTools = new Set(snapshot.turnProgress?.tools.filter(tool => tool.sequence > start).map(tool => tool.turnId));
+    const liveTurns = new Set<string>();
     for (const event of events) {
       const data = event.data as Partial<Turn & { messageId: string }> | undefined;
       if (event.type === 'turn.updated') {
         ids.add(event.objectId);
+        if (data?.status === 'running' && (timing.get(event.objectId)?.liveStartSequence ?? -1) > start) liveTurns.add(event.objectId);
         if (!snapshotTurns.has(event.objectId) && data?.status &&
           (isTerminalTurn(data.status) || !isTerminalTurn(turns.get(event.objectId)?.status))) {
           turns.set(event.objectId, { ...data, turnId: event.objectId } as Turn);
         }
+      } else if (event.type === 'operation.failed') {
+        const result = (event.data as { result?: { kind?: string; turnId?: string } } | null)?.result;
+        if (result?.turnId) ids.add(result.turnId);
+        if (result?.kind === 'turn' && result.turnId && event.sequence > start) liveTurns.add(result.turnId);
       } else if (event.type === 'tool.updated') {
         const update = readToolProgress(event.data);
-        if (update) ids.add(update.turnId);
+        const cut = parseCursorSeqStrict(event.cursor, sessionId, event.sequence);
+        if (update && (options?.opaque || cut.ok && cut.seq === event.sequence && cut.seq > start)) liveTools.add(update.turnId);
       } else if (event.type === 'artifact.available' && data?.turnId && this.replySlot([...key, data.turnId])) {
         ids.add(data.turnId);
       }
     }
+    for (const id of liveTools) ids.add(id);
     for (const turn of turns.values()) if (turn.status === 'running' && (tools.has(turn.turnId) ||
       turn.turnId.startsWith('wakeup:') || this.compactBaselines.size > 0) ||
       expiredFrom !== undefined && (timing.get(turn.turnId)?.liveEndSequence ?? 0) > expiredFrom) ids.add(turn.turnId);
@@ -999,18 +1045,10 @@ export class TurnCardDelivery {
     }
     for (const id of options?.skipTurnIds ?? []) ids.delete(id);
     const replies = new Map<string, Message[]>();
-    const baselinedTurns = new Set<string>();
-    const baselineMessage = this.db.prepare(`SELECT revision FROM channel_turn_baseline_messages
-      WHERE destination=? AND session_id=? AND binding_scope=? AND message_id=?`);
     for (const message of snapshot.messages) {
       const id = message.turnId || message.messageId;
-      if (message.role !== 'assistant' || message.sessionId !== sessionId || !ids.has(id)) continue;
-      // Automatic read-only mirrors exclude the history captured when they were attached.
-      const atBaseline = baselineMessage.get(...key, message.messageId);
-      if (atBaseline && Number(atBaseline.revision) >= message.revision) {
-        baselinedTurns.add(id);
-        continue;
-      }
+      if (message.role !== 'assistant' || message.sessionId !== sessionId || !ids.has(id) ||
+          !(options?.eligible(message) ?? !this.isBaselinedMessage(key, message.messageId, message.revision))) continue;
       const items = replies.get(id) ?? [];
       items.push(message);
       replies.set(id, items);
@@ -1037,17 +1075,18 @@ export class TurnCardDelivery {
       const message = aggregateTurnAssistantMessage(replies.get(id) ?? [], id) ?? saved?.message;
       const turn = turns.get(id);
       const calls = tools.get(id) ?? saved?.tools ?? [];
-      if (!message && !previous && !saved && baselinedTurns.has(id) && !this.replySlot(slot)) continue;
+      const progress = timing.get(id);
+      const liveProgress = Boolean(turn?.inputId && this.compactBaselines.has(turn.inputId)) || liveTurns.has(id) || liveTools.has(id) || (progress?.liveStartSequence ?? -1) > start || (progress?.liveEndSequence ?? -1) > start;
+      if (options && !options.opaque && !message && !previous && !saved && !this.replySlot(slot) && !liveProgress) continue;
       if (message && previous && message.sequence < previous.latest_sequence && !isTerminalTurn(turn?.status)) continue;
-      if (!message && !previous && !isTerminalTurn(turn?.status) && turn?.status !== 'running') continue;
+      if (!message && !previous && !liveProgress && !isTerminalTurn(turn?.status) && turn?.status !== 'running') continue;
       const input = { key: slot, turn, message, timing: timing.get(id), tools: calls, toolCounts: toolCounts.get(id),
         provider: session.native.provider, sessionConnected, isCliReadonly: saved?.isCliReadonly ?? isCliReadonly,
         ...(interrupt ? { interrupt } : {}), ...(activeSubagents?.length ? { activeSubagents } : {}) };
       if (isTerminalTurn(turn?.status) || !turn && (message?.final || input.timing?.endedMs != null)) {
-        await this.finalizeTurnCard(input);
-      } else {
-        await this.renderStreamMessage(input);
-      }
+        if (await this.finalizeTurnCard(input)) for (const item of replies.get(id) ?? []) handled.add(item.messageId);
+      } else await this.renderStreamMessage(input);
     }
+    return handled;
   }
 }
