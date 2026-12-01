@@ -313,7 +313,7 @@ export function parseFeishuAction<T extends RuntimeTrustedAction = ChannelAction
 
 export const KNOWN_BRIDGE_COMMANDS: ReadonlySet<string> = new Set([
   '/help', '/swarm', '/new', '/sessions', '/candidates', '/model', '/list', '/bind',
-  '/attach', '/stop', '/cancel', '/control', '/settings', '/notifications', '/archive',
+  '/attach', '/stop', '/pause', '/resume-sync', '/cancel', '/control', '/settings', '/notifications', '/archive',
   '/create', '/answer', '/queue', '/steer', '/', '/status', '/menu', '/panel', '/ls',
   '/deliver', '/export', '/history', '/file', '/files', '/models', '/pending', '/ops',
   '/health', '/quota', '/agy', '/agy-status', '/rename', '/upgrade', '/unbind', '/task', '/handoff', '/finish', '/reconcile',
@@ -413,6 +413,8 @@ export function parseFeishuText(text: string, options?: { passthroughUnknownSlas
   const parts = input.split(/\s+/).slice(1);
   const rest = parts.join(' ');
   switch (command) {
+    case '/pause':
+    case '/resume-sync': return {action:'bridge_command_notice',command};
     case '/help': {
       if (parts.length === 0) return {action:'help'};
       if (parts.length === 1 && parts[0] === 'admin') return {action:'help',scope:'admin'};

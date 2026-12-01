@@ -208,6 +208,10 @@ export class SessionHostClient {
     return this.greeting;
   }
 
+  get supportsQuery(): boolean {
+    return Boolean((this.hello.capabilities as Record<string, unknown> | null)?.query);
+  }
+
   get cursor(): HostCursor | null {
     return this.currentCursor && { ...this.currentCursor };
   }
@@ -294,6 +298,11 @@ export class SessionHostClient {
     }));
     if (result.state === 'absent') throw new HostError('invalid_request', 'command returned no receipt');
     return result;
+  }
+
+  async query(kind: string, args: unknown): Promise<unknown> {
+    const { lease, connectionGeneration, controlGeneration } = this.attached();
+    return this.request('query', { lease, kind, args, ref: this.currentRef, connectionGeneration, controlGeneration });
   }
 
   async receipt(operationId: string): Promise<OperationReceipt> {

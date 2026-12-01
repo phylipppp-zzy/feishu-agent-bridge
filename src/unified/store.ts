@@ -9,6 +9,8 @@ import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import type { HostedGenerationOffset } from './hosted-restore.js';
 import { reconcilePersistedAgyHistory } from './agy/transcript-reconciliation.js';
 
+const isAgyTranscriptMessage = (message: Message): boolean => message.source === 'agy' && /^(?:step|line)-\d+$/.test(message.turnId);
+
 export class StoreError extends Error {
   constructor(readonly detail: ContractError) { super(detail.message ?? detail.code); }
 }
@@ -75,6 +77,10 @@ export class UnifiedStore {
       CREATE TABLE IF NOT EXISTS turns(id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id), value TEXT NOT NULL, PRIMARY KEY(session_id, id));
       CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), value TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id);
+      CREATE TABLE IF NOT EXISTS history_baseline_messages(
+        session_id TEXT NOT NULL REFERENCES sessions(id), message_id TEXT NOT NULL REFERENCES messages(id),
+        PRIMARY KEY(session_id, message_id)
+      );
       CREATE TABLE IF NOT EXISTS interactions(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), value TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS interactions_by_session ON interactions(session_id);
       CREATE TABLE IF NOT EXISTS native_interactions(id TEXT PRIMARY KEY REFERENCES interactions(id), value TEXT NOT NULL);
@@ -391,29 +397,51 @@ export class UnifiedStore {
     const nextGeneration = snapshot.connectionGeneration;
     if (!native || payloadDigest(native.native) !== payloadDigest(current.native) || native.project !== current.project ||
         nextGeneration === null || !Number.isSafeInteger(nextGeneration) || nextGeneration < generation) return fail('control_conflict', 'hosted native connection changed');
+    for (const rows of [snapshot.turns, snapshot.messages, snapshot.interactions]) {
+      if (rows.some(row => row.sessionId !== current.native.nativeSessionId && row.sessionId !== sessionId)) {
+        return fail('invalid_request', 'hosted snapshot session mismatch');
+      }
+    }
     if (nextGeneration > generation) this.setConnectionGenerationInTransaction(sessionId, generation, nextGeneration);
     const control = { ...native.control, generation: nextGeneration === generation
       ? current.control.generation : Math.max(current.control.generation + 1, native.control.generation) };
     const session = { ...native, sessionId, revision: current.revision, control };
     if (session.archived === undefined && current.archived !== undefined) session.archived = current.archived;
     if (payloadDigest(session) !== payloadDigest(current)) this.updateSessionInTransaction({ ...session, revision: current.revision + 1 }, current);
-    const assertNamespace = (id: string) => {
-      if (id !== current.native.nativeSessionId && id !== sessionId) return fail('invalid_request', 'hosted snapshot session mismatch');
-    };
-    for (const turn of snapshot.turns) {
-      assertNamespace(turn.sessionId);
-      this.putTurnInTransaction({ ...turn, sessionId });
+    let history = snapshot;
+    if (current.native.provider === 'agy') {
+      const persisted = this.messageMap(sessionId);
+      // The host can return both the transcript and live rows already committed by
+      // the bridge. Let the stored live rows serve as reconciliation counterparts.
+      const persistedLive = new Set(snapshot.messages
+        .filter(message => persisted.has(message.messageId) && !isAgyTranscriptMessage(message))
+        .map(message => message.messageId));
+      const reconciled = this.reconcileAgyHistoryInTransaction({
+        ...snapshot, messages: snapshot.messages.filter(message => !persistedLive.has(message.messageId)),
+      }, persisted);
+      const remaining = new Map(reconciled.messages.map(message => [message.messageId, message]));
+      history = { ...reconciled, messages: snapshot.messages.flatMap(message => {
+        if (persistedLive.has(message.messageId)) return [message];
+        const reconciledMessage = remaining.get(message.messageId);
+        return reconciledMessage ? [reconciledMessage] : [];
+      }) };
     }
+    for (const turn of history.turns) this.putTurnInTransaction({ ...turn, sessionId });
     let sequence = this.nextMessageSequence(sessionId);
-    for (const message of snapshot.messages) {
-      assertNamespace(message.sessionId);
+    for (const message of history.messages) {
       const old = this.findMessage(sessionId, message.messageId);
+      if (old?.source === 'agy' && message.source === 'agy' && old.final && message.final && message.role === 'assistant' &&
+          !isAgyTranscriptMessage(message) && old.blocks.length === 1 && message.blocks.length === 1) {
+        const previous = old.blocks[0], incoming = message.blocks[0];
+        // A replayed live row may predate enrichment from the full transcript.
+        if (previous?.type === 'text' && incoming?.type === 'text' && previous.text.includes(incoming.text)) continue;
+      }
       const value = { ...message, sessionId, sequence: old?.sequence ?? sequence++, revision: old?.revision ?? message.revision };
       if (old && (old.final && !message.final || payloadDigest(old) === payloadDigest(value))) continue;
       this.putMessageInTransaction(old ? { ...value, revision: old.revision + 1 } : value, old?.revision ?? null);
+      if (!old) this.markHistoryBaseline(value);
     }
     for (const interaction of snapshot.interactions) {
-      assertNamespace(interaction.sessionId);
       const old = this.findInteraction(interaction.interactionId);
       const value = { ...interaction, sessionId };
       if (old) {
@@ -482,7 +510,16 @@ export class UnifiedStore {
         observed = this.reconcileAgyHistoryInTransaction(observed, this.messageMap(mapped.sessionId));
       }
       for (const native of observed.turns ?? []) this.putTurnInTransaction({...native,sessionId:mapped.sessionId});
-      for (const native of observed.messages) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM messages WHERE id=?',value.messageId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','message id belongs to another session'); if(!prior) { this.run('INSERT INTO messages(id,session_id,value) VALUES(?,?,?)',value.messageId,mapped.sessionId,JSON.stringify(value)); this.eventFor(mapped.sessionId,value.messageId,value.revision,'message.updated',null,value); } }
+      for (const native of observed.messages) {
+        const value = { ...native, sessionId: mapped.sessionId };
+        const prior = this.row('SELECT session_id FROM messages WHERE id=?', value.messageId);
+        if (prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict', 'message id belongs to another session');
+        if (!prior) {
+          this.run('INSERT INTO messages(id,session_id,value) VALUES(?,?,?)', value.messageId, mapped.sessionId, JSON.stringify(value));
+          this.eventFor(mapped.sessionId, value.messageId, value.revision, 'message.updated', null, value);
+          if (existing && (payload as {mode?: string}).mode === 'interactive') this.markHistoryBaseline(value);
+        }
+      }
       for (const native of observed.interactions) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM interactions WHERE id=?',value.interactionId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','interaction id belongs to another session'); if(!prior) { if(value.connectionGeneration !== this.connectionGeneration(mapped.sessionId)) { if(hostedOffset && native.status !== 'awaiting_answer') continue; return fail('interaction_expired'); } this.run('INSERT INTO interactions(id,session_id,value) VALUES(?,?,?)',value.interactionId,mapped.sessionId,JSON.stringify(value)); if(native.status === 'awaiting_answer') this.run('INSERT INTO native_interactions(id,value) VALUES(?,?)',value.interactionId,JSON.stringify(native)); this.eventFor(mapped.sessionId,value.interactionId,value.revision,'interaction.created',null,value); } }
     }
     if ((payload as {mode?:string}).mode === 'interactive') this.run('INSERT OR IGNORE INTO interactive_intent(session_id) VALUES(?)',mapped.sessionId);
@@ -876,6 +913,11 @@ export class UnifiedStore {
       this.streamingEventIds.set(streamKey, event.eventId);
     }
   }
+  private markHistoryBaseline(message: Message): void {
+    if (isAgyTranscriptMessage(message)) {
+      this.run('INSERT INTO history_baseline_messages(session_id,message_id) VALUES(?,?)', message.sessionId, message.messageId);
+    }
+  }
   private messageMap(sessionId: string): Map<string,Message> {
     return new Map(this.db.prepare('SELECT value FROM messages WHERE session_id=? ORDER BY rowid').all(sessionId).map(row => {
       const message = parse<Message>(row.value);
@@ -897,7 +939,7 @@ export class UnifiedStore {
     const id = expected.sessionId, current = this.session(id);
     const readonly = current.status === 'read_only' && current.control.input !== 'available';
     const quarantine = this.getRecoveryQuarantine(id);
-    if (this.isDetached(id) || (quarantine && (!readonly || (current.native.provider === 'agy' && !quarantine.releaseConfirmed))) || this.connectionGeneration(id) !== generation ||
+    if (this.isDetached(id) || (quarantine && !readonly) || this.connectionGeneration(id) !== generation ||
         current.control.generation !== expected.control.generation || current.control.input !== expected.control.input ||
         (current.status === 'read_only') !== (expected.status === 'read_only') ||
         current.project !== expected.project || payloadDigest(current.native) !== payloadDigest(expected.native)) return false;
@@ -1374,12 +1416,14 @@ export class UnifiedStore {
     return Number(row.event_seq);
   }
   initialCursor(sessionId:string):string {this.session(sessionId);return encodeCursor(sessionId,0);}
-  snapshot(sessionId: string): Snapshot<SessionSnapshot & { turns: Turn[] }> { return this.readTransaction(() => {
+  snapshot(sessionId: string): Snapshot<SessionSnapshot & { turns: Turn[]; historyBaselineMessageIds?: string[] }> { return this.readTransaction(() => {
     const session = this.session(sessionId);
     const messages = (this.db.prepare('SELECT value FROM messages WHERE session_id=? ORDER BY rowid').all(sessionId) as Record<string, unknown>[]).map(r => parse<Message>(r.value));
     const interactions = (this.db.prepare('SELECT value FROM interactions WHERE session_id=? ORDER BY rowid').all(sessionId) as Record<string, unknown>[]).map(r => parse<Interaction>(r.value));
     const row = this.row('SELECT event_seq FROM sessions WHERE id=?', sessionId)!;
-    return { value: { session, messages, interactions, turns: this.listTurns(sessionId), turnProgress: this.turnProgress.snapshot(sessionId) }, cursor: encodeCursor(sessionId, Number(row.event_seq)) };
+    const historyBaselineMessageIds = this.db.prepare('SELECT message_id FROM history_baseline_messages WHERE session_id=?')
+      .all(sessionId).map(row => String(row.message_id));
+    return { value: { session, messages, interactions, ...(historyBaselineMessageIds.length ? { historyBaselineMessageIds } : {}), turns: this.listTurns(sessionId), turnProgress: this.turnProgress.snapshot(sessionId) }, cursor: encodeCursor(sessionId, Number(row.event_seq)) };
   }); }
   subscribeEvents(sessionId: string, from: string, limit: number): EventSubscription {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return fail('invalid_request', 'invalid limit');

@@ -36,11 +36,16 @@ export function parseRunnerState(value: unknown): RunnerState {
   };
 }
 
+export const queryKinds: ReadonlySet<string> = new Set([
+  'read', 'getContextUsage', 'listModels', 'listArtifacts', 'readArtifact', 'inspectTurnResidual',
+]);
+
 export interface RunnerCommand {
   operationId: string;
   kind: string;
   args: unknown;
   attachment: Uint8Array | null;
+  readOnlyQuery?: true;
 }
 export interface RunnerContext {
   getState(): RunnerState;
@@ -446,7 +451,7 @@ export class SessionHostServer {
     return {
       version: 1, instanceId: this.options.instanceId, ref: this.ref, releaseDir: this.options.releaseDir,
       hostNonce: challenge.hostNonce, hostMac: handshakeMac(this.options.secret, 'host', challenge),
-      capabilities: this.options.runner.capabilities, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
+      capabilities: { ...this.options.runner.capabilities as object, query: true }, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
     };
   }
 
@@ -527,6 +532,9 @@ export class SessionHostServer {
       case 'command':
         this.reply(peer, id, await this.command(p));
         break;
+      case 'query':
+        this.reply(peer, id, await this.query(p));
+        break;
       case 'receipt':
         this.reply(peer, id, this.options.journal.getOperation(string(p.operationId, 'operationId')) ?? { state: 'absent' });
         break;
@@ -567,11 +575,30 @@ export class SessionHostServer {
     return counter(p.atSeq, 'atSeq');
   }
 
-  private async command(p: Fields): Promise<StoredOperation> {
+  private validateCommandScope(p: Fields): void {
     if (!sameRef(p.ref === null ? null : parseRef(p.ref), this.ref)) throw new HostError('identity_mismatch');
     if (p.connectionGeneration !== this.connectionGeneration || p.controlGeneration !== this.controlGeneration) {
       throw new HostError('fenced', 'command generations changed');
     }
+  }
+
+  private async query(p: Fields): Promise<{ result: unknown }> {
+    this.validateCommandScope(p);
+    const kind = string(p.kind, 'kind');
+    if (!queryKinds.has(kind) || !('args' in p) || 'attachment' in p) {
+      throw new HostError('invalid_request', 'invalid read-only query');
+    }
+    const command = { operationId: randomUUID(), kind, args: p.args, attachment: null, readOnlyQuery: true } as const;
+    this.options.runner.validateCommand?.(command);
+    const result = await this.options.runner.execute(command, this.context);
+    if (Buffer.byteLength(json(result)) > MAX_PAYLOAD_BYTES - 64 * 1024) {
+      throw new HostError('invalid_request', 'provider query result too large');
+    }
+    return { result };
+  }
+
+  private async command(p: Fields): Promise<StoredOperation> {
+    this.validateCommandScope(p);
     const operationId = string(p.operationId, 'operationId');
     const kind = string(p.kind, 'kind');
     if (!('args' in p)) throw new HostError('invalid_request', 'command args required');

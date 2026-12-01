@@ -102,6 +102,7 @@ export type ChannelAction = (
  | { action: 'models'; cursor?: string }
  | { action: 'legacy_model'; model?: string; effort?: string; invalid?: boolean }
  | { action: 'help'; scope?: 'admin' }
+ | { action: 'bridge_command_notice'; command: '/pause' | '/resume-sync' }
  | { action: 'command_error'; command: string; rawText: string }
  | { action: 'swarm'; prompt: string; rawText: string }
  | NewSessionAction
@@ -441,6 +442,8 @@ export class FeishuChannel {
     const initial = await this.service.initialCursor?.(sessionId);
     if (!initial) return false;
     const scope = JSON.stringify({ session_id: sessionId, binding_id: binding.binding_id, revision: binding.revision, access_mode: binding.access_mode });
+    await this.topicSyncs.get(binding.destination);
+    if (scope !== this.bindingScope(binding.destination)) return false;
     const claimed = this.db.prepare("INSERT OR IGNORE INTO channel_deliveries VALUES (?, 'unknown')").run(markerId).changes;
     if (!claimed) return false;
     this.db.exec('BEGIN IMMEDIATE');
@@ -456,7 +459,7 @@ export class FeishuChannel {
       throw error;
     }
     this.turnCards.discardOtherScopes(binding.destination, '');
-    await this.sync(binding.destination);
+    await this.sync(binding.destination, true);
     this.db.prepare("UPDATE channel_deliveries SET state='sent' WHERE delivery_id=?").run(markerId);
     return true;
   }
@@ -677,7 +680,7 @@ export class FeishuChannel {
     try { result=await this.execute(e,a,bound,executionScope,effects); }
     catch (error) {
       if(a.action==='list' && !effects.started && executionScope===this.bindingScope(e.destination) && await this.authorize(e.identity,e.destination,bound) && executionScope===this.bindingScope(e.destination)) {const result={status:'rejected',reason:'temporarily_unavailable'}; const current=async()=>{if(executionScope!==this.bindingScope(e.destination) || !await this.authorize(e.identity,e.destination,bound) || executionScope!==this.bindingScope(e.destination)) throw new Error('binding changed or unauthorized');}; await this.deliver(e.destination,{title:'会话列表暂不可用',text:'读取会话列表失败，请稍后重试。',actions:[]},`${eventId}:list-unavailable`,current);this.db.exec('BEGIN IMMEDIATE');try{this.db.prepare("UPDATE channel_receipts SET state='completed',result=? WHERE event_id=?").run(JSON.stringify(result),eventId);this.db.prepare("UPDATE channel_inbox SET state='completed' WHERE event_id=?").run(eventId);this.db.exec('COMMIT');}catch(e){this.db.exec('ROLLBACK');throw e;}return result;}
-      const readOnly=['help','command_error','new_help','pending','pending_open','list','health','quota','agy_status','panel','history','artifacts','project_files','deliver_files','export','file','full_reply','models'].includes(a.action) || (a.action==='legacy_model' && !a.model);
+      const readOnly=['help','command_error','bridge_command_notice','new_help','pending','pending_open','list','health','quota','agy_status','panel','history','artifacts','project_files','deliver_files','export','file','full_reply','models'].includes(a.action) || (a.action==='legacy_model' && !a.model);
       if (readOnly && !effects.started && (error instanceof BindingExpired || error instanceof ReadAuthorizationRevoked)) { const result={status:error instanceof BindingExpired ? 'expired' : 'rejected',reason:error instanceof BindingExpired ? 'binding_changed' : 'unauthorized'}; this.db.exec('BEGIN IMMEDIATE'); try {this.db.prepare('UPDATE channel_inbox SET state=? WHERE event_id=?').run(result.status,eventId);this.db.prepare('UPDATE channel_receipts SET state=?,result=? WHERE event_id=?').run(result.status,JSON.stringify(result),eventId);this.db.exec('COMMIT');} catch(e) {this.db.exec('ROLLBACK');throw e;} return result; }
       if(error instanceof FileCommandError) { const allowed=executionScope===this.bindingScope(e.destination) && await this.authorize(e.identity,e.destination,bound); const stale=executionScope!==this.bindingScope(e.destination); if(stale || !allowed) {if(effects.started) throw error; const result={status:stale?'expired':'rejected',reason:stale?'binding_changed':'unauthorized'}; this.db.exec('BEGIN IMMEDIATE'); try {this.db.prepare('UPDATE channel_inbox SET state=? WHERE event_id=?').run(result.status,eventId); this.db.prepare('UPDATE channel_receipts SET state=?,result=? WHERE event_id=?').run(result.status,JSON.stringify(result),eventId); this.db.exec('COMMIT');} catch(e) {this.db.exec('ROLLBACK');throw e;} return result;} result={status:'rejected',reason:error.message}; await this.deliver(e.destination,{title:'文件操作未完成',text:error.message,actions:[]},`${eventId}:file-rejected`); this.db.prepare("UPDATE channel_receipts SET state='completed',result=? WHERE event_id=?").run(JSON.stringify(result),eventId); this.db.prepare("UPDATE channel_inbox SET state='completed' WHERE event_id=?").run(eventId); return result; }
       const detail=error && typeof error==='object' && 'detail' in error ? (error as {detail?:{code?:string}}).detail : undefined;
@@ -725,6 +728,16 @@ export class FeishuChannel {
     };
     const updateReply = (card:ChannelCard) => replyOrUpdate(card,'reply',undefined,false);
     if(a.action==='resource_rejected'){const text={unsupported:'仅支持图片（PNG/JPG/GIF/WebP）、PDF 文档，以及常见 UTF-8 文本/代码文件（.txt/.md/.json/.yaml/.log/.py/.ts 等）。',size:'文本附件为空或超过 1 MiB（图片/PDF 上限 20 MiB），未提交。',encoding:'文本/代码附件不是有效 UTF-8 或包含 NUL 字节，未提交。'}[a.reason];await reply({title:'附件未提交',text,actions:[]});return {status:'rejected',reason:a.reason};}
+    if (a.action === 'bridge_command_notice') {
+      await reply({
+        title: a.command,
+        text: a.command === '/pause'
+          ? '统一桥接不会把 `/pause` 转发给 Agent。要停止正在生成的回复，请发送 `/stop`，或在「会话控制」中停止。要暂停推送，请在「会话控制」中选择「暂停通知」。'
+          : '统一桥接会自动同步。要重新接收推送，请在「会话控制」中选择「恢复通知」。',
+        actions: bound ? [{label:'会话控制',value:{action:'panel'}}] : [],
+      });
+      return {status:'guidance'};
+    }
     if (a.action === 'command_error') {
       await reply({
         title: '命令参数有误',
@@ -1204,10 +1217,10 @@ export class FeishuChannel {
   }
 
   /** Poll using the bound owner's current authorization. Timer wakes share this flight. */
-  sync(destination: string): Promise<void> {
+  sync(destination: string, replayHistory = false): Promise<void> {
     const active = this.topicSyncs.get(destination);
     if (active) return active;
-    const work = (async () => { while (await this.syncTopic(destination)) { /* advance the topic cursor */ } })()
+    const work = (async () => { while (await this.syncTopic(destination, replayHistory)) { /* advance the topic cursor */ } })()
       .finally(() => this.topicSyncs.delete(destination));
     this.topicSyncs.set(destination, work);
     return work;
@@ -1221,7 +1234,7 @@ export class FeishuChannel {
     return (row?.synced_status || (String(row?.synced_title ?? '').startsWith('🔵') ? 'running' : '')) === 'running';
   }
 
-  private async syncTopic(destination: string): Promise<boolean> {
+  private async syncTopic(destination: string, replayHistory: boolean): Promise<boolean> {
     const row=this.db.prepare('SELECT session_id,binding_id,revision,access_mode FROM channel_bindings WHERE destination=?').get(destination) as {session_id:string;binding_id:string;revision:number;access_mode:'read_only'|'interactive'}|undefined; if(!row) throw new Error('destination is not bound'); const sessionId=row.session_id, scope=JSON.stringify(row);
     const syncGuard=()=>this.checkBinding(destination,sessionId,scope);
     const scopeKey: [string, string, string] = [destination, sessionId, scope];
@@ -1275,6 +1288,19 @@ export class FeishuChannel {
     const allowedPush = () => this.allowTurnPush(destination,sessionId,scope);
     const remember = this.db.prepare('INSERT OR REPLACE INTO channel_known_messages VALUES (?,?,?,?)');
     const known = this.db.prepare('SELECT revision FROM channel_known_messages WHERE destination=? AND session_id=? AND message_id=?');
+    const pushSnapshot = <T extends SessionSnapshot>(snapshot: T & { historyBaselineMessageIds?: string[] }) => {
+      const baseline = replayHistory ? undefined : snapshot.historyBaselineMessageIds;
+      const skipTurnIds = new Set<string>();
+      if (!baseline?.length) return { snapshot, skipTurnIds };
+      const history = new Set(baseline);
+      const messages = snapshot.messages.filter(message => {
+        if (!history.has(message.messageId)) return true;
+        skipTurnIds.add(message.turnId);
+        return false;
+      });
+      for (const message of messages) if (message.role === 'assistant') skipTurnIds.delete(message.turnId);
+      return { snapshot: { ...snapshot, messages, turns: snapshot.turns?.filter(turn => !skipTurnIds.has(turn.turnId)) }, skipTurnIds };
+    };
     const unseen = (m: Message) => Number((known.get(destination,sessionId,m.messageId) as {revision:number}|undefined)?.revision ?? -1) < m.revision;
     const isCliReadonly = (session: Session) => this.accessMode(destination) === 'read_only' || session.status === 'read_only';
     const readonlyPatchIntervalMs = (() => {
@@ -1383,7 +1409,7 @@ export class FeishuChannel {
       const displayLive = liveRunning && (hasWork || Boolean(live?.previewText));
       if (!active && !routes.length && (!cliReadonly || !this.channelOptions.readReadonlyLiveTurn)) return result();
       if (!snapshot && !active && !displayLive) return result(liveRunning);
-      const snap = snapshot ?? (await this.service.getSnapshot(sessionId)).value;
+      const snap = snapshot ?? pushSnapshot((await this.service.getSnapshot(sessionId)).value).snapshot;
       await syncGuard();
       const ordered = [...snap.messages].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
       const routesByAnchor = new Map(routes.map(route => [route.anchor_id, route]));
@@ -1695,12 +1721,15 @@ export class FeishuChannel {
         }
         const snapshot=await this.service.getSnapshot(sessionId); await syncGuard();
         for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
-        const messageIds = new Set(events.events.filter(event => event.type === 'message.updated').map(event => event.objectId));
-        const userMessages = snapshot.value.messages.filter(message => message.role === 'user' && messageIds.has(message.messageId) && unseen(message));
+        const { snapshot: push, skipTurnIds } = pushSnapshot(snapshot.value);
+        const deliveryEvents = events.events.filter(event => !skipTurnIds.has(event.objectId));
+        const messageIds = new Set(deliveryEvents.filter(event => event.type === 'message.updated').map(event => event.objectId));
+        const userMessages = push.messages.filter(message => message.role === 'user' && messageIds.has(message.messageId) && unseen(message));
         await deliverCliPrompts(snapshot.value.session, userMessages);
-        const messages = snapshot.value.messages.filter(message => message.role === 'assistant' && messageIds.has(message.messageId) && unseen(message));
-        const roResult = await syncReadonlyLiveCard(snapshot.value.session, snapshot.value, events.events);
-        const unseenPostDeferred = snapshot.value.messages.filter(
+        const messages = push.messages.filter(message => message.role === 'assistant' && messageIds.has(message.messageId) && unseen(message));
+        const roResult = await syncReadonlyLiveCard(push.session, push, deliveryEvents);
+        for (const id of skipTurnIds) roResult.skipTurnIds.add(id);
+        const unseenPostDeferred = push.messages.filter(
           (message) =>
             message.role === 'assistant' &&
             message.final &&
@@ -1714,18 +1743,18 @@ export class FeishuChannel {
           ...messages.filter(message => !roResult.handledIds.has(message.messageId) && !roResult.skipTurnIds.has(message.turnId || message.messageId)),
           ...unseenPostDeferred,
         ];
-        await this.turnCards.sync(scopeKey, snapshot.value, events.events, remainingMessages, allowedPush, undefined, {
+        await this.turnCards.sync(scopeKey, push, deliveryEvents, remainingMessages, allowedPush, undefined, {
           isCliReadonly: isCliReadonly(snapshot.value.session), skipTurnIds: roResult.skipTurnIds,
         });
         await syncGuard();
         await syncTitle(snapshot.value, roResult.liveRunning);
         if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
         for (const message of remainingMessages) if (message.final) remember.run(destination,sessionId,message.messageId,message.revision);
-        for (const message of snapshot.value.messages) if (message.final && roResult.handledIds.has(message.messageId)) remember.run(destination,sessionId,message.messageId,message.revision);
+        for (const message of push.messages) if (message.final && roResult.handledIds.has(message.messageId)) remember.run(destination,sessionId,message.messageId,message.revision);
         let retryCount=0; let firstRetry='';
-        const visible=events.events.filter(event=>!eventTypes.length || eventTypes.includes(event.type));
+        const visible=deliveryEvents.filter(event=>!eventTypes.length || eventTypes.includes(event.type));
         const hasTurnFailure=visible.some(event=>event.type==='turn.updated' && (event.data as {status?:string}|null)?.status==='failed');
-        for (const event of events.events) {
+        for (const event of deliveryEvents) {
           await syncGuard();
           if (event.type === 'message.updated' || event.type === 'tool.updated' || event.type === 'artifact.available') continue;
         // The reply card presents terminal status. Interruption feedback also reports residual background work.
@@ -1765,12 +1794,14 @@ export class FeishuChannel {
       const snapshot = await this.service.getSnapshot(sessionId); await syncGuard();
       await syncTitle(snapshot.value);
       if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
+      const { snapshot: push, skipTurnIds } = pushSnapshot(snapshot.value);
       if (expiredFrom === undefined) this.turnCards.baseline(scopeKey,snapshot.cursor);
       if (expiredFrom !== undefined) {
-        await deliverCliPrompts(snapshot.value.session, snapshot.value.messages.filter(m => m.role === 'user' && unseen(m)));
+        await deliverCliPrompts(snapshot.value.session, push.messages.filter(m => m.role === 'user' && unseen(m)));
       }
-      const roResult = await syncReadonlyLiveCard(snapshot.value.session, snapshot.value, [], expiredFrom === undefined);
-      await this.turnCards.sync(scopeKey, snapshot.value, [], snapshot.value.messages.filter(m =>
+      const roResult = await syncReadonlyLiveCard(push.session, push, [], expiredFrom === undefined);
+      for (const id of skipTurnIds) roResult.skipTurnIds.add(id);
+      await this.turnCards.sync(scopeKey, push, [], push.messages.filter(m =>
         m.role === 'assistant' && !roResult.skipTurnIds.has(m.turnId || m.messageId) && (expiredFrom !== undefined ? unseen(m) : !m.final &&
           snapshot.value.turnProgress?.timing.some(t => t.turnId === m.turnId && t.liveStartSequence !== null && t.liveEndSequence === null))),
         allowedPush, expiredFrom, { isCliReadonly: isCliReadonly(snapshot.value.session), skipTurnIds: roResult.skipTurnIds });

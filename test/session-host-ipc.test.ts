@@ -3,6 +3,7 @@ import { chmodSync, chownSync, lstatSync, mkdtempSync, rmSync, symlinkSync } fro
 import { createConnection, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { collectSnapshot, SessionHostClient, type ClientOptions, type HostEvent } from '../src/unified/session-host/client.js';
@@ -483,6 +484,63 @@ test('transfers chunked binary attachments and large JSON payloads and rejects c
     ref, digest: commandDigest('echo', null, payload),
   }), /chunk payload integrity failure/);
   assert.deepEqual(await raw.request('receipt', { lease: grant.lease, operationId: 'bad-chunk' }), { state: 'absent' });
+});
+
+test('v1 read-only queries validate the lease and never journal or extend idle work', async t => {
+  const validated: string[] = [];
+  const executed: string[] = [];
+  const { server, journal, secret } = await fixture(t, {}, {
+    capabilities: { steer: 'unsupported' },
+    validateCommand(command) { validated.push(command.kind); },
+    execute(command) {
+      executed.push(command.kind);
+      return command.kind === 'readArtifact' ? { providerRejection: { code: 'unsupported' } } : command.kind;
+    },
+  }, false);
+  const peer = inProcessPeer(t, server);
+  const request = async (method: string, params: Fields) => {
+    const id = peer.send(method, params);
+    await server['serial'];
+    const reply = peer.replies.get(id);
+    assert.ok(reply && !('method' in reply));
+    if ('error' in reply) throw new HostError(reply.error.code, reply.error.message);
+    return reply.result;
+  };
+  const handshake = { versions: [1], key, clientNonce: nonce(), clientId: 'bridge-query', bridgeEpoch: 1 };
+  const greeting = object(await request('hello', handshake));
+  const params = { ...handshake, instanceId, hostNonce: String(greeting.hostNonce) };
+  const attachment = object(await request('attach', { ...params, lastSeq: null, expectedRef: ref,
+    clientMac: handshakeMac(Buffer.from(secret, 'hex'), 'client', params) }));
+  const client = Object.assign(Object.create(SessionHostClient.prototype),
+    { request, greeting, attachment, currentRef: ref }) as SessionHostClient;
+  assert.equal(client.hello.version, 1);
+  assert.equal(client.supportsQuery, true);
+  Object.assign(client, { greeting: { ...greeting, capabilities: { steer: 'unsupported' } } });
+  assert.equal(client.supportsQuery, false);
+  Object.assign(client, { greeting });
+
+  const idleSince = server['lastWork'];
+  const db = new DatabaseSync(journal.path, { readOnly: true });
+  try {
+    const dataVersion = db.prepare('PRAGMA data_version').get()?.data_version;
+    const kinds = ['getContextUsage', 'read', 'listModels', 'listArtifacts', 'readArtifact', 'inspectTurnResidual'];
+    for (const kind of kinds) {
+      assert.deepEqual(await client.query(kind, {}), {
+        result: kind === 'readArtifact' ? { providerRejection: { code: 'unsupported' } } : kind,
+      });
+    }
+    for (const kind of ['resume', 'input', 'snapshot']) await assert.rejects(client.query(kind, {}), hasCode('invalid_request'));
+    const read = { ...attachment, ref, kind: 'read', args: {} };
+    await assert.rejects(request('query', { ...read, lease: 'stale' }), hasCode('fenced'));
+    await assert.rejects(request('query', { ...read, ref: [...ref.slice(0, -1), 'other'] }), hasCode('identity_mismatch'));
+    await assert.rejects(request('query', { ...read, connectionGeneration: -1 }), hasCode('fenced'));
+    await assert.rejects(request('query', { ...read, controlGeneration: -1 }), hasCode('fenced'));
+    assert.equal(server['lastWork'], idleSince);
+    assert.deepEqual(validated, kinds);
+    assert.deepEqual(executed, kinds);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+    assert.equal(db.prepare('PRAGMA data_version').get()?.data_version, dataVersion);
+  } finally { db.close(); }
 });
 
 test('shutdown and retired-release GC wait for turns, interactions, residuals, wakeups, subagents, and terminal ack', async t => {
