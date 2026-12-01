@@ -384,8 +384,11 @@ export class FeishuSessionBinding {
   private discardPendingUpgrade(operationId: string): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(operationId);
-      this.completePending(operationId);
+      const pending = this.db.prepare('SELECT state FROM channel_pending WHERE operation_id=?').get(operationId) as { state?: string } | undefined;
+      if (pending?.state !== 'completed') {
+        this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE operation_id=?').run(operationId);
+        this.completePending(operationId);
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -611,6 +614,7 @@ export class FeishuSessionBinding {
     const replace = !existing || existing.session_id !== sessionId;
     const initialCursor = draft?.initial_prompt ? await this.initialEmptyCursor(sessionId) : undefined;
     let finalScope: string;
+    const adoptedUpgradeIds: string[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (targetScope !== this.channel.scope(destination) || pending.scope !== this.channel.scope(source)) throw new BindingExpired('binding changed');
@@ -628,6 +632,26 @@ export class FeishuSessionBinding {
       const card = sessionCard(displaySession,this.channel.accessMode(destination),
         promptTitle && session.status === 'idle' ? '准备提交首条任务' : undefined);
       this.rememberDelivery(op.operationId,destination,session,finalScope,original,card);
+      if (replace) {
+        this.db.prepare('DELETE FROM channel_upgrade_pending_inputs WHERE destination=? AND operation_id!=?').run(destination, op.operationId);
+      } else if (destination === source && mode === 'interactive') {
+        const priorUpgrades = this.db.prepare(`SELECT u.operation_id, u.envelope
+          FROM channel_upgrade_pending_inputs u
+          JOIN channel_pending p USING(operation_id)
+          JOIN channel_pending_scope s USING(operation_id)
+          WHERE u.operation_id!=? AND u.destination=? AND u.session_id=? AND p.state='pending'
+            AND p.kind='session' AND p.mode='interactive' AND s.scope=?
+            AND json_extract(u.envelope,'$.identity.source')=? AND json_extract(u.envelope,'$.identity.subject')=?
+          ORDER BY u.rowid ASC`).all(
+            op.operationId, destination, sessionId, pending.scope, original.identity.source, original.identity.subject
+          ) as Array<{ operation_id: string; envelope: string }>;
+        for (const prior of priorUpgrades) {
+          this.completePending(prior.operation_id);
+          this.db.prepare("INSERT OR IGNORE INTO channel_binding_deliveries VALUES (?,?,?,?,?,?,?,'completed')")
+            .run(`${prior.operation_id}:topic-reply`, prior.operation_id, destination, sessionId, finalScope, prior.envelope, JSON.stringify(card));
+          adoptedUpgradeIds.push(prior.operation_id);
+        }
+      }
       if (draft) {
         this.drafts.settle(op.operationId,'completed');
         if (initialCursor) {
@@ -654,6 +678,9 @@ export class FeishuSessionBinding {
     if (deliverNow) {
       const child = await this.advanceFirstPrompt(op.operationId);
       if (child) return child;
+      for (const priorId of adoptedUpgradeIds) {
+        await this.advanceUpgradePendingInput(priorId);
+      }
       const upgradeChild = await this.advanceUpgradePendingInput(op.operationId);
       await this.flushDeliveries(op.operationId);
       if (upgradeChild) return upgradeChild;
@@ -910,7 +937,7 @@ export class FeishuSessionBinding {
       .all() as Array<{operation_id:string}>).map(row=>row.operation_id);
     const recovery = new Set([...this.drafts.firstPromptOperations(), ...rows('channel_pending'), ...rows('channel_binding_deliveries')]);
     for (const row of this.db.prepare(`SELECT p.operation_id FROM channel_upgrade_pending_inputs p
-      JOIN channel_pending c USING(operation_id) WHERE c.state='completed'`).all()) {
+      JOIN channel_pending c USING(operation_id) WHERE c.state='completed' ORDER BY p.rowid ASC`).all()) {
       recovery.add(String(row.operation_id));
     }
     const errors: unknown[] = [];

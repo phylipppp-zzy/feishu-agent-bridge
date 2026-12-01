@@ -673,7 +673,18 @@ export class UnifiedCore implements UnifiedService {
       if (!restored.applied) return fail('stale_revision', 'hosted restore state changed');
       if (newOffset) port.setHostedGenerationOffset?.(current.native, newOffset);
       else if (replacingHost) port.setHostedGenerationOffset?.(current.native, null);
-      await port.commitAck(current.native, attachment.barrierSeq);
+      try {
+        await port.commitAck(current.native, attachment.barrierSeq);
+      } catch (error) {
+        const code = error instanceof StoreError
+          ? error.detail.code
+          : typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code : '';
+        if (code === 'fenced' || code === 'control_conflict' || code === 'outcome_unknown') {
+          return fail('outcome_unknown', 'hosted barrier acknowledgement interrupted');
+        }
+        throw error;
+      }
       if (port.hostedInstanceId && port.hostedInstanceId(current.native) !== attachment.instanceId) {
         return fail('temporarily_unavailable', 'hosted session disconnected during barrier acknowledgement');
       }

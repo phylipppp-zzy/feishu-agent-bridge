@@ -1211,6 +1211,89 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.equal(readPending(), undefined);
   });
 
+  test('replacement host expiring a bridge-pending interaction across generation offset shift does not wedge recovery', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const id = f.session.sessionId;
+    assert.equal(store.getInteraction(f.nativeInteraction.interactionId).status, 'awaiting_answer');
+    f.setInstance('replacement-host-expired');
+    f.live.connectionGeneration = 1;
+    f.live.controlGeneration = 1;
+    f.live.interactions = [{
+      ...f.nativeInteraction,
+      connectionGeneration: 1,
+      status: 'expired',
+      nativeResult: null,
+    }];
+    await core.restoreInteractive(id, identity, async () => true);
+    assert.equal(store.getInteraction(f.nativeInteraction.interactionId).status, 'expired');
+    assert.equal(store.getInteraction(f.nativeInteraction.interactionId).connectionGeneration, 5);
+
+    const activeShift = {
+      ...f.nativeInteraction,
+      interactionId: f.nativeInteraction.interactionId,
+      connectionGeneration: store.connectionGeneration(id),
+      status: 'awaiting_answer' as const,
+      nativeResult: null,
+    };
+    const updated = store.getSession(id);
+    assert.throws(() => store.commitHostedRestore({
+      sessionId: id,
+      expectedRevision: updated.revision,
+      controlGeneration: updated.control.generation,
+      instanceId: 'replacement-host-expired',
+      barrierSeq: 9,
+      releaseDir,
+      snapshot: {
+        session: { ...updated, native: ref },
+        connectionGeneration: store.connectionGeneration(id),
+        controlGeneration: updated.control.generation,
+        turns: [],
+        messages: [],
+        interactions: [activeShift],
+        toolProgress: [],
+        activeTurnId: null,
+        hasResidual: false,
+        residualUnknown: false,
+      },
+      replayedEvents: [],
+      applyObservation: () => {},
+    }), /hosted request identity changed/);
+  });
+
+  test('fenced lease revocation on barrier ACK preserves first-takeover input and a second takeover adopts it in FIFO order', async t => {
+    const f = await sessionFixture(t, undefined, true);
+    const { store, core, channel } = f.runtime;
+    const id = f.session.sessionId;
+    finishFixtureWork(f);
+    f.live.session = { ...f.live.session!, status: 'idle' };
+    channel.importMigrationBinding('fenced-ack-upgrade', { destination, sessionId: id, bindingId: 'readonly', owner: identity });
+    using db = new DatabaseSync(f.runtime.config.channelDb);
+    const submit = t.mock.method(core, 'submitInput');
+
+    // Message A hits HostError('fenced') during commitAck -> classified as outcome_unknown and preserved.
+    f.failAck(Object.assign(new Error('lease fenced during barrier ack'), { code: 'fenced' }));
+    const resA = await channel.handle({ eventId: 'msg-a', destination, identity }, { action: 'input', mode: 'new', text: 'first message A' });
+    assert.deepEqual(resA, { status: 'unknown', reason: 'outcome_unknown' });
+    assert.equal(channel.accessMode(destination), 'read_only');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM channel_upgrade_pending_inputs').get()?.n, 1);
+    assert.equal(submit.mock.callCount(), 0);
+
+    // Before background recovery runs, Message B succeeds on the same binding and adopts Message A in FIFO order.
+    f.failAck();
+    await channel.handle({ eventId: 'msg-b', destination, identity }, { action: 'input', mode: 'new', text: 'second message B' });
+    assert.equal(channel.accessMode(destination), 'interactive');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM channel_upgrade_pending_inputs').get()?.n, 0);
+    assert.equal(submit.mock.callCount(), 2);
+    assert.deepEqual(submit.mock.calls.map(c => c.arguments[0].blocks), [
+      [{ type: 'text', text: 'first message A' }],
+      [{ type: 'text', text: 'second message B' }],
+    ]);
+    assert.notEqual(submit.mock.calls[0]!.arguments[0].context.operationId, submit.mock.calls[1]!.arguments[0].context.operationId);
+    assert.ok(store.getOperation(submit.mock.calls[0]!.arguments[0].context.operationId).action === 'submitInput');
+    assert.ok(store.getOperation(submit.mock.calls[1]!.arguments[0].context.operationId).action === 'submitInput');
+  });
+
   test('upgrade input survives a transient submit failure and is registered once on sync retry', async t => {
     const f = await sessionFixture(t, undefined, true);
     const { store, core, channel } = f.runtime;
