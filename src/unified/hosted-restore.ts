@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type { HostedContinuityPort, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, type Interaction, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
 import { contractError } from './errors.js';
 import { HostedPlatformPort, localHostedRead, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
-import { sameRef } from './session-host/protocol.js';
-import { SessionHostRegistry } from './session-host/registry.js';
-import { SessionHostJournal } from './session-host/journal.js';
+import { errno, HostError, sameRef, sessionKey, string } from './session-host/protocol.js';
+import { inspectReadOnly, SessionHostJournal } from './session-host/journal.js';
 
 const tuple = (ref: NativeSessionRef) => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId] as const;
 
@@ -82,14 +82,26 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
     return port;
   };
   const readReceipt = (ref: NativeSessionRef, instanceId: string, operationId: string) => {
-    const registry = new SessionHostRegistry(options.stateDir);
+    const native = tuple(ref);
+    let key: string | undefined;
     try {
-      const current = registry.getInstanceByRef(tuple(ref));
-      if (!current || current.instanceId !== instanceId) return undefined;
-      const journal = new SessionHostJournal(options.stateDir, current.key);
-      try { return journal.getOperation(operationId); }
-      finally { journal.close(); }
-    } finally { registry.close(); }
+      key = inspectReadOnly(join(options.stateDir, 'session-host', 'registry.sqlite'), db => {
+        const matches = db.prepare(`SELECT k.host_key, k.create_operation_id, h.instance_id, h.state, h.protocol_version
+          FROM session_keys k LEFT JOIN host_instances h USING (host_key)
+          WHERE k.provider=? AND k.host_id=? AND k.service_id=? AND k.native_session_id=?`).all(...native);
+        const active = matches.filter(row => row.state !== null && row.state !== 'closed');
+        const bound = matches.filter(row => row.create_operation_id !== null);
+        if (active.length > 1 || (!active.length && bound.length > 1)) throw new HostError('identity_mismatch');
+        const current = active[0] ?? bound[0] ?? matches.find(row => row.host_key === sessionKey(native));
+        if (current?.instance_id !== instanceId) return undefined;
+        if (current.protocol_version !== 1) throw new HostError('version_mismatch');
+        return string(current.host_key, 'host key');
+      }, true);
+    } catch (error) {
+      if (errno(error, 'ENOENT')) return undefined;
+      throw error;
+    }
+    return key === undefined ? undefined : SessionHostJournal.readOperationReadOnly(options.stateDir, key, operationId);
   };
   const hosted = {
     hostedContinuity: true,

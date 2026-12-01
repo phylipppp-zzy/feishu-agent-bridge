@@ -122,7 +122,8 @@ export async function runSessionHost(
           isReleaseRetired: () => registry.getInstanceByKey(options.key)?.state === 'draining',
           onError: error => console.error('Session host internal failure (' + (error instanceof HostError ? error.code : 'internal') + ')'),
         });
-        const shutdown = () => { void server.close(); };
+        let signalled = false;
+        const shutdown = () => { signalled = true; void server.close(); };
         try {
           await server.listen();
           writePrivateAtomic(paths.metadata, json(metadata));
@@ -135,6 +136,13 @@ export async function runSessionHost(
           process.removeListener('SIGTERM', shutdown);
           process.removeListener('SIGINT', shutdown);
           await server.close();
+        }
+        try {
+          journal.pruneTerminalQueryOperations({ minAgeMs: 0, batchSize: 500, maxBatches: 20 });
+          const result = journal.compactOnShutdown({ freelistThresholdBytes: 4 * 1024 * 1024, maxMainBytesForVacuum: 64 * 1024 * 1024, checkpointOnly: signalled });
+          if (result === 'deferred_to_offline_gc') console.warn('Session host journal: ' + result);
+        } catch (error) {
+          console.warn('Session host journal maintenance failed: ' + (error instanceof Error ? error.message : String(error)));
         }
       } finally {
         try {
