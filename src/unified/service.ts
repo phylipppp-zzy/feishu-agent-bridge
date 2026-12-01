@@ -7,6 +7,7 @@ import { contractError, isProviderRejection, type ContractError } from './errors
 import { recoveryReleaseConfirmed, responseLeaseKey, StoreError, UnifiedStore } from './store.js';
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import { sameRef } from './session-host/protocol.js';
+import type { HostedRuntimeEvent } from './runtime-observation-shadow.js';
 
 /** Authentication is supplied by the channel; an identity string alone is never trusted. */
 export type Authorize = (identity: WriteContext['identity'], session: Session, action: string) => boolean;
@@ -131,6 +132,10 @@ export class UnifiedCore implements UnifiedService {
   private readonly survivedHostedRestore = new Set<string>();
   private dispatchStopped = false;
   onHostedVerificationRequired?: (sessionId: string) => void;
+  onHostedRuntimeEvent?: (event: HostedRuntimeEvent) => void;
+  private publishHostedRuntimeEvent(event: HostedRuntimeEvent): void {
+    try { this.onHostedRuntimeEvent?.(event); } catch { /* Passive observation must not affect continuity. */ }
+  }
   isPendingHostedVerification(id: string): boolean { return this.pendingHostedVerification.has(id); }
   didHostedSessionSurvive(id: string): boolean { return this.survivedHostedRestore.has(id); }
   isHostedProvider(provider: Provider): boolean {
@@ -140,6 +145,7 @@ export class UnifiedCore implements UnifiedService {
   stopDispatch(): void { this.dispatchStopped = true; }
   private fenceHostedSession(id: string): void {
     this.pendingHostedVerification.add(id);
+    this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
     this.onHostedVerificationRequired?.(id);
   }
   recoverSkippedHostedSession(id: string): void {
@@ -200,8 +206,12 @@ export class UnifiedCore implements UnifiedService {
               if (this.closed || this.store.isDetached(mapped.sessionId) || this.store.recoveryQuarantined(mapped.sessionId) ||
                   this.pendingHostedVerification.has(mapped.sessionId)) return;
               const accepted: PlatformObservation[] = [];
-              this.store.commitHostedObservation(mapped.sessionId, event.instanceId, event.seq,
+              const committed = this.store.commitHostedObservation(mapped.sessionId, event.instanceId, event.seq,
                 () => this.applyObservationInTransaction(observation, accepted, true));
+              if (committed && this.onHostedRuntimeEvent) this.publishHostedRuntimeEvent({
+                source: 'hosted_observation', sessionId: mapped.sessionId, ref: observation.ref,
+                instanceId: event.instanceId, seq: event.seq, ...(observation.type === 'turn' ? { turn: observation.turn } : {}),
+              });
               this.publishObservations(accepted);
               await port.commitAck?.(observation.ref, event.seq);
             });
@@ -477,6 +487,7 @@ export class UnifiedCore implements UnifiedService {
         if (!port.attachHosted) return fail('temporarily_unavailable', 'hosted continuity unavailable');
         if (existing) {
           this.store.abandonHostedSession(existing.sessionId);
+          this.publishHostedRuntimeEvent({ source: 'reset', sessionId: existing.sessionId });
           port.setHostedGenerationOffset?.(ref, null);
           this.pendingHostedVerification.add(existing.sessionId);
         }
@@ -613,6 +624,7 @@ export class UnifiedCore implements UnifiedService {
     resumedAttachment?: { offset: HostedGenerationOffset | null }): Promise<boolean> {
     const id = current.sessionId;
     this.pendingHostedVerification.add(id);
+    this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
     try {
       if (!port.attachHosted || !port.commitAck) return fail('temporarily_unavailable', 'hosted continuity unavailable');
       const valid = async () => !this.closed && await authorized() && !this.closed &&
@@ -690,6 +702,12 @@ export class UnifiedCore implements UnifiedService {
       }
       this.pendingHostedVerification.delete(id);
       this.preResumeRecoveryFailures.delete(id);
+      if (this.onHostedRuntimeEvent) this.publishHostedRuntimeEvent({
+        source: 'hosted_attach', sessionId: id, ref: current.native, instanceId: attachment.instanceId,
+        seq: attachment.barrierSeq, ...(projection.snapshot
+          ? { activeTurnId: projection.snapshot.activeTurnId }
+          : { replayFromSeq: cursor!.lastSeq, replayedEvents: projection.replayedEvents }),
+      });
       this.publishObservations(accepted);
       return true;
     } catch (error) {
@@ -716,6 +734,7 @@ export class UnifiedCore implements UnifiedService {
       if (isHostedContinuity(port) && port.probe && port.attachHosted) {
         const unfinished = this.store.hasUnfinishedSessionWork(id);
         this.pendingHostedVerification.add(id);
+        this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
         const probe = await port.probe(current.native);
         if (probe.status === 'alive') {
           const prior = this.store.getHostedCursor(id);
@@ -728,6 +747,7 @@ export class UnifiedCore implements UnifiedService {
             return 'restored';
           }
           await port.detachHosted?.(current.native).catch(() => {});
+          this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
         }
         this.survivedHostedRestore.delete(id);
         if (this.closed || !await stillAuthorized() || !this.authorize(identity, this.store.getSession(id), 'attachSession') ||
@@ -738,6 +758,7 @@ export class UnifiedCore implements UnifiedService {
           return 'deferred';
         }
         this.store.abandonHostedSession(id);
+        this.publishHostedRuntimeEvent({ source: 'reset', sessionId: id });
         this.store.recoverAbandonedInFlightForSession(id, Infinity);
         port.setHostedGenerationOffset?.(current.native, null);
         this.pendingHostedVerification.delete(id);
@@ -1093,6 +1114,7 @@ export class UnifiedCore implements UnifiedService {
         prepared = true;
         if (cursor?.instanceId !== attachment.instanceId) {
           this.store.abandonHostedSession(session.sessionId);
+          this.publishHostedRuntimeEvent({ source: 'reset', sessionId: session.sessionId });
           port.setHostedGenerationOffset?.(session.native, null);
           const native = attachment.snapshot?.state.data as HostedLiveSnapshot | undefined;
           // A brand new host may have no session snapshot until the provider connects.

@@ -1442,6 +1442,12 @@ export class UnifiedStore {
     return Number(row.event_seq);
   }
   initialCursor(sessionId:string):string {this.session(sessionId);return encodeCursor(sessionId,0);}
+  latestMessageRole(sessionId: string): 'user' | 'assistant' | 'system' | null {
+    const row = this.row("SELECT json_extract(value, '$.role') AS role FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1", sessionId);
+    if (!row || row.role === 'tool') return null;
+    if (row.role === 'user' || row.role === 'assistant' || row.role === 'system') return row.role;
+    throw new Error('invalid stored message role');
+  }
   snapshot(sessionId: string): Snapshot<SessionSnapshot & { turns: Turn[]; historyBaselineMessageIds?: string[] }> { return this.readTransaction(() => {
     const session = this.session(sessionId);
     const messages = (this.db.prepare('SELECT value FROM messages WHERE session_id=? ORDER BY rowid').all(sessionId) as Record<string, unknown>[]).map(r => parse<Message>(r.value));
