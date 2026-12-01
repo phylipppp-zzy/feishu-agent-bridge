@@ -22,7 +22,7 @@ import { TestLaneRuntime } from './test-lane.js';
 import { ArtifactRegistry } from './artifact-registry.js';
 import { EnrichedPort, nativeRefKey } from './port-enrichment.js';
 import { localFileLinks } from '../claude/deliver.js';
-import { payloadDigest, type Identity, type Session, type Message, type Provider } from './contracts.js';
+import { payloadDigest, type Identity, type Session, type Message, type Provider, type Snapshot, type SessionSnapshot } from './contracts.js';
 import { AgyAdapter } from './agy-adapter.js';
 import { AgyCatalog } from './agy-catalog.js';
 import { AgyQuotaClient, type AgyQuotaSnapshot } from './agy-quota.js';
@@ -1714,12 +1714,17 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
           if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId)) continue;
           if(!showAutoTitles && (provider==='codex' || provider==='agy') && activePrivateCandidates.has(payloadDigest(item.native))){const current=r.store.getSession(session.sessionId);if(current.status!=='read_only'||current.control.input==='available')continue;r.channel.markAutoPrivateTitle(item.native);const title=`${providerTitlePrefix(provider)} 会话 · ${payloadDigest(item.native).slice(0,8)}`;if(current.title!==title)r.store.updateSession({...current,title,revision:current.revision+1},current.revision,current.control.generation);}
           if(provider==='claude' && oldCandidates.has(payloadDigest(item.native))){const mark=watermarkFor(item);if(mark===null)continue;await activityClaude(item,[],mark,clock());if(r.channel.isAutoUncertain(target,item.native) || !r.acceptsBackgroundWork())continue;}
-          let activityBaseline:{cursor:string;oldIds:string[]}|undefined;
-          if((provider==='codex' || provider==='agy') && oldCandidates.has(payloadDigest(item.native))){if(r.channel.isAutoUncertain(target,item.native))continue;const mark=watermarkFor(item);if(mark===null)continue;const prior=await r.core.getSnapshot(session.sessionId);const base=bases.find(p=>p.provider===provider)!;const evidence=provider==='codex' ? await readCodexActivity(base,item.native,mark,clock()) : await readAgyActivity(base,item.native,mark,clock());if(evidence.status==='future'){r.channel.markAutoUncertain(target,item.native);continue;}if(evidence.status!=='proven'||!evidence.snapshot||!evidence.oldMessageIds||!evidence.newMessageIds||!evidence.oldTurns||!r.acceptsBackgroundWork())continue;const raw=evidence.snapshot;if(payloadDigest(raw.session.native)!==payloadDigest(item.native)||!trusted(raw.session)||!pin(raw.session))throw new Error('invalid native session');const ids=new Set(raw.messages.map(m=>m.messageId));if(prior.value.messages.some(m=>!ids.has(m.messageId)))continue;if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const current=r.store.getSession(session.sessionId);if(current.status!=='read_only'||current.control.input==='available')continue;if(!showAutoTitles)r.channel.markAutoPrivateTitle(item.native);const refreshedSession=showAutoTitles?raw.session:{...raw.session,title:`${providerTitlePrefix(provider)} 会话 · ${payloadDigest(item.native).slice(0,8)}`};if(!await r.core.refreshReadOnlySession(session.sessionId,{...raw,session:refreshedSession}))continue;if(!r.acceptsBackgroundWork()||r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const after=await r.core.getSnapshot(session.sessionId);if(!r.acceptsBackgroundWork()||r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const safeCurrent=r.store.getSession(session.sessionId);if(safeCurrent.status!=='read_only'||safeCurrent.control.input==='available')continue;r.store.baselineReadonlyTurns(session.sessionId,evidence.oldTurns.map(t=>({...t,sessionId:session!.sessionId})));const preexisting=new Set(prior.value.messages.map(m=>m.messageId)),newIds=new Set(evidence.newMessageIds);for(const m of after.value.messages)if(preexisting.has(m.messageId)&&newIds.has(m.messageId))r.store.putMessage({...m,revision:m.revision+1},m.revision,'history_only');activityBaseline={cursor:prior.cursor,oldIds:evidence.oldMessageIds};}
+          let activityBaseline: { snapshot: Snapshot<SessionSnapshot>; provenNewIds: readonly string[] } | undefined;
+          if((provider==='codex' || provider==='agy') && oldCandidates.has(payloadDigest(item.native))){if(r.channel.isAutoUncertain(target,item.native))continue;const mark=watermarkFor(item);if(mark===null)continue;const prior=await r.core.getSnapshot(session.sessionId);const base=bases.find(p=>p.provider===provider)!;const evidence=provider==='codex' ? await readCodexActivity(base,item.native,mark,clock()) : await readAgyActivity(base,item.native,mark,clock());if(evidence.status==='future'){r.channel.markAutoUncertain(target,item.native);continue;}if(evidence.status!=='proven'||!evidence.snapshot||!evidence.oldMessageIds||!evidence.newMessageIds||!evidence.oldTurns||!r.acceptsBackgroundWork())continue;const raw=evidence.snapshot;if(payloadDigest(raw.session.native)!==payloadDigest(item.native)||!trusted(raw.session)||!pin(raw.session))throw new Error('invalid native session');const ids=new Set(raw.messages.map(m=>m.messageId));if(prior.value.messages.some(m=>!ids.has(m.messageId)))continue;if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const current=r.store.getSession(session.sessionId);if(current.status!=='read_only'||current.control.input==='available')continue;if(!showAutoTitles)r.channel.markAutoPrivateTitle(item.native);const refreshedSession=showAutoTitles?raw.session:{...raw.session,title:`${providerTitlePrefix(provider)} 会话 · ${payloadDigest(item.native).slice(0,8)}`};if(!await r.core.refreshReadOnlySession(session.sessionId,{...raw,session:refreshedSession}))continue;if(!r.acceptsBackgroundWork()||r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const safeCurrent=r.store.getSession(session.sessionId);if(safeCurrent.status!=='read_only'||safeCurrent.control.input==='available')continue;r.store.baselineReadonlyTurns(session.sessionId,evidence.oldTurns.map(t=>({...t,sessionId:session!.sessionId})));const after=r.store.snapshot(session.sessionId);activityBaseline={snapshot:{...after,cursor:prior.cursor},provenNewIds:evidence.newMessageIds};}
           if(provider==='claude' && oldCandidates.has(payloadDigest(item.native))){const raw=await readOldClaude(bases.find(p=>p.provider==='claude')!,item.native);if(!r.acceptsBackgroundWork())continue;if(payloadDigest(raw.session.native)!==payloadDigest(item.native) || !trusted(raw.session) || !pin(raw.session))throw new Error('invalid native session');const refreshedSession=showAutoTitles?raw.session:{...raw.session,title:`Claude 会话 · ${payloadDigest(item.native).slice(0,8)}`};if(!await r.core.refreshReadOnlySession(session.sessionId,{...raw,session:refreshedSession}))continue;} else if(!activityBaseline && !await r.core.refreshReadOnlySession(session.sessionId)) continue;
           if(!r.acceptsBackgroundWork()) continue;
-          const now=clock();let oldMessageIds:string[]|undefined;if(provider==='claude' && oldCandidates.has(payloadDigest(item.native))){if(r.channel.isAutoUncertain(target,item.native))continue;const mark=watermarkFor(item);if(mark===null)continue;const snapshot=await r.core.getSnapshot(session.sessionId);const boundary=await activityClaude(item,snapshot.value.messages,mark,now);if(!boundary || !r.acceptsBackgroundWork())continue;const index=snapshot.value.messages.findIndex(m=>m.messageId===boundary);if(index<0)continue;oldMessageIds=snapshot.value.messages.slice(0,index).map(m=>m.messageId);if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const current=r.store.getSession(session.sessionId);if(current.status!=='read_only'||current.control.input==='available')continue;if(!showAutoTitles){r.channel.markAutoPrivateTitle(item.native);const title=`Claude 会话 · ${payloadDigest(item.native).slice(0,8)}`;if(current.title!==title)r.store.updateSession({...current,title,revision:current.revision+1},current.revision,current.control.generation);}}
-          if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const provenNew=(provider==='claude'||provider==='agy'||localCodexClock) && autoWatermark!==null && Number.isSafeInteger(created) && (watermarkFor(item)!==null && created>watermarkFor(item)!) && created<=now && !r.channel.isAutoUncertain(target,item.native); await r.channel.prepareAutoBaseline(eventId,session.sessionId,provenNew,activityBaseline?.oldIds ?? oldMessageIds,activityBaseline?.cursor);
+          const now=clock();let claudeCut:typeof activityBaseline;if(provider==='claude' && oldCandidates.has(payloadDigest(item.native))){if(r.channel.isAutoUncertain(target,item.native))continue;const mark=watermarkFor(item);if(mark===null)continue;const snapshot=await r.core.getSnapshot(session.sessionId);const boundary=await activityClaude(item,snapshot.value.messages,mark,now);if(!boundary || !r.acceptsBackgroundWork())continue;const index=snapshot.value.messages.findIndex(m=>m.messageId===boundary);if(index<0)continue;claudeCut={snapshot,provenNewIds:snapshot.value.messages.slice(index).map(m=>m.messageId)};if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const current=r.store.getSession(session.sessionId);if(current.status!=='read_only'||current.control.input==='available')continue;if(!showAutoTitles){r.channel.markAutoPrivateTitle(item.native);const title=`Claude 会话 · ${payloadDigest(item.native).slice(0,8)}`;if(current.title!==title)r.store.updateSession({...current,title,revision:current.revision+1},current.revision,current.control.generation);}}
+          if(r.channel.bindingsForRestore().some(b=>b.sessionId===session!.sessionId))continue;const provenNew=(provider==='claude'||provider==='agy'||localCodexClock) && autoWatermark!==null && Number.isSafeInteger(created) && (watermarkFor(item)!==null && created>watermarkFor(item)!) && created<=now && !r.channel.isAutoUncertain(target,item.native);
+          const cut = activityBaseline ?? claudeCut ?? { snapshot: await r.core.getSnapshot(session.sessionId) };
+          await r.channel.prepareAutoBaseline(eventId, session.sessionId, {
+            ...cut, provenNewIds: 'provenNewIds' in cut ? cut.provenNewIds :
+              provenNew ? cut.snapshot.value.messages.map(m => m.messageId) : undefined,
+          });
           if(!r.acceptsBackgroundWork()) continue;
           await r.channel.handle({eventId,destination:target,identity:{source:'feishu',subject:config.ownerOpenId}},{action:'bind',sessionId:session.sessionId,mode:'read_only'});await r.channel.applyAutoBaseline(eventId);
           autoTimeoutStreaks.delete(`candidate:${provider}`);
@@ -1741,9 +1746,14 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
             if (r.channel.bindingsForRestore().some(b => b.sessionId === sessionId)) {
               if (entry.replayHistory) {
                 try {
-                  const replayed = await r.channel.replayReadonlyHistoryOnce(sessionId);
-                  backfillDone.add(key);
-                  if (replayed) break;
+                  const readonlyBindings = r.channel.bindingsForRestore().filter(b => b.sessionId === sessionId && b.accessMode === 'read_only');
+                  if (readonlyBindings.some(b => r.channel.hasPendingAutoBaseline(b.destination, sessionId))) continue;
+                  const needsHistory = readonlyBindings.some(b => !r.channel.readonlyHydrated(b.destination, sessionId));
+                  if (needsHistory && !await r.core.hydrateSessionHistory(sessionId)) continue;
+                  if (await r.channel.replayReadonlyHistoryOnce(sessionId)) {
+                    backfillDone.add(key);
+                    break;
+                  }
                 } catch (err) {
                   handleAutoFailure(`backfill-replay:${entry.provider}`, err);
                   break;
@@ -1778,12 +1788,11 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
               if (r.channel.bindingsForRestore().some(b => b.sessionId === session!.sessionId)) { backfillDone.add(key); continue; }
               if (!await r.core.refreshReadOnlySession(session.sessionId, raw)) continue;
               if (!r.acceptsBackgroundWork() || r.channel.bindingsForRestore().some(b => b.sessionId === session!.sessionId)) continue;
-              // Silent baseline (provenNew=false): history is readable via /history, zero replay of old messages, future increments deliver normally.
-              await r.channel.prepareAutoBaseline(eventId, session.sessionId, entry.replayHistory === true);
+              await r.channel.prepareAutoBaseline(eventId, session.sessionId, { replayHistory: entry.replayHistory === true });
               if (!r.acceptsBackgroundWork()) break;
               await r.channel.handle({ eventId, destination: target, identity: { source: 'feishu', subject: config.ownerOpenId } }, { action: 'bind', sessionId: session.sessionId, mode: 'read_only' });
               await r.channel.applyAutoBaseline(eventId);
-              backfillDone.add(key);
+              if (!entry.replayHistory) backfillDone.add(key);
               // Bound at most 1 backfill topic per poll cycle to stay gentle on Feishu rate limits.
               break;
             } catch (err) {
@@ -1832,13 +1841,16 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
         if(session.status==='read_only' && session.control.input!=='available' && r.isProviderUnavailable(session.native.provider)) continue;
         try {
         configure(session);
-        const baselines=r.channel.bindingsForRestore().filter(binding=>binding.sessionId===session.sessionId && binding.accessMode==='read_only' && !r.channel.readonlyHydrated(binding.destination,session.sessionId));
+        const readonlyBindings = r.channel.bindingsForRestore().filter(b => b.sessionId === session.sessionId && b.accessMode === 'read_only');
+        const baselines = readonlyBindings.filter(b => !r.channel.readonlyHydrated(b.destination, session.sessionId));
+        const hasPendingAuto = readonlyBindings.some(b => r.channel.hasPendingAutoBaseline(b.destination, session.sessionId));
+        if (hasPendingAuto) continue;
         let refreshed = false;
         if(session.status==='read_only' && session.control.input!=='available') {
           if (r.isSessionPendingInteractiveRestore(session)) continue;
           try {
             refreshed = await r.core.refreshReadOnlySession(session.sessionId, undefined, {
-              purpose: baselines.length ? 'initial_hydrate' : 'readonly_poll',
+              purpose: baselines.length ? 'initial_hydrate' : 'readonly_poll', continuousBoundaryProven: readonlyBindings.length > 0 && !baselines.length && !hasPendingAuto,
             });
             refreshTimeoutStreaks.delete(session.sessionId);
             if (session.native.provider === 'agy') {
@@ -1907,6 +1919,7 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
             try { session = runtime.store.getSession(sessionId); } catch { continue; }
             if (session.native.provider !== 'agy' || session.status !== 'read_only' || session.control.input === 'available') continue;
             if (runtime.store.isDetached(sessionId) || isMissingReadonlyProject(session) || !trusted(session)) continue;
+            if (destinations.some(dest => runtime.channel.hasPendingAutoBaseline(dest, sessionId))) continue;
             const sig = agyTranscriptSignature(session.native.nativeSessionId);
             if (!sig) continue;
             const prev = lastTranscriptStat.get(sessionId);
@@ -1920,7 +1933,7 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
               configure(session);
               const unhydrated = destinations.some(dest => !runtime.channel.readonlyHydrated(dest, sessionId));
               const refreshed = await runtime.core.refreshReadOnlySession(sessionId, undefined, {
-                purpose: unhydrated ? 'initial_hydrate' : 'readonly_poll',
+                purpose: unhydrated ? 'initial_hydrate' : 'readonly_poll', continuousBoundaryProven: !unhydrated,
               });
               for (const dest of destinations) {
                 if (refreshed && !runtime.channel.readonlyHydrated(dest, sessionId) && !runtime.channel.hasPendingAutoBaseline(dest, sessionId)) {

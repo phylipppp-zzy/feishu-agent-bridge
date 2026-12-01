@@ -993,7 +993,7 @@ export class UnifiedStore {
         prior.delete(id);
         if (persisted.has(id)) boundary = index;
       }
-      if (!prior.size && boundary >= 0 && new Set(ids).size === ids.length) {
+      if (!prior.size && (boundary >= 0 || persisted.size === 0) && new Set(ids).size === ids.length) {
         for (const id of ids.slice(boundary + 1)) if (!persisted.has(id)) appended.add(id);
       }
     }

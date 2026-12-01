@@ -1,4 +1,4 @@
-import { eventSequence, PROCESS_CARD_TEXT_DELAY_MS, TurnCardDelivery } from './turn-card-delivery.js';
+import { evaluateMessageDelivery, eventSequence, messageEventSequences, parseCursorSeqStrict, PROCESS_CARD_TEXT_DELAY_MS, TurnCardDelivery } from './turn-card-delivery.js';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { relative, isAbsolute, sep } from 'node:path';
@@ -6,7 +6,7 @@ import type { UnifiedService } from './adapter.js';
 import type { Answer, Artifact, Identity, Operation, Provider, WriteContext, Session, SessionSnapshot, Message, Turn, Event } from './contracts.js';
 import { payloadDigest, shouldAutoQueueInput } from './contracts.js';
 import { contractError } from './errors.js';
-import { StoreError } from './store.js';
+import { encodeCursor, StoreError } from './store.js';
 import { decodeQuestionForm } from './feishu-question-forms.js';
 import { historyTextCard, listAllArtifacts, sessionModelPage, showSessionList } from './feishu-channel-lists.js';
 import { formatInterruptedTurn } from './card-formatters.js';
@@ -166,6 +166,12 @@ export class FeishuChannel {
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_auto_claude_scope_watermarks (destination TEXT NOT NULL, source TEXT NOT NULL, root TEXT NOT NULL, watermark INTEGER NOT NULL, PRIMARY KEY(destination,source,root))');
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_auto_agy_scope_watermarks (destination TEXT NOT NULL, source TEXT NOT NULL, root TEXT NOT NULL, watermark INTEGER NOT NULL, PRIMARY KEY(destination,source,root))');
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_auto_baselines (event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, snapshot TEXT NOT NULL, destination TEXT, binding_scope TEXT)');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS channel_binding_watermarks (
+      destination TEXT NOT NULL, session_id TEXT NOT NULL, binding_scope TEXT NOT NULL, start_event_seq INTEGER NOT NULL,
+      auto_mirror_request_id TEXT, auto_mirror_proven_ids TEXT, replay_request_id TEXT, replay_cutoff_seq INTEGER,
+      replay_completed INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, replay_ids TEXT,
+      PRIMARY KEY(destination,session_id,binding_scope)
+    )`);
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_history_baselines (destination TEXT NOT NULL, session_id TEXT NOT NULL, binding_scope TEXT NOT NULL, PRIMARY KEY(destination,session_id,binding_scope))');
     this.db.exec(TOPIC_TITLE_SCHEMA);
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_restart_resume_queue (session_id TEXT PRIMARY KEY, destination TEXT NOT NULL, owner_source TEXT NOT NULL, owner_subject TEXT NOT NULL, interrupted_at INTEGER NOT NULL)');
@@ -190,6 +196,22 @@ export class FeishuChannel {
     `);
     for(const table of ['channel_interaction_cards','channel_cursors']) {const fields=this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{name:string}>;if(!fields.some(c=>c.name==='binding_scope')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN binding_scope TEXT NOT NULL DEFAULT ''`);}
     this.db.exec('CREATE INDEX IF NOT EXISTS channel_bindings_session ON channel_bindings(session_id,destination)');
+    if (typeof service.eventWatermark === 'function') {
+      const cursor = this.db.prepare('SELECT cursor,binding_scope FROM channel_cursors WHERE destination=? AND session_id=?');
+      const cut = this.db.prepare('SELECT 1 FROM channel_binding_watermarks WHERE destination=? AND session_id=? AND binding_scope=?');
+      for (const { destination, sessionId } of this.bindingsForRestore()) {
+        const scope = this.bindingScope(destination), prior = cursor.get(destination, sessionId);
+        if (prior?.binding_scope === scope || cut.get(destination, sessionId, scope)) continue;
+        let max: number;
+        try { max = service.eventWatermark(sessionId); }
+        catch (error) {
+          if (error instanceof StoreError && error.detail.code === 'invalid_request' && error.message === 'unknown session') continue;
+          throw error;
+        }
+        const parsed = parseCursorSeqStrict(prior?.cursor as string | undefined, sessionId, max);
+        this.insertBindingCut([destination, sessionId, scope], parsed.ok ? parsed.seq : max);
+      }
+    }
     this.turnCards = new TurnCardDelivery(this.db, service, port, {
       guard: key => this.checkBinding(...key),
       stamp: (destination, card) => this.stampCard(destination, card),
@@ -212,7 +234,7 @@ export class FeishuChannel {
       deliver: (...args) => this.deliver(...args),
       stamp: (...args) => this.stampCard(...args),
       handle: (...args) => this.handle(...args),
-      bindingChanged: destination => this.turnCards.discardOtherScopes(destination, this.bindingScope(destination)),
+      bindingChanged: (destination, sessionId, cursor, priorScope) => this.captureBindingCut(destination, sessionId, cursor, priorScope),
     },drafts);
     this.newSession = new NewSessionFlow(drafts,service,port,authorize,this.sessionBinding,channelOptions);
     this.interactionCards = new FeishuInteractionCards(this.db,service,port,{
@@ -260,6 +282,7 @@ export class FeishuChannel {
       }
       if (this.db.prepare('SELECT 1 FROM channel_bindings WHERE destination=? OR binding_id=?').get(record.destination,record.bindingId)) throw new Error('migration binding conflict');
       this.db.prepare('INSERT INTO channel_bindings(destination,session_id,binding_id,owner_source,owner_subject,revision) VALUES(?,?,?,?,?,0)').run(record.destination,record.sessionId,record.bindingId,record.owner.source,record.owner.subject);
+      this.captureBindingCut(record.destination, record.sessionId);
       this.db.prepare('INSERT INTO channel_migration_receipts VALUES(?,?,?)').run(migrationId,digest,record.destination);
       this.migrationCommit(); return 'inserted';
     } catch (e) { this.migrationAbort(); throw e; }
@@ -276,6 +299,10 @@ export class FeishuChannel {
       const tables = ['channel_inbox_scope','channel_pending_scope','channel_inbox','channel_receipts','channel_cursors','channel_deliveries','channel_interaction_cards','channel_interaction_view','channel_known_messages','channel_history_baselines','channel_preferences','channel_pending'];
       const activity = tables.some(t => !!this.db.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get());
       if (!row || row.revision !== 0 || row.access_mode !== 'read_only' || !record || payloadDigest(record) !== receipt.digest || activity) { this.migrationCommit(); return 'retained'; }
+      for (const table of ['channel_binding_watermarks', 'channel_turn_baseline']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE destination=? AND session_id=? AND binding_scope=?`)
+          .run(row.destination, row.session_id, this.bindingScope(row.destination));
+      }
       this.db.prepare('DELETE FROM channel_bindings WHERE destination=?').run(receipt.destination);
       this.db.prepare('DELETE FROM channel_migration_receipts WHERE migration_id=?').run(migrationId);
       this.migrationCommit(); return 'removed';
@@ -410,11 +437,50 @@ export class FeishuChannel {
     }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   configureAutoWatermark(destination:string|null,nowSeconds:number):number|null {if(!Number.isSafeInteger(nowSeconds) || nowSeconds<0) throw new Error('invalid watermark');this.db.exec('BEGIN IMMEDIATE');try {if(!destination){this.db.prepare('UPDATE channel_auto_watermarks SET enabled=0').run();this.db.exec('COMMIT');return null;}this.db.prepare('UPDATE channel_auto_watermarks SET enabled=0 WHERE destination<>?').run(destination);const row=this.db.prepare('SELECT enabled,watermark FROM channel_auto_watermarks WHERE destination=?').get(destination) as {enabled:number;watermark:number}|undefined;const watermark=row?.enabled ? row.watermark : nowSeconds;this.db.prepare('INSERT INTO channel_auto_watermarks VALUES (?,1,?) ON CONFLICT(destination) DO UPDATE SET enabled=1,watermark=excluded.watermark').run(destination,watermark);this.db.exec('COMMIT');return watermark;}catch(error){this.db.exec('ROLLBACK');throw error;}}
-  async prepareAutoBaseline(eventId:string,sessionId:string,provenNew=false,oldMessageIds?:string[],startingCursor?:string):Promise<void> {
-    if(this.db.prepare('SELECT 1 FROM channel_auto_baselines WHERE event_id=?').get(eventId)) return;
-    const snapshot=await this.service.getSnapshot(sessionId);
-    const initial=startingCursor ?? (provenNew || oldMessageIds ? await this.service.initialCursor?.(sessionId) : undefined); if((provenNew || oldMessageIds) && !initial) throw new Error('initial cursor unavailable'); const old=oldMessageIds ? new Set(oldMessageIds) : null; const baseline=provenNew || old ? {cursor:initial!,messages:old ? snapshot.value.messages.filter(m=>old.has(m.messageId)).map(m=>({messageId:m.messageId,revision:m.revision})) : []} : {cursor:snapshot.cursor,messages:snapshot.value.messages.map(m=>({messageId:m.messageId,revision:m.revision}))};
-    this.db.prepare('INSERT OR IGNORE INTO channel_auto_baselines(event_id,session_id,snapshot) VALUES (?,?,?)').run(eventId,sessionId,JSON.stringify(baseline));
+  private captureBindingCut(destination: string, sessionId: string, fallback?: string, priorScope?: string): void {
+    const scope = this.bindingScope(destination);
+    const staged = this.db.prepare('SELECT event_id,snapshot FROM channel_auto_baselines WHERE destination=? AND session_id=? AND binding_scope=?')
+      .get(destination, sessionId, scope);
+    const max = this.service.eventWatermark?.(sessionId);
+    const baseline = staged ? JSON.parse(String(staged.snapshot)) as { cursor: string; provenIds?: string[]; replayIds?: string[] } : undefined;
+    const priorKey = [destination, sessionId, priorScope ?? ''] as const;
+    const prior = priorScope && max !== undefined ? parseCursorSeqStrict(this.db.prepare(
+      'SELECT cursor FROM channel_cursors WHERE destination=? AND session_id=? AND binding_scope=?'
+    ).get(...priorKey)?.cursor as string | undefined, sessionId, max) : undefined;
+    const cursor = baseline?.cursor ?? (prior?.ok ? encodeCursor(sessionId, prior.seq) : fallback);
+    const cut = parseCursorSeqStrict(cursor, sessionId, max ?? Number.MAX_SAFE_INTEGER);
+    const seq = cut.ok ? cut.seq : priorScope ? this.db.prepare(
+      'SELECT start_event_seq FROM channel_binding_watermarks WHERE destination=? AND session_id=? AND binding_scope=?'
+    ).get(...priorKey)?.start_event_seq as number | undefined : cursor === undefined ? max : undefined;
+    if (seq !== undefined) {
+      const key: [string, string, string] = [destination, sessionId, scope];
+      this.insertBindingCut(key, seq);
+      if (staged && baseline?.provenIds?.length) this.db.prepare(`UPDATE channel_binding_watermarks SET auto_mirror_request_id=?,auto_mirror_proven_ids=?
+        WHERE destination=? AND session_id=? AND binding_scope=? AND auto_mirror_request_id IS NULL`)
+        .run(String(staged.event_id), JSON.stringify(baseline.provenIds), ...key);
+      if (baseline?.replayIds) this.recordReplay(key, seq, baseline.replayIds);
+      this.turnCards.baseline(key, encodeCursor(sessionId, seq));
+    }
+    this.turnCards.discardOtherScopes(destination, scope);
+  }
+
+  private insertBindingCut(key: [string, string, string], seq: number): void {
+    this.db.prepare(`INSERT OR IGNORE INTO channel_binding_watermarks
+      (destination,session_id,binding_scope,start_event_seq,updated_at) VALUES (?,?,?,?,?)`)
+      .run(...key, seq, new Date().toISOString());
+  }
+
+  async prepareAutoBaseline(eventId: string, sessionId: string, options: {
+    snapshot?: { cursor: string; value: SessionSnapshot }; provenNewIds?: readonly string[] | undefined; replayHistory?: boolean;
+  } = {}): Promise<void> {
+    if (this.db.prepare('SELECT 1 FROM channel_auto_baselines WHERE event_id=?').get(eventId)) return;
+    const snapshot = options.snapshot ?? await this.service.getSnapshot(sessionId);
+    const proven = new Set(options.provenNewIds);
+    const baseline = { cursor: snapshot.cursor, messages: snapshot.value.messages.filter(m => !proven.has(m.messageId))
+      .map(({ messageId, revision }) => ({ messageId, revision })), provenIds: [...proven],
+      replayIds: options.replayHistory ? snapshot.value.messages.map(m => m.messageId) : undefined };
+    this.db.prepare('INSERT OR IGNORE INTO channel_auto_baselines(event_id,session_id,snapshot) VALUES (?,?,?)')
+      .run(eventId, sessionId, JSON.stringify(baseline));
   }
   private autoBaselineOffset=0;
   hasPendingAutoBaseline(destination:string,sessionId:string):boolean {return !!this.db.prepare('SELECT 1 FROM channel_auto_baselines WHERE destination=? AND session_id=? AND binding_scope=?').get(destination,sessionId,this.bindingScope(destination));}
@@ -429,48 +495,46 @@ export class FeishuChannel {
     const row=this.db.prepare('SELECT session_id,snapshot,destination,binding_scope FROM channel_auto_baselines WHERE event_id=?').get(eventId) as {session_id:string;snapshot:string;destination:string|null;binding_scope:string|null}|undefined;
     if(!row?.destination || !row.binding_scope) return;
     if(row.binding_scope!==this.bindingScope(row.destination)) {this.db.prepare('DELETE FROM channel_auto_baselines WHERE event_id=?').run(eventId);return;}
-    await this.baselineReadonlyHistory(row.destination,row.session_id,JSON.parse(row.snapshot));
+    const key: [string, string, string] = [row.destination, row.session_id, row.binding_scope];
+    await this.baselineReadonlyHistory(row.destination, row.session_id, JSON.parse(row.snapshot));
+    await this.checkBinding(...key);
+    this.captureBindingCut(row.destination, row.session_id);
     this.db.prepare('DELETE FROM channel_auto_baselines WHERE event_id=?').run(eventId);
   }
-  /**
-   * One-shot idempotent history replay for an already-bound `read_only` topic.
-   * Resets known/baseline markers and cursor back to `initialCursor`, then runs `sync(destination)`
-   * so all persisted user prompts (as CLI prompt cards) and assistant replies are delivered once.
-   */
+
+  private recordReplay(key: [string, string, string], cutoff: number, ids: string[]): void {
+    this.db.prepare(`UPDATE channel_binding_watermarks SET replay_request_id=?,replay_cutoff_seq=?,replay_ids=?,replay_completed=0
+      WHERE destination=? AND session_id=? AND binding_scope=? AND replay_request_id IS NULL`)
+      .run(`ro-replay:${key[1]}`, cutoff, JSON.stringify(ids), ...key);
+  }
+
   async replayReadonlyHistoryOnce(sessionId: string): Promise<boolean> {
-    const markerId = `ro-replay:${sessionId}`;
-    const binding = this.db
-      .prepare("SELECT destination, binding_id, revision, access_mode FROM channel_bindings WHERE session_id=? AND access_mode='read_only' LIMIT 1")
-      .get(sessionId) as { destination: string; binding_id: string; revision: number; access_mode: 'read_only' } | undefined;
-    if (!binding) return false;
-    const initial = await this.service.initialCursor?.(sessionId);
-    if (!initial) return false;
-    const scope = JSON.stringify({ session_id: sessionId, binding_id: binding.binding_id, revision: binding.revision, access_mode: binding.access_mode });
-    await this.topicSyncs.get(binding.destination);
-    if (scope !== this.bindingScope(binding.destination)) return false;
-    const claimed = this.db.prepare("INSERT OR IGNORE INTO channel_deliveries VALUES (?, 'unknown')").run(markerId).changes;
-    if (!claimed) return false;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.prepare('DELETE FROM channel_known_messages WHERE destination=? AND session_id=?').run(binding.destination, sessionId);
-      this.db.prepare('DELETE FROM channel_history_baselines WHERE destination=? AND session_id=?').run(binding.destination, sessionId);
-      this.db.prepare('INSERT OR REPLACE INTO channel_cursors(destination,session_id,cursor,binding_scope) VALUES (?,?,?,?)')
-        .run(binding.destination, sessionId, initial, scope);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      this.db.prepare("DELETE FROM channel_deliveries WHERE delivery_id=? AND state='unknown'").run(markerId);
-      throw error;
-    }
-    this.turnCards.discardOtherScopes(binding.destination, '');
-    await this.sync(binding.destination, true);
-    this.db.prepare("UPDATE channel_deliveries SET state='sent' WHERE delivery_id=?").run(markerId);
-    return true;
+    const destination = this.db.prepare("SELECT destination FROM channel_bindings WHERE session_id=? AND access_mode='read_only' LIMIT 1").get(sessionId)?.destination;
+    if (typeof destination !== 'string') return false;
+    const key: [string, string, string] = [destination, sessionId, this.bindingScope(destination)];
+    await this.checkBinding(...key);
+    const snapshot = await this.service.getSnapshot(sessionId);
+    await this.checkBinding(...key);
+    const cut = parseCursorSeqStrict(snapshot.cursor, sessionId, this.service.eventWatermark?.(sessionId) ?? Number.MAX_SAFE_INTEGER);
+    if (!cut.ok) throw new Error('invalid history replay cut');
+    const marker = this.db.prepare('SELECT replay_completed FROM channel_binding_watermarks WHERE destination=? AND session_id=? AND binding_scope=?');
+    if (marker.get(...key)?.replay_completed === 1) return true;
+    if (!marker.get(...key)) { await this.sync(destination); await this.checkBinding(...key); }
+    if (!marker.get(...key)) throw new Error('history replay requires a valid binding watermark');
+    this.recordReplay(key, cut.seq, snapshot.value.messages.map(m => m.messageId));
+    await this.topicSyncs.get(destination);
+    await this.sync(destination);
+    return marker.get(...key)?.replay_completed === 1;
   }
   async baselineReadonlyHistory(destination:string,sessionId:string,prepared?:{cursor:string;messages:Array<{messageId:string;revision:number}>}):Promise<void> {
     const scope=this.bindingScope(destination); await this.checkBinding(destination,sessionId,scope); if(this.accessMode(destination)!=='read_only') throw new Error('binding changed'); if(this.readonlyHydrated(destination,sessionId)) return;
-    const snapshot=prepared ?? await this.service.getSnapshot(sessionId).then(s=>({cursor:s.cursor,messages:s.value.messages})); await this.checkBinding(destination,sessionId,scope); if(!snapshot || this.accessMode(destination)!=='read_only') throw new Error('binding changed');
-    this.db.exec('BEGIN IMMEDIATE'); try {if(scope!==this.bindingScope(destination)) throw new Error('binding changed'); const put=this.db.prepare('INSERT INTO channel_known_messages(destination,session_id,message_id,revision) VALUES (?,?,?,?) ON CONFLICT(destination,session_id,message_id) DO UPDATE SET revision=MAX(revision,excluded.revision)'); for(const m of snapshot.messages) put.run(destination,sessionId,m.messageId,m.revision); this.turnCards.baseline([destination,sessionId,scope],snapshot.cursor,snapshot.messages); this.db.prepare('INSERT INTO channel_cursors(destination,session_id,cursor,binding_scope) VALUES (?,?,?,?) ON CONFLICT(destination) DO UPDATE SET session_id=excluded.session_id,cursor=excluded.cursor,binding_scope=excluded.binding_scope WHERE channel_cursors.session_id<>excluded.session_id OR channel_cursors.binding_scope<>excluded.binding_scope').run(destination,sessionId,snapshot.cursor,scope); this.db.prepare('INSERT OR IGNORE INTO channel_history_baselines VALUES (?,?,?)').run(destination,sessionId,scope);this.db.exec('COMMIT');} catch(error) {this.db.exec('ROLLBACK');throw error;}
+    const snapshot=prepared ?? await this.service.getSnapshot(sessionId).then(s=>{
+      const start = this.db.prepare('SELECT start_event_seq FROM channel_binding_watermarks WHERE destination=? AND session_id=? AND binding_scope=?')
+        .get(destination, sessionId, scope)?.start_event_seq as number | undefined;
+      return { cursor: start === undefined ? s.cursor : encodeCursor(sessionId, start), messages: s.value.messages.filter(m =>
+        !evaluateMessageDelivery(m, s.value.messageDeliveryMeta?.[m.messageId], { startEventSeq: start ?? Infinity })) };
+    }); await this.checkBinding(destination,sessionId,scope); if(!snapshot || this.accessMode(destination)!=='read_only') throw new Error('binding changed');
+    this.db.exec('BEGIN IMMEDIATE'); try {if(scope!==this.bindingScope(destination)) throw new Error('binding changed'); const put=this.db.prepare('INSERT INTO channel_known_messages(destination,session_id,message_id,revision) VALUES (?,?,?,?) ON CONFLICT(destination,session_id,message_id) DO UPDATE SET revision=MAX(revision,excluded.revision)'); if(!this.service.eventWatermark) for(const m of snapshot.messages) put.run(destination,sessionId,m.messageId,m.revision); this.turnCards.baseline([destination,sessionId,scope],snapshot.cursor,snapshot.messages); this.db.prepare('INSERT INTO channel_cursors(destination,session_id,cursor,binding_scope) VALUES (?,?,?,?) ON CONFLICT(destination) DO UPDATE SET session_id=excluded.session_id,cursor=excluded.cursor,binding_scope=excluded.binding_scope WHERE channel_cursors.session_id<>excluded.session_id OR channel_cursors.binding_scope<>excluded.binding_scope').run(destination,sessionId,snapshot.cursor,scope); this.db.prepare('INSERT OR IGNORE INTO channel_history_baselines VALUES (?,?,?)').run(destination,sessionId,scope);this.db.exec('COMMIT');} catch(error) {this.db.exec('ROLLBACK');throw error;}
   }
   private binding(destination: string): string | null { return (this.db.prepare('SELECT session_id FROM channel_bindings WHERE destination=?').get(destination) as {session_id: string} | undefined)?.session_id ?? null; }
   private isCurrentOwnedScope(scope:{destination:string;bindingScope:string;ownerSource:string;ownerSubject:string},sessionId:string):boolean {const owner=this.db.prepare('SELECT owner_source,owner_subject FROM channel_bindings WHERE destination=?').get(scope.destination) as {owner_source:string;owner_subject:string}|undefined;return owner?.owner_source===scope.ownerSource && owner.owner_subject===scope.ownerSubject && this.binding(scope.destination)===sessionId && this.bindingScope(scope.destination)===scope.bindingScope;}
@@ -1221,10 +1285,10 @@ export class FeishuChannel {
   }
 
   /** Poll using the bound owner's current authorization. Timer wakes share this flight. */
-  sync(destination: string, replayHistory = false): Promise<void> {
+  sync(destination: string): Promise<void> {
     const active = this.topicSyncs.get(destination);
     if (active) return active;
-    const work = (async () => { while (await this.syncTopic(destination, replayHistory)) { /* advance the topic cursor */ } })()
+    const work = (async () => { while (await this.syncTopic(destination)) { /* advance the topic cursor */ } })()
       .finally(() => this.topicSyncs.delete(destination));
     this.topicSyncs.set(destination, work);
     return work;
@@ -1238,7 +1302,7 @@ export class FeishuChannel {
     return (row?.synced_status || (String(row?.synced_title ?? '').startsWith('🔵') ? 'running' : '')) === 'running';
   }
 
-  private async syncTopic(destination: string, replayHistory: boolean): Promise<boolean> {
+  private async syncTopic(destination: string): Promise<boolean> {
     const row=this.db.prepare('SELECT session_id,binding_id,revision,access_mode FROM channel_bindings WHERE destination=?').get(destination) as {session_id:string;binding_id:string;revision:number;access_mode:'read_only'|'interactive'}|undefined; if(!row) throw new Error('destination is not bound'); const sessionId=row.session_id, scope=JSON.stringify(row);
     const syncGuard=()=>this.checkBinding(destination,sessionId,scope);
     const scopeKey: [string, string, string] = [destination, sessionId, scope];
@@ -1274,11 +1338,14 @@ export class FeishuChannel {
       }
       if (!this.channelOptions.autoTakeControlOnInput || this.channelOptions.canReconcileReleasedReadonly?.(session) === false ||
           /disconnect|recovery|unavailable|quarantine|restart/i.test(session.control.reason ?? '')) return false;
-      const update = this.db.prepare("UPDATE channel_bindings SET access_mode='read_only',binding_id=?,revision=revision+1 WHERE destination=? AND session_id=? AND binding_id=? AND revision=? AND access_mode='interactive'")
-        .run(randomUUID(), destination, sessionId, row.binding_id, row.revision);
-      if (!update.changes) return false;
-      this.turnCards.discardOtherScopes(destination, this.bindingScope(destination));
-      return true;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const update = this.db.prepare("UPDATE channel_bindings SET access_mode='read_only',binding_id=?,revision=revision+1 WHERE destination=? AND session_id=? AND binding_id=? AND revision=? AND access_mode='interactive'")
+          .run(randomUUID(), destination, sessionId, row.binding_id, row.revision);
+        if (update.changes) this.captureBindingCut(destination, sessionId, undefined, scope);
+        this.db.exec('COMMIT');
+        return !!update.changes;
+      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     };
     const sendSync=async(d:string,card:ChannelCard,id:string)=>{await syncGuard();const result=await this.deliver(d,card,`sync:${payloadDigest([scope,id])}`,syncGuard);await syncGuard();return result;};
     await syncGuard();
@@ -1286,26 +1353,56 @@ export class FeishuChannel {
     await this.reconcileCards(destination,sessionId,scope); await syncGuard();
     const notice=this.noticeSettings(destination,sessionId,scope); const allowWaiting=!notice.paused && notice.waiting;
     const eventTypes = preference ? JSON.parse(preference.event_types) as string[] : [];
+    const staged = this.db.prepare('SELECT event_id FROM channel_auto_baselines WHERE destination=? AND session_id=? AND binding_scope=?').get(...scopeKey);
+    if (staged) { await this.applyAutoBaseline(String(staged.event_id)); await syncGuard(); }
+    const readCut = this.db.prepare('SELECT * FROM channel_binding_watermarks WHERE destination=? AND session_id=? AND binding_scope=?');
+    const sibling = JSON.stringify({ ...row, access_mode: row.access_mode === 'interactive' ? 'read_only' : 'interactive' });
+    const saveCursor = this.db.prepare('INSERT OR REPLACE INTO channel_cursors VALUES (?,?,?,?)');
+    const cursors = this.db.prepare('SELECT cursor FROM channel_cursors WHERE destination=? AND session_id=? AND binding_scope=?');
+    const savedCursor = cursors.get(...scopeKey)?.cursor as string | undefined;
+    const max = this.service.eventWatermark?.(sessionId);
+    const consume = parseCursorSeqStrict(savedCursor, sessionId, max ?? Number.MAX_SAFE_INTEGER);
+    if (!readCut.get(...scopeKey)) {
+      const prior = consume.ok ? consume.seq : savedCursor === undefined ? readCut.get(destination, sessionId, sibling)?.start_event_seq : undefined;
+      if (typeof prior === 'number' && prior <= (max ?? Number.MAX_SAFE_INTEGER)) this.insertBindingCut(scopeKey, prior);
+    }
+    const cut = readCut.get(...scopeKey), startEventSeq = cut?.start_event_seq as number | undefined;
+    const opaque = max === undefined && startEventSeq === undefined;
+    if (!opaque && savedCursor !== undefined && !consume.ok) return false;
+    const replayUntilEventSeq = cut?.replay_completed === 0 ? cut.replay_cutoff_seq as number | null : null;
+    const replayIds = new Set<string>(cut?.replay_ids && replayUntilEventSeq !== null ? JSON.parse(String(cut.replay_ids)) : []);
+    const provenNewIds = new Set<string>(cut?.auto_mirror_proven_ids ? JSON.parse(String(cut.auto_mirror_proven_ids)) : []);
+    const overrides = new Set([...replayIds, ...provenNewIds]), pendingCut = new Set<string>();
     let expiredFrom: number | undefined;
     let more = false;
-    let cursor = (this.db.prepare('SELECT cursor FROM channel_cursors WHERE destination=? AND session_id=? AND binding_scope=?').get(destination,sessionId,scope) as {cursor:string} | undefined)?.cursor;
+    let cursor = opaque ? savedCursor ?? cursors.get(destination, sessionId, sibling)?.cursor as string | undefined : consume.ok ? savedCursor : savedCursor === undefined && startEventSeq !== undefined ? encodeCursor(sessionId, startEventSeq) : undefined;
     const allowedPush = () => this.allowTurnPush(destination,sessionId,scope);
     const remember = this.db.prepare('INSERT OR REPLACE INTO channel_known_messages VALUES (?,?,?,?)');
     const known = this.db.prepare('SELECT revision FROM channel_known_messages WHERE destination=? AND session_id=? AND message_id=?');
-    const pushSnapshot = <T extends SessionSnapshot>(snapshot: T & { historyBaselineMessageIds?: string[] }) => {
-      const baseline = replayHistory ? undefined : snapshot.historyBaselineMessageIds;
-      const skipTurnIds = new Set<string>();
-      if (!baseline?.length) return { snapshot, skipTurnIds };
-      const history = new Set(baseline);
-      const messages = snapshot.messages.filter(message => {
-        if (!history.has(message.messageId)) return true;
-        skipTurnIds.add(message.turnId);
-        return false;
-      });
-      for (const message of messages) if (message.role === 'assistant') skipTurnIds.delete(message.turnId);
-      return { snapshot: { ...snapshot, messages, turns: snapshot.turns?.filter(turn => !skipTurnIds.has(turn.turnId)) }, skipTurnIds };
+    const isKnown = (m: Message) => Number(known.get(destination, sessionId, m.messageId)?.revision ?? -1) >= m.revision;
+    const unseen = (m: Message) => overrides.has(m.messageId) || !isKnown(m);
+    const settled = (m: Message) => {
+      if (!m.final) return;
+      pendingCut.delete(m.messageId);
+      remember.run(destination, sessionId, m.messageId, m.revision);
     };
-    const unseen = (m: Message) => Number((known.get(destination,sessionId,m.messageId) as {revision:number}|undefined)?.revision ?? -1) < m.revision;
+    const activeMessages = this.db.prepare("SELECT current_message FROM channel_stream_cards WHERE destination=? AND session_id=? AND binding_scope=? AND card_id IS NOT NULL");
+    const eligible = (snapshot: SessionSnapshot & { historyBaselineMessageIds?: string[] }, events: readonly Event[]) => {
+      const eventSeqs = messageEventSequences(events, snapshot);
+      const baselineIds = new Set(snapshot.historyBaselineMessageIds);
+      const inFlightIds = new Set(activeMessages.all(...scopeKey).map(r => String(r.current_message)));
+      return (m: Message) => {
+        const id = m.messageId, meta = snapshot.messageDeliveryMeta?.[id];
+        if (opaque && meta?.deliveryEligible == null) return !baselineIds.has(id) &&
+          !this.turnCards.isBaselinedMessage(scopeKey, id, m.revision);
+        return evaluateMessageDelivery(m, meta, {
+          startEventSeq: startEventSeq ?? Infinity, replayUntilEventSeq, replayIds, provenNewIds, inFlightIds,
+          messageEventSeq: eventSeqs.get(id), baselineIds: meta?.deliveryEligible == null &&
+            this.turnCards.isBaselinedMessage(scopeKey, id, m.revision) ? new Set([id]) : baselineIds,
+          knownIds: meta?.deliveryEligible == null && isKnown(m) ? new Set([id]) : undefined,
+        });
+      };
+    };
     const isCliReadonly = (session: Session) => this.accessMode(destination) === 'read_only' || session.status === 'read_only';
     const readonlyPatchIntervalMs = (() => {
       const raw = Number(process.env.FEISHU_PATCH_INTERVAL_MS);
@@ -1378,8 +1475,7 @@ export class FeishuChannel {
           if (sawUser || candidates.length) break;
           sawUser = true;
         } else if (m.role === 'assistant' &&
-          (step === undefined || messageStep === undefined || Number(messageStep) > Number(step)) &&
-          !this.turnCards.isBaselinedMessage(scopeKey, m.messageId, m.revision)) {
+          (step === undefined || messageStep === undefined || Number(messageStep) > Number(step))) {
           candidates.push(m);
         }
       }
@@ -1389,7 +1485,6 @@ export class FeishuChannel {
       session: Session,
       snapshot: SessionSnapshot | null,
       events: readonly Event[] = [],
-      baselineOnly = false,
     ): Promise<{ handledIds: Set<string>; skipTurnIds: Set<string>; liveRunning: boolean }> => {
       const handledIds = new Set<string>();
       const skipTurnIds = new Set<string>();
@@ -1413,9 +1508,10 @@ export class FeishuChannel {
       const displayLive = liveRunning && (hasWork || Boolean(live?.previewText));
       if (!active && !routes.length && (!cliReadonly || !this.channelOptions.readReadonlyLiveTurn)) return result();
       if (!snapshot && !active && !displayLive) return result(liveRunning);
-      const snap = snapshot ?? pushSnapshot((await this.service.getSnapshot(sessionId)).value).snapshot;
+      const snap = snapshot ?? (await this.service.getSnapshot(sessionId)).value;
+      const delivered = snapshot ? snap.messages : snap.messages.filter(eligible(snap, events));
       await syncGuard();
-      const ordered = [...snap.messages].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
+      const ordered = [...delivered].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
       const routesByAnchor = new Map(routes.map(route => [route.anchor_id, route]));
       const anchorSteps = new Set([...routesByAnchor.keys(), active?.anchor_id, live?.anchorId]
         .flatMap(anchor => anchor ? [anchorStep(anchor)] : []).filter(step => step !== undefined));
@@ -1595,7 +1691,7 @@ export class FeishuChannel {
       if (!active) {
         // Capture already delivered output only. New intermediate DONE steps may be present on this very poll.
         const baselineSeq = Math.max(-1, ...ordered.filter(m => m.role === 'assistant' && m.final &&
-          (baselineOnly || !unseen(m) || this.turnCards.isBaselinedMessage(scopeKey, m.messageId, m.revision))).map(m => m.sequence));
+          !unseen(m)).map(m => m.sequence));
         this.db.prepare(`INSERT OR IGNORE INTO channel_readonly_live_cards
           (destination,session_id,binding_scope,anchor_id,card_id,signature,updated_at,baseline_msg_seq)
           VALUES (?,?,?,?,'','',?,?)`).run(...scopeKey, live.anchorId, now, baselineSeq);
@@ -1655,23 +1751,32 @@ export class FeishuChannel {
       const ordered = [...candidates].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
       for (const message of ordered) {
         if (message.role !== 'user' || !message.final || !unseen(message)) continue;
-        if (this.turnCards.isBaselinedMessage(scopeKey, message.messageId, message.revision)) {
-          remember.run(destination, sessionId, message.messageId, message.revision);
-          continue;
-        }
         const rawText = message.blocks
           .map(block => (block.type === 'text' ? block.text : `[附件 ${block.artifactId}]`))
           .join('\n')
           .trim();
         if (!rawText) {
-          remember.run(destination, sessionId, message.messageId, message.revision);
+          settled(message);
           continue;
         }
         const chars = [...rawText];
         const body = chars.length > 1500 ? `${chars.slice(0, 1480).join('').trimEnd()}…（完整内容见 /history）` : rawText;
         const deliveryId = `cli-prompt:${payloadDigest([scope, destination, sessionId, message.messageId])}`;
         await syncGuard();
-        if (this.db.prepare("INSERT OR IGNORE INTO channel_deliveries VALUES (?, 'unknown')").run(deliveryId).changes) {
+        const claim = this.db.prepare("INSERT OR IGNORE INTO channel_deliveries VALUES (?, 'unknown')");
+        const sent = this.db.prepare("UPDATE channel_deliveries SET state='sent' WHERE delivery_id=?");
+        let claimed = claim.run(deliveryId).changes;
+        if (!claimed && this.db.prepare('SELECT state FROM channel_deliveries WHERE delivery_id=?').get(deliveryId)?.state !== 'sent') {
+          const remote = await this.port.lookupDelivery?.(deliveryId);
+          await syncGuard();
+          if (remote === 'sent') sent.run(deliveryId);
+          else if (remote === 'not_sent') {
+            this.db.prepare("DELETE FROM channel_deliveries WHERE delivery_id=? AND state='unknown'").run(deliveryId);
+            claimed = claim.run(deliveryId).changes;
+            if (!claimed) continue;
+          } else continue;
+        }
+        if (claimed) {
           const providerLabel = providerDisplayLabel(session.native.provider);
           const statusLabels: Record<Session['status'], string> = {
             read_only: '只读镜像',
@@ -1693,15 +1798,30 @@ export class FeishuChannel {
           };
           await this.port.send(destination, this.stampCard(destination, cliCard), deliveryId, syncGuard);
           await syncGuard();
-          this.db.prepare("UPDATE channel_deliveries SET state='sent' WHERE delivery_id=?").run(deliveryId);
+          sent.run(deliveryId);
         }
-        remember.run(destination, sessionId, message.messageId, message.revision);
+        settled(message);
       }
+    };
+    const deliverMessages = async (snapshot: SessionSnapshot, events: readonly Event[]) => {
+      const canDeliver = eligible(snapshot, events);
+      const push = { ...snapshot, messages: snapshot.messages.filter(m => m.sessionId === sessionId && canDeliver(m)) };
+      for (const m of push.messages) if (overrides.has(m.messageId) &&
+        (m.role === 'assistant' || m.role === 'user' && m.final && row.access_mode === 'read_only')) pendingCut.add(m.messageId);
+      await deliverCliPrompts(push.session, push.messages);
+      const ro = await syncReadonlyLiveCard(push.session, push, events);
+      const candidates = push.messages.filter(m => m.role === 'assistant' && unseen(m) && !ro.handledIds.has(m.messageId));
+      const handled = await this.turnCards.sync(scopeKey, snapshot, events, candidates, allowedPush, expiredFrom, {
+        isCliReadonly: isCliReadonly(push.session), skipTurnIds: ro.skipTurnIds, eligible: canDeliver, startEventSeq, opaque,
+      });
+      await syncGuard();
+      for (const m of push.messages) if (handled.has(m.messageId) || ro.handledIds.has(m.messageId)) settled(m);
+      return ro.liveRunning;
     };
     if (cursor) {
       const events = await this.service.subscribeEvents(sessionId,cursor,100); await syncGuard();
       if (events.status === 'events') {
-        if (events.events.length === 0 && events.cursor === cursor) {
+        if (savedCursor && events.events.length === 0 && events.cursor === cursor) {
           const hasPendingCards = this.turnCards.hasPendingWork(scopeKey);
           const hasInteractionCards = Boolean(
             this.db.prepare('SELECT 1 FROM channel_interaction_cards WHERE destination=? AND session_id=? AND binding_scope=? LIMIT 1')
@@ -1711,7 +1831,10 @@ export class FeishuChannel {
             this.db.prepare('SELECT 1 FROM channel_readonly_live_cards WHERE destination=? AND session_id=? AND binding_scope=? LIMIT 1')
               .get(destination, sessionId, scope),
           );
-          if (!hasPendingCards && !hasInteractionCards && !hasReadonlyLiveCard) {
+          const hasPendingCli = row.access_mode === 'read_only' && this.db.prepare(
+            "SELECT 1 FROM channel_deliveries WHERE state='unknown' AND delivery_id GLOB 'cli-prompt:*' LIMIT 1"
+          ).get();
+          if (!overrides.size && replayUntilEventSeq === null && !hasPendingCards && !hasInteractionCards && !hasReadonlyLiveCard && !hasPendingCli) {
             const session = await this.service.getSession(sessionId); await syncGuard();
             const { liveRunning } = await syncReadonlyLiveCard(session, null);
             const externallyWorking = session.status === 'read_only' && (liveRunning ||
@@ -1725,36 +1848,10 @@ export class FeishuChannel {
         }
         const snapshot=await this.service.getSnapshot(sessionId); await syncGuard();
         for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
-        const { snapshot: push, skipTurnIds } = pushSnapshot(snapshot.value);
-        const deliveryEvents = events.events.filter(event => !skipTurnIds.has(event.objectId));
-        const messageIds = new Set(deliveryEvents.filter(event => event.type === 'message.updated').map(event => event.objectId));
-        const userMessages = push.messages.filter(message => message.role === 'user' && messageIds.has(message.messageId) && unseen(message));
-        await deliverCliPrompts(snapshot.value.session, userMessages);
-        const messages = push.messages.filter(message => message.role === 'assistant' && messageIds.has(message.messageId) && unseen(message));
-        const roResult = await syncReadonlyLiveCard(push.session, push, deliveryEvents);
-        for (const id of skipTurnIds) roResult.skipTurnIds.add(id);
-        const unseenPostDeferred = push.messages.filter(
-          (message) =>
-            message.role === 'assistant' &&
-            message.final &&
-            unseen(message) &&
-            !this.turnCards.isBaselinedMessage(scopeKey, message.messageId, message.revision) &&
-            !roResult.handledIds.has(message.messageId) &&
-            !roResult.skipTurnIds.has(message.turnId || message.messageId) &&
-            !messages.some((existingMsg) => existingMsg.messageId === message.messageId),
-        );
-        const remainingMessages = [
-          ...messages.filter(message => !roResult.handledIds.has(message.messageId) && !roResult.skipTurnIds.has(message.turnId || message.messageId)),
-          ...unseenPostDeferred,
-        ];
-        await this.turnCards.sync(scopeKey, push, deliveryEvents, remainingMessages, allowedPush, undefined, {
-          isCliReadonly: isCliReadonly(snapshot.value.session), skipTurnIds: roResult.skipTurnIds,
-        });
-        await syncGuard();
-        await syncTitle(snapshot.value, roResult.liveRunning);
+        const deliveryEvents = events.events;
+        const liveRunning = await deliverMessages(snapshot.value, deliveryEvents);
+        await syncTitle(snapshot.value, liveRunning);
         if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
-        for (const message of remainingMessages) if (message.final) remember.run(destination,sessionId,message.messageId,message.revision);
-        for (const message of push.messages) if (message.final && roResult.handledIds.has(message.messageId)) remember.run(destination,sessionId,message.messageId,message.revision);
         let retryCount=0; let firstRetry='';
         const visible=deliveryEvents.filter(event=>!eventTypes.length || eventTypes.includes(event.type));
         const hasTurnFailure=visible.some(event=>event.type==='turn.updated' && (event.data as {status?:string}|null)?.status==='failed');
@@ -1769,6 +1866,8 @@ export class FeishuChannel {
           if (op && await suppressInputFailure(this.service,op)) continue;
           if (op) await publishFeedback(op);
           const statusValue=typeof data.status==='string' ? data.status : ''; const stopTurn=typeof data.turnId==='string'?data.turnId:event.objectId; const explicitStop=event.type==='turn.updated' && statusValue==='interrupted' && !!await this.service.hasStopRequest?.(sessionId,stopTurn); await syncGuard(); if((notice.paused || (eventTypes.length && !eventTypes.includes(event.type))) && !explicitStop) continue; const opId=typeof data.operationId==='string'?data.operationId:event.objectId; const previousOp=event.type.startsWith('operation.') ? this.db.prepare('SELECT state FROM channel_notice_operation_states WHERE destination=? AND session_id=? AND binding_scope=? AND operation_id=?').get(destination,sessionId,scope,opId) as {state:string}|undefined : undefined; if((event.type==='operation.unknown' && previousOp && previousOp.state!=='unknown') || (event.type==='operation.completed' && previousOp?.state==='completed')) continue; const resolvingUnknown=previousOp?.state==='unknown' && ['operation.failed','operation.completed'].includes(event.type); const resolving=event.type==='operation.completed' && resolvingUnknown; const category = event.type.startsWith('interaction.') || (event.type==='session.updated' && ['waiting_question','waiting_approval'].includes(statusValue)) ? 'waiting' : (resolving || event.type==='provider.api_retry' || event.type==='provider.usage_limit' || event.type==='adapter.stream_failed' || event.type==='operation.unknown' || event.type==='operation.failed' || (event.type==='turn.updated' && ['failed','interrupted'].includes(statusValue)) || (event.type==='session.updated' && statusValue==='failed')) ? 'failed' : (event.type==='turn.updated' && statusValue==='completed') ? 'completed' : null; if(category && !explicitStop && (notice.paused || !notice[category])) continue;
+          if (!opaque && turnStatus === 'interrupted' && !explicitStop && !snapshot.value.turnProgress?.timing.some(t =>
+            t.turnId === stopTurn && (t.liveEndSequence ?? -1) > (startEventSeq ?? Infinity))) continue;
           if (event.type === 'provider.api_retry') { retryCount++; firstRetry ||= event.eventId; continue; }
           if (event.type === 'provider.usage_limit' && (data.status === 'rejected' || data.status === 'allowed_warning')) { await sendSync(destination,{title:'额度提示',text:data.status === 'rejected' ? '模型服务报告额度不足或受到限额，请稍后恢复后再使用。' : '模型服务提示额度接近限制，当前仍可继续。',actions:[]},`event:${destination}:${sessionId}:${event.eventId}`); continue; }
           if (event.type === 'provider.usage_available' && data.status === 'allowed') { await sendSync(destination,{title:'额度提示',text:'模型服务报告本次额度检查结果：可用。',actions:[]},`event:${destination}:${sessionId}:${event.eventId}`); continue; }
@@ -1792,35 +1891,45 @@ export class FeishuChannel {
         if (retryCount) { await syncGuard(); await sendSync(destination,{title:'连接重试',text:`模型服务正在重试（本次收到 ${retryCount} 次重试通知）。`,actions:[]},`retry:${destination}:${sessionId}:${firstRetry}:${events.cursor}`); }
         more = events.events.length === 100 && cursor !== events.cursor;
         cursor = events.cursor;
-      } else { expiredFrom = eventSequence(sessionId,cursor); cursor = undefined; }
+      } else { expiredFrom = consume.ok ? consume.seq : startEventSeq; cursor = undefined; }
     }
     if (!cursor) {
       const snapshot = await this.service.getSnapshot(sessionId); await syncGuard();
-      await syncTitle(snapshot.value);
+      if (savedCursor === undefined && !opaque && startEventSeq === undefined) {
+        const bootstrap = parseCursorSeqStrict(snapshot.cursor, sessionId, this.service.eventWatermark?.(sessionId) ?? Number.MAX_SAFE_INTEGER);
+        if (!bootstrap.ok) throw new Error('invalid binding bootstrap cursor');
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          this.insertBindingCut(scopeKey, bootstrap.seq);
+          saveCursor.run(destination, sessionId, snapshot.cursor, scope);
+          this.db.exec('COMMIT');
+        } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+        await syncTitle(snapshot.value);
+        for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
+        return false;
+      }
+      if (opaque && !savedCursor) {
+        this.turnCards.baseline(scopeKey, snapshot.cursor, snapshot.value.messages);
+        saveCursor.run(destination,sessionId,snapshot.cursor,scope);
+      }
+      await syncTitle(snapshot.value, await deliverMessages(snapshot.value, []));
       if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
-      const { snapshot: push, skipTurnIds } = pushSnapshot(snapshot.value);
-      if (expiredFrom === undefined) this.turnCards.baseline(scopeKey,snapshot.cursor);
-      if (expiredFrom !== undefined) {
-        await deliverCliPrompts(snapshot.value.session, push.messages.filter(m => m.role === 'user' && unseen(m)));
-      }
-      const roResult = await syncReadonlyLiveCard(push.session, push, [], expiredFrom === undefined);
-      for (const id of skipTurnIds) roResult.skipTurnIds.add(id);
-      await this.turnCards.sync(scopeKey, push, [], push.messages.filter(m =>
-        m.role === 'assistant' && !roResult.skipTurnIds.has(m.turnId || m.messageId) && (expiredFrom !== undefined ? unseen(m) : !m.final &&
-          snapshot.value.turnProgress?.timing.some(t => t.turnId === m.turnId && t.liveStartSequence !== null && t.liveEndSequence === null))),
-        allowedPush, expiredFrom, { isCliReadonly: isCliReadonly(snapshot.value.session), skipTurnIds: roResult.skipTurnIds });
-      await syncGuard();
-      for (const m of snapshot.value.messages) {
-        if ((expiredFrom === undefined || m.final) &&
-          (m.role !== 'assistant' || !roResult.skipTurnIds.has(m.turnId || m.messageId) || roResult.handledIds.has(m.messageId))) {
-          remember.run(destination, sessionId, m.messageId, m.revision);
-        }
-      }
       for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
       cursor = snapshot.cursor;
     }
     await syncGuard();
-    this.db.prepare('INSERT OR REPLACE INTO channel_cursors(destination,session_id,cursor,binding_scope) VALUES (?,?,?,?)').run(destination,sessionId,cursor,scope);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (opaque || startEventSeq !== undefined) saveCursor.run(destination,sessionId,cursor,scope);
+      const reached = parseCursorSeqStrict(cursor, sessionId, this.service.eventWatermark?.(sessionId) ?? Number.MAX_SAFE_INTEGER);
+      if (replayUntilEventSeq !== null && reached.ok && reached.seq >= replayUntilEventSeq && ![...pendingCut].some(id => replayIds.has(id))) {
+        this.db.prepare('UPDATE channel_binding_watermarks SET replay_completed=1,replay_ids=NULL WHERE destination=? AND session_id=? AND binding_scope=?').run(...scopeKey);
+      }
+      if (provenNewIds.size && ![...pendingCut].some(id => provenNewIds.has(id))) {
+        this.db.prepare('UPDATE channel_binding_watermarks SET auto_mirror_proven_ids=NULL WHERE destination=? AND session_id=? AND binding_scope=?').run(...scopeKey);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return more && !this.closed;
   }
 }

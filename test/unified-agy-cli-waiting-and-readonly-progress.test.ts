@@ -746,7 +746,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
         }],
         turns: [],
         interactions: [],
-      });
+      }, { purpose: 'readonly_poll', continuousBoundaryProven: true });
       // Transition to B (>20KB preview to verify no broken full_reply button), then back to A, then back to B!
       const longInterimB = '进度 B：' + '详细排查日志。'.repeat(4000);
       writeTranscript(brainDir, cid, [
@@ -866,7 +866,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
         ],
         turns: [],
         interactions: [],
-      });
+      }, { purpose: 'readonly_poll', continuousBoundaryProven: true });
       await new Promise(r => setTimeout(r, 5));
       await rt.channel.sync('topic:ro-1');
       assert.equal(updated.some(u => u.id === liveCard.id && u.card.template === 'green'), false);
@@ -936,6 +936,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
       rt.store.applyHistoryRefresh(rt.store.getSession(roSession.sessionId), 0, {
         session: roSession,
         messages: [
+          ...rt.store.snapshot(roSession.sessionId).value.messages,
           {
             messageId: 'second-prompt', sessionId: roSession.sessionId, turnId: 'step-10', role: 'user',
             blocks: [{ type: 'text', text: '第二轮' }], sequence: 3, revision: 1, final: true, source: 'transcript',
@@ -947,7 +948,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
         ],
         turns: [],
         interactions: [],
-      });
+      }, { purpose: 'readonly_poll', continuousBoundaryProven: true });
       offset += 31_000;
       await rt.channel.sync('topic:ro-1');
       assert.equal(updated.findLast(u => u.id === placeholder.id)?.card.text, '迟到的第二轮最终正文');
@@ -965,6 +966,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
       rt.store.applyHistoryRefresh(rt.store.getSession(roSession.sessionId), 0, {
         session: roSession,
         messages: [
+          ...rt.store.snapshot(roSession.sessionId).value.messages,
           {
             messageId: 'fast-prompt', sessionId: roSession.sessionId, turnId: 'step-20', role: 'user',
             blocks: [{ type: 'text', text: '快捷问答' }], sequence: 5, revision: 1, final: true, source: 'transcript',
@@ -976,7 +978,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
         ],
         turns: [],
         interactions: [],
-      });
+      }, { purpose: 'readonly_poll', continuousBoundaryProven: true });
       await rt.channel.sync('topic:ro-1');
       const fast = sent.filter(s => s.card.title === 'Antigravity (CLI) · 回复');
       assert.equal(fast.length, 3);
@@ -1315,7 +1317,7 @@ test('Gate 2: read-only multi-turn refresh isolates replies and reconciles an am
         ],
         turns: [],
         interactions: [],
-      });
+      }, { purpose: 'readonly_poll', continuousBoundaryProven: true });
       await rt.channel.sync('topic:ro-mt');
       // During unavailable: Turn 1 final MUST be deferred (not sent as a duplicate card!), while Turn 2 is outside Turn 1's boundary and delivers!
       assert.equal(sent.slice(sentBeforeMulti).some(s => s.card.text.includes('TURN_1_FINAL_BODY')), false, 'unavailable must defer Turn 1 final without opening duplicate card');
