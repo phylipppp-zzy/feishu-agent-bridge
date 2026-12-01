@@ -23,6 +23,65 @@ import type { Readable } from 'node:stream';
 
 const ROOTLESS_TASK_READ_COMMANDS = new Set(['/help', '/health', '/sessions', '/quota', '/agy', '/agy-status']);
 
+type FeishuHttpConfig<D> = Omit<Parameters<typeof Lark.defaultHttpInstance.request<unknown, unknown, D>>[0], 'signal'> & {
+  signal?: AbortSignal;
+  $return_headers?: boolean;
+};
+
+type FeishuHttpCall = <T = unknown, R = T, D = unknown>(
+  urlOrConfig: string | FeishuHttpConfig<D>, config?: FeishuHttpConfig<D>,
+) => Promise<R>;
+
+function httpTimeout(name: string, fallback: number, max: number): number {
+  const value = Number(process.env[name]);
+  return Number.isInteger(value) && value >= 100 && value <= max ? value : fallback;
+}
+
+export function createTimedFeishuHttpInstance(options?: {
+  base?: typeof Lark.defaultHttpInstance;
+  requestTimeoutMs?: number;
+  fileTimeoutMs?: number;
+}) {
+  // The SDK's response interceptor returns the unwrapped result typed by HttpInstance.
+  const base = (options?.base ?? Lark.defaultHttpInstance) as unknown as Lark.HttpInstance & FeishuHttpCall;
+  const requestTimeoutMs = options?.requestTimeoutMs ?? httpTimeout('FEISHU_HTTP_TIMEOUT_MS', 15_000, 300_000);
+  const fileTimeoutMs = options?.fileTimeoutMs ?? httpTimeout('FEISHU_HTTP_FILE_TIMEOUT_MS', 45_000, 600_000);
+
+  const withDeadline = <D>(url: string | undefined, config: FeishuHttpConfig<D> = {}) => {
+    const limit = config.responseType === 'stream' || /\/im\/v1\/(?:files|images|messages\/[^/]+\/resources)/i.test(url ?? '')
+      ? fileTimeoutMs : requestTimeoutMs;
+    const requested = typeof config.timeout === 'number' && Number.isFinite(config.timeout) && config.timeout > 0
+      ? config.timeout : limit;
+    const timeout = Math.min(requested, limit);
+    // Axios's socket timeout alone cannot bound a stalled connection handshake.
+    const deadline = AbortSignal.timeout(timeout);
+    const signal = config.signal ? AbortSignal.any([config.signal, deadline]) : deadline;
+    return { ...config, timeout, signal };
+  };
+
+  const withoutBody = (method: 'get' | 'delete' | 'head' | 'options') =>
+    <T, R = T, D = unknown>(url: string, config?: FeishuHttpConfig<D>) =>
+      base[method]<T, R, D>(url, withDeadline(url, config));
+  const withBody = (method: 'post' | 'put' | 'patch') =>
+    <T, R = T, D = unknown>(url: string, data?: D, config?: FeishuHttpConfig<D>) =>
+      base[method]<T, R, D>(url, data, withDeadline(url, config));
+  const methods = {
+    request: <T, R = T, D = unknown>(config: FeishuHttpConfig<D>) => base.request<T, R, D>(withDeadline(config.url, config)),
+    get: withoutBody('get'),
+    delete: withoutBody('delete'),
+    head: withoutBody('head'),
+    options: withoutBody('options'),
+    post: withBody('post'),
+    put: withBody('put'),
+    patch: withBody('patch'),
+  } satisfies Lark.HttpInstance;
+
+  return Object.assign(<T, R = T, D = unknown>(urlOrConfig: string | FeishuHttpConfig<D>, config?: FeishuHttpConfig<D>) =>
+    typeof urlOrConfig === 'string'
+      ? base<T, R, D>(urlOrConfig, withDeadline(urlOrConfig, config))
+      : base<T, R, D>(withDeadline(urlOrConfig.url, urlOrConfig)), methods);
+}
+
 function isAlertDelivery(deliveryId: string): boolean {
   return /^(?:watch[-:]|usage-auto[-:]|usage:auto:)/.test(deliveryId);
 }
@@ -57,6 +116,8 @@ function readFeishuError(error: unknown): { code: number; msg: unknown } | undef
   // The SDK can throw an Axios error, a Feishu response body or both in an array.
   for (const entry of Array.isArray(error) ? error : [error]) {
     if (!entry || typeof entry !== 'object') continue;
+    // DOM aborts have legacy numeric codes that are unrelated to Feishu.
+    if (entry instanceof DOMException && (entry.name === 'TimeoutError' || entry.name === 'AbortError')) continue;
     const failure = entry instanceof FeishuApiRejected ? { code: entry.platformCode } :
       entry as FeishuErrorBody & { response?: { data?: FeishuErrorBody } };
     for (const body of [failure.response?.data, failure]) {
@@ -356,7 +417,9 @@ export class FeishuSdkPort implements FeishuPort {
     this.callbackDestinations = new Set([...destinations, ...usageDestinations]);
     this.appId=credentials.appId;
     const base = { appId: credentials.appId, appSecret: credentials.appSecret, appType:Lark.AppType.SelfBuild, domain:Lark.Domain.Feishu };
-    this.client = new Lark.Client(base); this.ws = new Lark.WSClient({...base, loggerLevel:Lark.LoggerLevel.error});
+    const httpInstance = createTimedFeishuHttpInstance();
+    this.client = new Lark.Client({ ...base, httpInstance });
+    this.ws = new Lark.WSClient({ ...base, httpInstance, loggerLevel: Lark.LoggerLevel.error });
     this.db = new DatabaseSync(dbPath); this.db.exec("CREATE TABLE IF NOT EXISTS sdk_task_creations_v1 (operation_id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,state TEXT NOT NULL,root_id TEXT,destination TEXT,payload_digest TEXT NOT NULL,delivery_id TEXT NOT NULL UNIQUE)"); this.db.exec("CREATE TABLE IF NOT EXISTS sdk_text_resources_v1 (event_id TEXT PRIMARY KEY,envelope TEXT NOT NULL,message_id TEXT NOT NULL,resource_key TEXT NOT NULL,metadata TEXT NOT NULL,scope TEXT NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL,reason TEXT,next_attempt INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sdk_text_resource_tokens_v1 (event_id TEXT PRIMARY KEY,token TEXT NOT NULL)"); this.db.exec('CREATE TABLE IF NOT EXISTS sdk_lane_creations (operation_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, provider TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, root_id TEXT, destination TEXT)'); this.db.exec("DROP INDEX IF EXISTS sdk_lane_creation_provider; CREATE UNIQUE INDEX IF NOT EXISTS sdk_lane_creation_reserved ON sdk_lane_creations(provider) WHERE state<>'rejected'; CREATE TABLE IF NOT EXISTS sdk_lane_resource_tokens (event_id TEXT PRIMARY KEY, token TEXT NOT NULL)"); this.db.exec("CREATE TABLE IF NOT EXISTS sdk_native_lane_creations (operation_id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,provider TEXT NOT NULL,delivery_id TEXT NOT NULL UNIQUE,state TEXT NOT NULL,root_id TEXT,destination TEXT); CREATE UNIQUE INDEX IF NOT EXISTS sdk_native_lane_reserved ON sdk_native_lane_creations(provider) WHERE state<>'rejected'"); this.db.exec('CREATE TABLE IF NOT EXISTS sdk_lane_registry (root_id TEXT PRIMARY KEY, destination TEXT NOT NULL UNIQUE, app_id TEXT NOT NULL, chat_id TEXT NOT NULL, owner TEXT NOT NULL, lane_id TEXT NOT NULL, namespace TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, operation_id TEXT NOT NULL, delivery_id TEXT NOT NULL, created_at INTEGER NOT NULL)'); this.db.exec('CREATE TABLE IF NOT EXISTS sdk_topic_routes (destination TEXT PRIMARY KEY, chat_id TEXT NOT NULL, root_id TEXT NOT NULL UNIQUE, thread_id TEXT, session_id TEXT NOT NULL, UNIQUE(chat_id,session_id)); CREATE TABLE IF NOT EXISTS sdk_message_routes (message_id TEXT PRIMARY KEY, destination TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sdk_deliveries (id TEXT PRIMARY KEY, message_id TEXT); CREATE TABLE IF NOT EXISTS sdk_inbound_resources (event_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, message_id TEXT NOT NULL, resource_key TEXT NOT NULL, resource_type TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sdk_resource_scopes (event_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sdk_resource_failures (event_id TEXT PRIMARY KEY, state TEXT NOT NULL, attempts INTEGER NOT NULL, reason TEXT NOT NULL, next_attempt INTEGER NOT NULL)');
     this.db.exec('CREATE TABLE IF NOT EXISTS sdk_card_schemas (message_id TEXT PRIMARY KEY, schema_version TEXT NOT NULL)');
     this.callbackValues=new FeishuCallbackValues(this.db);
