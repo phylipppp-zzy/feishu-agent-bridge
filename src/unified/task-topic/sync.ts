@@ -1,3 +1,5 @@
+import { evaluateMessageDelivery, messageEventSequences, parseCursorSeqStrict } from '../turn-card-delivery.js';
+import { encodeCursor } from '../store.js';
 import { escapeCardMarkdown } from '../feishu-card-wire.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { UnifiedService } from '../adapter.js';
@@ -60,6 +62,12 @@ export async function verifySyncTarget(
     currentBinding.destination,
     currentTarget.session_id,
   );
+  const latestBinding = getBindingRow(deps.db, binding.task_id), latestTarget = getTargetRow(deps.db, binding.task_id, target.target_id);
+  if (latestBinding?.state !== 'active' || latestTarget?.state !== 'active' ||
+      latestBinding.owner_source !== binding.owner_source || latestBinding.owner_subject !== binding.owner_subject ||
+      targetBindingScope(latestBinding, latestTarget) !== targetBindingScope(binding, target)) {
+    throw new TaskChannelError('stale_revision', 'task target changed during authorization');
+  }
   if (!allowed) {
     throw new TaskChannelError('unauthorized', 'task target authorization revoked');
   }
@@ -433,9 +441,18 @@ export async function syncSingleTaskTarget(
     WHERE task_id = ? AND target_id = ? AND target_generation = ? AND session_id = ? AND binding_scope = ?`);
   const previousCursor = readCursor.get(...key, scope)?.cursor as string | undefined;
 
-  const events = previousCursor === undefined ? undefined
-    : await deps.service.subscribeEvents(target.session_id, previousCursor, 100);
-  await guard();
+  const max = deps.service.eventWatermark?.(target.session_id);
+  const consume = parseCursorSeqStrict(previousCursor, target.session_id, max ?? Number.MAX_SAFE_INTEGER);
+  const readCut = deps.db.prepare('SELECT start_event_seq FROM task_target_watermarks_v1 WHERE task_id=? AND target_id=? AND target_generation=? AND session_id=? AND binding_scope=?');
+  if (!readCut.get(...key, scope) && consume.ok) {
+    deps.db.prepare('INSERT OR IGNORE INTO task_target_watermarks_v1 VALUES (?,?,?,?,?,?,?)')
+      .run(...key, scope, consume.seq, new Date().toISOString());
+  }
+  const start = readCut.get(...key, scope)?.start_event_seq as number | undefined;
+  const opaque = max === undefined && start === undefined;
+  if (!opaque && previousCursor !== undefined && !consume.ok) return;
+  const from = opaque || consume.ok ? previousCursor : previousCursor === undefined && start !== undefined ? encodeCursor(target.session_id, start) : undefined;
+  const events = from === undefined ? undefined : await deps.service.subscribeEvents(target.session_id, from, 100);
   const snapshot = await deps.service.getSnapshot(target.session_id);
   await guard();
   for (const interaction of snapshot.value.interactions) {
@@ -445,18 +462,30 @@ export async function syncSingleTaskTarget(
   }
 
   const messages = snapshot.value.messages.filter(message => message.sessionId === target.session_id);
-  if (events) {
+  const eligibleIds = new Set<string>();
+  const deliveredIds = new Set<string>();
+  if (events || start !== undefined) {
     const baseline = new Map((deps.db.prepare(`SELECT message_id, revision FROM task_baseline_messages_v1
       WHERE task_id = ? AND target_id = ? AND target_generation = ? AND session_id = ?`)
       .all(...key) as Array<{ message_id: string; revision: number }>).map(row => [row.message_id, row.revision]));
     const known = new Map((deps.db.prepare(`SELECT message_id, revision FROM task_known_messages_v1
       WHERE task_id = ? AND target_id = ? AND target_generation = ? AND session_id = ?`)
       .all(...key) as Array<{ message_id: string; revision: number }>).map(row => [row.message_id, row.revision]));
+    const page = events?.status === 'events' ? events.events : [];
+    const eventSeqs = messageEventSequences(page, snapshot.value);
+    const inFlightIds = new Set(deps.db.prepare(`SELECT message_id FROM task_stream_cards_v1
+      WHERE task_id=? AND target_id=? AND target_generation=? AND session_id=? AND card_id IS NOT NULL`).all(...key).map(r => String(r.message_id)));
     const replies = new Map<string, Message[]>();
-    const byId = new Map<string, Message>();
+    const unknown = (m: Message) => (known.get(m.messageId) ?? -1) < m.revision;
     for (const message of messages) {
-      if (message.role !== 'assistant' || (baseline.get(message.messageId) ?? -1) >= message.revision) continue;
-      byId.set(message.messageId, message);
+      if (message.role !== 'assistant') continue;
+      const id = message.messageId, meta = snapshot.value.messageDeliveryMeta?.[id];
+      const atBaseline = (baseline.get(id) ?? -1) >= message.revision;
+      if (opaque && meta?.deliveryEligible == null ? atBaseline : !evaluateMessageDelivery(message, meta, {
+        startEventSeq: start ?? Infinity, messageEventSeq: eventSeqs.get(id), inFlightIds,
+        baselineIds: atBaseline ? new Set([id]) : undefined, knownIds: unknown(message) ? undefined : new Set([id]),
+      })) continue;
+      eligibleIds.add(id);
       const turnKey = message.turnId || message.messageId;
       const items = replies.get(turnKey) ?? [];
       items.push(message);
@@ -464,57 +493,52 @@ export async function syncSingleTaskTarget(
     }
 
     const completed = new Set(snapshot.value.turns?.filter(turn => turn.status === 'completed').map(turn => turn.turnId));
-    const candidates = new Set<string>();
-    const isUnknown = (message: Message) => (known.get(message.messageId) ?? -1) < message.revision;
-    if (events.status === 'events') {
-      for (const event of events.events) {
-        if (event.type === 'message.updated') {
-          const message = byId.get(event.objectId);
-          if (message && isUnknown(message)) candidates.add(message.turnId || message.messageId);
-        } else if (event.type === 'turn.updated') {
-          const data = event.data as { status?: string; turnId?: string } | undefined;
-          if (data?.status === 'completed') {
-            const turnId = typeof data.turnId === 'string' ? data.turnId : event.objectId;
-            completed.add(turnId);
-            candidates.add(turnId);
-          }
-        }
-      }
-      // Throttling can outlast the event that caused it. Revisit undelivered
-      // revisions on existing cards even when the next sync has no new events.
-      const cards = deps.db.prepare(`SELECT turn_key FROM task_stream_cards_v1
-        WHERE task_id = ? AND target_id = ? AND target_generation = ? AND session_id = ? AND card_id IS NOT NULL`)
-        .all(...key) as Array<{ turn_key: string }>;
-      for (const { turn_key } of cards) {
-        if (replies.get(turn_key)?.some(isUnknown)) candidates.add(turn_key);
-      }
-    } else {
-      for (const [turnKey, items] of replies) {
-        if (items.some(isUnknown)) candidates.add(turnKey);
-      }
+    for (const event of page) if (event.type === 'turn.updated' && (event.data as { status?: string } | null)?.status === 'completed') {
+      const data = event.data as { turnId?: string } | null;
+      completed.add(typeof data?.turnId === 'string' ? data.turnId : event.objectId);
     }
 
     const remember = deps.db.prepare(`INSERT INTO task_known_messages_v1 VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(task_id, target_id, target_generation, session_id, message_id)
       DO UPDATE SET revision = MAX(revision, excluded.revision)`);
-    for (const turnKey of candidates) {
-      const items = replies.get(turnKey);
-      if (!items) continue;
+    const updates = new Set(page.filter(e => e.type === 'turn.updated').map(e => {
+      const data = e.data as { turnId?: string } | null;
+      return typeof data?.turnId === 'string' ? data.turnId : e.objectId;
+    }));
+    for (const [turnKey, items] of replies) {
+      if (!items.some(unknown) && !updates.has(turnKey)) continue;
       const reply = aggregateTurnAssistantMessage(items, turnKey)!;
-      if (await renderStream(binding, target, scope, reply, completed.has(turnKey))) {
+      const done = completed.has(turnKey);
+      if (await renderStream(binding, target, scope, reply, done)) {
         await guard();
-        for (const item of items) remember.run(...key, item.messageId, item.revision);
+        for (const item of items) {
+          deliveredIds.add(item.messageId);
+          if (item.final || done) remember.run(...key, item.messageId, item.revision);
+        }
       }
     }
   }
 
   await guard();
   const cursor = events?.status === 'events' ? events.cursor : snapshot.cursor;
+  const bootstrapCut = !opaque && start === undefined && previousCursor === undefined
+    ? parseCursorSeqStrict(snapshot.cursor, target.session_id, max ?? Number.MAX_SAFE_INTEGER) : undefined;
+  if (!opaque && start === undefined && (!bootstrapCut || !bootstrapCut.ok)) return;
+  const effectiveStart = start ?? (bootstrapCut?.ok ? bootstrapCut.seq : -1);
   runTransaction(deps.db, () => {
     if (readCursor.get(...key, scope)?.cursor !== previousCursor) return;
-    if (!events) {
-      const baseline = deps.db.prepare('INSERT OR IGNORE INTO task_baseline_messages_v1 VALUES (?, ?, ?, ?, ?, ?)');
-      for (const message of messages) baseline.run(...key, message.messageId, message.revision);
+    if (bootstrapCut?.ok) {
+      deps.db.prepare('INSERT OR IGNORE INTO task_target_watermarks_v1 VALUES (?,?,?,?,?,?,?)')
+        .run(...key, scope, bootstrapCut.seq, new Date().toISOString());
+    }
+    const baseline = deps.db.prepare('INSERT OR IGNORE INTO task_baseline_messages_v1 VALUES (?, ?, ?, ?, ?, ?)');
+    for (const message of messages) {
+      const meta = snapshot.value.messageDeliveryMeta?.[message.messageId];
+      if (opaque && !events || meta?.deliveryEligible === false ||
+          meta?.eligibleEventSeq != null && meta.eligibleEventSeq <= effectiveStart ||
+          meta?.deliveryEligible == null && !deliveredIds.has(message.messageId) && (previousCursor === undefined || !eligibleIds.has(message.messageId))) {
+        baseline.run(...key, message.messageId, message.revision);
+      }
     }
     deps.db.prepare('INSERT OR REPLACE INTO task_cursors_v1 VALUES (?, ?, ?, ?, ?, ?)')
       .run(...key, cursor, scope);
