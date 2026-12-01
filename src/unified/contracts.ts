@@ -58,7 +58,19 @@ export interface Event { schemaVersion: typeof SCHEMA_VERSION; eventId: string; 
 export interface TurnResidual { status:'running'|'none'|'unknown'; count:number|null; observedAt:string|null; complete:boolean; reason:string }
 export interface Page<T> { items: T[]; nextCursor: string | null; unavailableProviders?:Provider[]; partialFailure?:boolean }
 /** All collections and the cursor are read at one consistent event watermark. Interaction status includes delivery state. */
-export interface SessionSnapshot { session: Session; messages: Message[]; interactions: Interaction[]; turns?: Turn[]; turnProgress?: TurnProgressSnapshot; connectionGeneration?: number }
+export type MessageOrigin = 'live' | 'transcript_backfill' | 'snapshot_reconcile' | 'legacy_unknown';
+export type MessageEligibilityBasis = 'live_observation' | 'hosted_journal_evidence' | 'readonly_continuous_append' |
+  'readonly_partial_final' | 'history_only' | 'snapshot_only' | 'pending_live_reconcile' | 'legacy_unknown';
+export interface MessageDeliveryMeta {
+  origin: MessageOrigin;
+  deliveryEligible: boolean | null;
+  eligibleEventSeq: number | null;
+  basis: MessageEligibilityBasis;
+  updatedAt: string;
+}
+export type HistoryRefreshPurpose = 'initial_hydrate' | 'readonly_poll' | 'interactive_attach' |
+  'interactive_idle_refresh' | 'recovery_reread';
+export interface SessionSnapshot { session: Session; messages: Message[]; interactions: Interaction[]; turns?: Turn[]; turnProgress?: TurnProgressSnapshot; connectionGeneration?: number; messageDeliveryMeta?: Record<string, MessageDeliveryMeta> }
 export interface Snapshot<T> { value: T; cursor: string }
 export type EventSubscription = { status: 'events'; events: Event[]; cursor: string } | { status: 'snapshot_required'; error: ContractError };
 
@@ -120,6 +132,11 @@ export function payloadDigest(value: unknown): string {
     throw new TypeError('payload must be JSON data');
   }
   return createHash('sha256').update(canonical(value)).digest('hex');
+}
+
+/** Session mapping, sequence and revision are storage coordinates, independent of the observed state. */
+export function messageEvidenceDigest(message: Message): string {
+  return payloadDigest([message.messageId, message.final, message.role, message.turnId, message.source, payloadDigest(message.blocks)]);
 }
 /** Digest the typed answer fields that can actually be delivered to a provider. */
 export function answerDigest(answer: Answer): string {

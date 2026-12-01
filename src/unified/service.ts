@@ -4,7 +4,7 @@ import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, read
 import type { AttachOptions, InputScopeValidator, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
 import { contractError, isProviderRejection, type ContractError } from './errors.js';
-import { recoveryReleaseConfirmed, responseLeaseKey, StoreError, UnifiedStore } from './store.js';
+import { recoveryReleaseConfirmed, responseLeaseKey, StoreError, UnifiedStore, type HistoryRefreshOptions } from './store.js';
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import { sameRef } from './session-host/protocol.js';
 import type { HostedRuntimeEvent } from './runtime-observation-shadow.js';
@@ -369,9 +369,11 @@ export class UnifiedCore implements UnifiedService {
   async getInteraction(id: string) { return this.store.getInteraction(id); }
   async getResponseOperation(id: string) { return this.store.getResponseOperation(id); }
   /** Trusted runtime polling for a read-only attachment; never resumes or acquires control. */
-  async refreshReadOnlySession(id: string, observed?:SessionSnapshot): Promise<boolean> { return this.refreshHistory(id,false,observed); }
+  async refreshReadOnlySession(id: string, observed?: SessionSnapshot, options: HistoryRefreshOptions = {}): Promise<boolean> {
+    return this.refreshHistory(id, false, options, observed);
+  }
   /** Initial history baseline is read-only even when another binding has interactive control. */
-  async hydrateSessionHistory(id:string):Promise<boolean> { return this.refreshHistory(id,true); }
+  async hydrateSessionHistory(id:string):Promise<boolean> { return this.refreshHistory(id, true, { purpose: 'initial_hydrate' }); }
   /** Best-effort read-only incremental catch-up for idle interactive sessions (e.g. terminal turns). */
   async refreshIdleInteractiveSession(id: string): Promise<boolean> {
     const current = this.store.getSession(id);
@@ -383,9 +385,10 @@ export class UnifiedCore implements UnifiedService {
     const hasNonQueuePending = this.store.pendingOutbox(id, 'submitInput')
       .some(opId => (this.store.getOutbox(opId).payload as { mode?: string }).mode !== 'queue');
     if (this.store.hasOpenInteraction(id) || hasNonQueuePending || this.store.hasUnsettledInput(id, '')) return false;
-    return this.refreshHistory(id, true, undefined, true);
+    return this.refreshHistory(id, true, { purpose: 'interactive_idle_refresh' }, undefined, true);
   }
-  private async refreshHistory(id:string, allowInteractive:boolean, supplied?:SessionSnapshot, bestEffort = false):Promise<boolean> {
+  private async refreshHistory(id:string, allowInteractive:boolean, options: HistoryRefreshOptions,
+    supplied?:SessionSnapshot, bestEffort = false):Promise<boolean> {
     let current:Session|undefined;
     try {
       current=this.store.getSession(id);
@@ -400,9 +403,9 @@ export class UnifiedCore implements UnifiedService {
       const observed = readLocal ? await readHostedLocal(port, current.native) : supplied ?? await port.read(current.native);
       if (payloadDigest(observed.session.native)!==payloadDigest(current.native) || observed.session.project!==current.project) return fail('invalid_request','provider returned wrong native session or project');
       if (!readLocal && observed.connectionGeneration !== undefined && (observed.connectionGeneration < generation || current.control.input === 'available' && observed.connectionGeneration !== generation)) return fail('control_conflict','stale connection generation');
-      if ((observed.turns ?? []).some(t=>t.sessionId!==current!.native.nativeSessionId)) return fail('invalid_request','snapshot turn namespace mismatch');
       if (this.closed) return false;
-      const committed = this.store.applyHistoryRefresh(current,generation,observed,{ localDiskRead: readLocal });
+      const committed = this.store.applyHistoryRefresh(current, generation, observed,
+        readLocal ? { localDiskRead: true, purpose: 'recovery_reread' } : options);
       if(committed && this.observationFailure==='read-only refresh failed') this.observationFailure=null;
       return committed;
     } catch (error) {
@@ -543,7 +546,6 @@ export class UnifiedCore implements UnifiedService {
       if (request.payload.mode === 'read_only') session = {...session,status:'read_only',control:{...session.control,input:'unavailable',owner:null},capabilities:Object.fromEntries(Object.entries(session.capabilities).map(([k,v]) => [k,k === 'view' ? v : {status:'unsupported',reason:'read-only attachment'}])) as Session['capabilities']};
       if (request.payload.mode === 'interactive' && observed.session.control.input !== 'available') return fail('control_conflict');
       if (request.payload.mode === 'interactive' && (!Number.isSafeInteger(observed.connectionGeneration) || observed.connectionGeneration! < 0)) return fail('temporarily_unavailable','connection generation unavailable');
-      if ((observed.turns ?? []).some(t=>t.sessionId!==ref.nativeSessionId)) return fail('invalid_request','snapshot turn namespace mismatch');
       let result=this.store.attachSession(request.context,session,request.payload,request.payload.mode === 'read_only' ? null : observed.connectionGeneration ?? null,request.payload.mode === 'read_only' ? {...observed,interactions:[]} : observed,!!quarantine,offset,interactiveHosted);
       attached=true;
       if (offset) port.setHostedGenerationOffset?.(ref, offset);
@@ -781,8 +783,7 @@ export class UnifiedCore implements UnifiedService {
       const restored=this.store.getSession(id), generation=this.store.connectionGeneration(id);
       const snapshot=await this.port(restored).read(restored.native);
       if (payloadDigest(snapshot.session.native)!==payloadDigest(restored.native) || snapshot.session.project!==current.project || snapshot.connectionGeneration!==generation || this.store.connectionGeneration(id)!==generation || !await stillAuthorized()) return fail('unauthorized','restore metadata changed');
-      if ((snapshot.turns ?? []).some(t=>t.sessionId!==restored.native.nativeSessionId)) return fail('invalid_request','snapshot turn namespace mismatch');
-      this.store.applyHistoryRefresh(restored,generation,snapshot);
+      this.store.applyHistoryRefresh(restored, generation, snapshot, { purpose: 'recovery_reread' });
       this.preResumeRecoveryFailures.delete(id);
       return 'restored';
     } catch(error) {
@@ -1297,9 +1298,22 @@ export class UnifiedCore implements UnifiedService {
       return;
     }
     if (observation.type === 'message') {
-      const m: Message = {...observation.message, sessionId:mapped.sessionId}; const generation=observation.connectionGeneration; if(generation!==undefined && generation!==this.store.connectionGeneration(mapped.sessionId)) return; const prior = this.store.findMessage(m.sessionId, m.messageId);
-      const key=JSON.stringify([mapped.sessionId,generation,m.messageId]); const seen=hosted ? undefined : this.messageObservations.get(key); if((seen!==undefined && m.revision<=seen) || (generation===undefined && prior && m.revision<=prior.revision) || (prior?.final && !m.final)) return; if (!hosted) this.messageObservations.set(key,m.revision); if(prior && payloadDigest({...m,sequence:prior.sequence,revision:prior.revision})===payloadDigest(prior)) return;
-      this.store.putMessage(prior ? {...m,sequence:prior.sequence,revision:prior.revision+1} : {...m,sequence:this.store.nextMessageSequence(m.sessionId)}, prior?.revision ?? null); accepted.push(observation); return;
+      const m: Message = { ...observation.message, sessionId: mapped.sessionId };
+      const generation = observation.connectionGeneration;
+      if (generation !== undefined && generation !== this.store.connectionGeneration(mapped.sessionId)) return;
+      const prior = this.store.findMessage(m.sessionId, m.messageId);
+      const key = JSON.stringify([mapped.sessionId, generation, m.messageId]);
+      const seen = hosted ? undefined : this.messageObservations.get(key);
+      const comparable = prior ? { ...m, sequence: prior.sequence, revision: prior.revision } : m;
+      const identical = prior && payloadDigest(comparable) === payloadDigest(prior);
+      if ((seen !== undefined && m.revision <= seen) || (prior?.final && !m.final) ||
+          (!identical && generation === undefined && prior && m.revision <= prior.revision &&
+            this.store.isMessageDeliveryEligible(m.sessionId, m.messageId))) return;
+      const value = identical ? prior : prior ? { ...comparable, revision: prior.revision + 1 } :
+        { ...m, sequence: this.store.nextMessageSequence(m.sessionId) };
+      if (this.store.putMessage(value, prior?.revision ?? null)) accepted.push(observation);
+      if (!hosted) this.messageObservations.set(key, m.revision);
+      return;
     }
     if (observation.type === 'interaction') {
       const i: Interaction = {...observation.interaction,sessionId:mapped.sessionId};
