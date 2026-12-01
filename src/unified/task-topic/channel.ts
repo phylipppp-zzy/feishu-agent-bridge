@@ -1,3 +1,5 @@
+import { parseCursorSeqStrict } from '../turn-card-delivery.js';
+import { StoreError } from '../store.js';
 import { DatabaseSync } from 'node:sqlite';
 import type { UnifiedService } from '../adapter.js';
 import type { ChannelInputScope, Identity, Message, NativeSessionRef, Operation, Provider } from '../contracts.js';
@@ -26,6 +28,7 @@ import {
   TaskChannelError,
   toBinding,
   toTarget,
+  targetBindingScope,
   VALID_PROVIDERS,
   type BindingRow,
   type InboxRow,
@@ -75,6 +78,25 @@ export class TaskTopicChannel {
       this.ownsDb = false;
     }
     ensureTaskTopicSchema(this.db);
+    if (typeof service.eventWatermark === 'function') {
+      const active = this.db.prepare("SELECT * FROM task_targets_v1 WHERE state='active'").all() as unknown as TargetRow[];
+      const hasCut = this.db.prepare('SELECT 1 FROM task_target_watermarks_v1 WHERE task_id=? AND target_id=? AND target_generation=? AND session_id=? AND binding_scope=?');
+      const hasCur = this.db.prepare('SELECT 1 FROM task_cursors_v1 WHERE task_id=? AND target_id=? AND target_generation=? AND session_id=? AND binding_scope=?');
+      for (const target of active) {
+        const binding = getBindingRow(this.db, target.task_id);
+        if (!binding || binding.state !== 'active') continue;
+        const scope = targetBindingScope(binding, target);
+        const key = [target.task_id, target.target_id, target.target_generation, target.session_id] as const;
+        if (hasCut.get(...key, scope) || hasCur.get(...key, scope)) continue;
+        let max: number;
+        try { max = service.eventWatermark(target.session_id); } catch (error) {
+          if (error instanceof StoreError && error.detail.code === 'invalid_request' && error.message === 'unknown session') continue;
+          throw error;
+        }
+        this.db.prepare('INSERT OR IGNORE INTO task_target_watermarks_v1 VALUES (?,?,?,?,?,?,?)')
+          .run(...key, scope, max, new Date().toISOString());
+      }
+    }
     const unregister = service.registerInputScopeValidator?.((scope,id) => this.isCurrentInputScope(scope,id));
     if (typeof unregister === 'function') this.unregisterInputScope = unregister;
   }
@@ -399,6 +421,31 @@ export class TaskTopicChannel {
    * Mount a provider target (`claude` | `codex` | `agy`) onto a task topic.
    * Multiple backends coexist in `task_targets_v1` simultaneously.
    */
+  private captureTargetCut(binding: BindingRow, target: TargetRow, snapshotCursor?: string, priorTarget?: TargetRow): void {
+    const id = target.session_id;
+    const max = this.service.eventWatermark?.(id);
+    const bound = max ?? Number.MAX_SAFE_INTEGER;
+    const fallback = parseCursorSeqStrict(snapshotCursor, id, bound);
+    let seq = max ?? (fallback.ok ? fallback.seq : undefined);
+    if (priorTarget) {
+      const priorScope = targetBindingScope(binding, priorTarget);
+      const priorKey = [priorTarget.task_id, priorTarget.target_id, priorTarget.target_generation, id] as const;
+      const prevCursor = this.db.prepare('SELECT cursor FROM task_cursors_v1 WHERE task_id=? AND target_id=? AND target_generation=? AND session_id=? AND binding_scope=?')
+        .get(...priorKey, priorScope)?.cursor as string | undefined;
+      const prevCut = this.db.prepare('SELECT start_event_seq FROM task_target_watermarks_v1 WHERE task_id=? AND target_id=? AND target_generation=? AND session_id=? AND binding_scope=?')
+        .get(...priorKey, priorScope)?.start_event_seq as number | undefined;
+      const limit = seq ?? bound;
+      const parsed = parseCursorSeqStrict(prevCursor, id, limit);
+      if (parsed.ok) seq = parsed.seq;
+      else if (prevCursor === undefined && prevCut !== undefined && prevCut <= limit) seq = prevCut;
+    }
+    if (seq === undefined) return;
+    const key = [target.task_id, target.target_id, target.target_generation, id] as const;
+    const scope = targetBindingScope(binding, target);
+    this.db.prepare('INSERT OR IGNORE INTO task_target_watermarks_v1 VALUES (?,?,?,?,?,?,?)')
+      .run(...key, scope, seq, new Date().toISOString());
+  }
+
   async mountTarget(input: {
     taskId: string;
     targetId: string;
@@ -442,6 +489,7 @@ export class TaskTopicChannel {
       throw new TaskChannelError('invalid_request', 'session native identity mismatch');
     }
 
+    const snapshotCursor = this.service.eventWatermark ? undefined : (await this.service.getSnapshot?.(input.sessionId))?.cursor;
     return this.tx(() => {
       const binding = getBindingRow(this.db, input.taskId);
       if (!binding || binding.state !== 'active' || binding.root_generation !== pre.root_generation) {
@@ -522,7 +570,12 @@ export class TaskTopicChannel {
           .run(input.targetId, input.taskId, 'active');
       }
 
-      return toTarget(getTargetRow(this.db, input.taskId, input.targetId)!);
+      const mounted = getTargetRow(this.db, input.taskId, input.targetId)!;
+      if (existing?.target_generation !== mounted.target_generation) {
+        this.captureTargetCut(binding, mounted, snapshotCursor,
+          existing?.state === 'active' && existing.session_id === mounted.session_id ? existing : undefined);
+      }
+      return toTarget(mounted);
     });
   }
 
@@ -581,6 +634,7 @@ export class TaskTopicChannel {
             'UPDATE task_targets_v1 SET access_mode = ?, target_generation = target_generation + 1 WHERE task_id = ? AND target_id = ?',
           )
           .run(nextMode, taskId, targetId);
+        this.captureTargetCut(binding, getTargetRow(this.db, taskId, targetId)!, undefined, patch.bumpGeneration ? undefined : target);
         if (binding.active_target_id === targetId && nextMode === 'read_only') {
           this.db
             .prepare(

@@ -218,6 +218,9 @@ test('T1: mounts claude + codex + agy concurrently in co-located channel.sqlite 
     assert.equal(binding.taskRevision, 1);
     assert.equal(binding.activeRevision, 1);
 
+    store.putMessage({ messageId: 'claude-earlier', sessionId: sClaude.sessionId, turnId: 'shared-turn-1', role: 'assistant',
+      blocks: [{ type: 'text', text: 'Claude pre-mount paragraph' }], sequence: 1, revision: 1, final: true, source: 'claude' }, null);
+
     await taskChannel.mountTarget({
       taskId: 'task-multi',
       targetId: 't-claude',
@@ -277,8 +280,6 @@ test('T1: mounts claude + codex + agy concurrently in co-located channel.sqlite 
       final,
       source: s.native.provider,
     });
-    const earlier = { ...makeMsg(sClaude, 'Claude pre-mount paragraph', 1, true), messageId: 'claude-earlier' };
-    await core.observe({ type: 'message', ref: sClaude.native, message: earlier });
 
     // Baseline sync establishes 3 independent cursors
     const initSync = await taskChannel.syncTask('task-multi');
