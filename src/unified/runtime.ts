@@ -209,6 +209,7 @@ const resolveWatchHubDbPath=(config:RuntimeConfig):string => config.watchHub?.db
 const resolvePendingHubDbPath=(config:RuntimeConfig):string => config.pendingHub?.dbPath ?? join(dirname(resolve(config.channelDb)),'pending-hub.sqlite');
 const resolveDecisionSyncDbPath=(config:RuntimeConfig):string => config.decisionSync?.dbPath ?? join(dirname(resolve(config.channelDb)),'decision-sync.sqlite');
 const resolveUsageHubDbPath=(config:RuntimeConfig):string => config.usageHub?.dbPath ?? join(dirname(resolve(config.channelDb)),'usage-hub.sqlite');
+const AGY_AUTH_RETRY_MS = 45_000;
 const sessionRecoveryFailure = 'one or more sessions could not be restored; inspect before retry';
 
 /** The caller must ensure inbound envelopes originate from authenticated transport. */
@@ -225,6 +226,7 @@ export class UnifiedRuntime {
   private readonly startupRestorations = new Map<Provider, Promise<void>>();
   private readonly reconnectRestorations = new Set<Provider>();
   private nextHostedRecoveryAt = 0;
+  private agyAuthRetryAt = 0;
   private lastCompactionAt: number | undefined;
   private legacyEventKeysSlimmed = false;
   private unknownDeliveryChangeSince: number | undefined;
@@ -1078,11 +1080,47 @@ export class UnifiedRuntime {
     })().catch(()=>{this.recoveryFailure='binding recovery failed; inspect before retry';});
     return this.recoveryStarted;
   }
+  private async restoreCandidate(provider: Provider, candidate: ReturnType<UnifiedRuntime['collectInteractiveRestoreCandidates']>[number], startup: boolean) {
+    const { sessionId, owner, stillAuthorized } = candidate;
+    const prior = this.restartTurnConnection(sessionId);
+    const pending = this.config.autoResumeOnRestart ? this.channel.peekRestartResumeCandidate(sessionId) : null;
+    const restartResumeCandidate = pending?.reason === 'restart_interrupted' &&
+      pending.owner.source === owner.source && pending.owner.subject === owner.subject &&
+      (!pending.instanceId || pending.instanceId === prior.instanceId) &&
+      (pending.connectionGeneration == null || pending.connectionGeneration === prior.generation) &&
+      !!pending.turnId && !this.store.hasRestartStopIntent(sessionId, pending.turnId);
+    let coldAttempted = false;
+    try {
+      const outcome = await this.core.restoreInteractiveWithOutcome(sessionId, owner, stillAuthorized, {
+        skipIdleColdRestore: startup || (provider === 'agy' && this.agyAuthRetryAt !== 0),
+        restartResumeCandidate,
+        canColdRestore: () => {
+          if (provider !== 'agy') return true;
+          if (Date.now() < this.agyAuthRetryAt) return false;
+          coldAttempted = true;
+          // Reserve the retry probe until it proves the provider can restore sessions again.
+          if (this.agyAuthRetryAt) this.agyAuthRetryAt = Date.now() + AGY_AUTH_RETRY_MS;
+          return true;
+        },
+      });
+      if (outcome === 'restored' && coldAttempted) this.agyAuthRetryAt = 0;
+      if (outcome === 'deferred') this.recoveryFailedSessions.add(sessionId);
+      else this.recordRestoredSession(sessionId);
+      return { outcome, prior };
+    } catch (error) {
+      if (coldAttempted && error && typeof error === 'object' && 'code' in error && error.code === 'unauthorized') {
+        this.agyAuthRetryAt = Date.now() + AGY_AUTH_RETRY_MS;
+      }
+      this.recoveryFailedSessions.add(sessionId);
+      this.recoveryFailure = sessionRecoveryFailure;
+      throw error;
+    }
+  }
   private async restoreStartupProvider(provider: Provider, candidates: ReturnType<UnifiedRuntime['collectInteractiveRestoreCandidates']>): Promise<void> {
     const handled = new Set<string>();
     for (const candidate of candidates) {
       if (this.closed || this.closing) return;
-      const { sessionId, owner, stillAuthorized } = candidate;
+      const { sessionId } = candidate;
       if (handled.has(sessionId) || !this.store.hasInteractiveIntent(sessionId)) continue;
       if (this.unavailableProviders.has(provider)) this.recoveryFailedSessions.add(sessionId);
       if (this.recoveryFailedSessions.has(sessionId)) {
@@ -1094,10 +1132,11 @@ export class UnifiedRuntime {
       handled.add(sessionId);
       if (this.recoveryFailedSessions.has(sessionId)) continue;
       try {
-        const prior = this.restartTurnConnection(sessionId);
-        await this.core.restoreInteractive(sessionId, owner, stillAuthorized);
-        this.projectHostedRestore(sessionId);
-        if (!this.recoveryFailedSessions.has(sessionId)) await this.maybeAutoResumeAfterRestore(sessionId, prior);
+        const { outcome, prior } = await this.restoreCandidate(provider, candidate, true);
+        if (outcome === 'restored') {
+          this.projectHostedRestore(sessionId);
+          await this.maybeAutoResumeAfterRestore(sessionId, prior);
+        }
       } catch {
         this.recoveryFailedSessions.add(sessionId);
         this.recoveryFailure = sessionRecoveryFailure;
@@ -1135,10 +1174,9 @@ export class UnifiedRuntime {
       if(!await candidate.checkInitialAuth() || unavailable()) continue;
       handled.add(candidate.sessionId);
       try {
-        const prior = this.restartTurnConnection(candidate.sessionId);
-        const outcome = await this.core.restoreInteractiveWithOutcome(candidate.sessionId,candidate.owner,candidate.stillAuthorized);
+        const { outcome, prior } = await this.restoreCandidate(provider, candidate, false);
+        if (outcome === 'deferred') failedIds.push(candidate.sessionId);
         if (outcome === 'restored' && !unavailable()) {
-          this.recordRestoredSession(candidate.sessionId);
           restoredIds.push(candidate.sessionId);
           this.projectHostedRestore(candidate.sessionId);
           await this.maybeAutoResumeAfterRestore(candidate.sessionId, prior);
@@ -1219,8 +1257,10 @@ export class UnifiedRuntime {
         const providers = new Set<Provider>();
         for (const candidate of this.collectInteractiveRestoreCandidates()) {
           if (!this.core.isPendingHostedVerification(candidate.sessionId)) continue;
-          providers.add(this.store.getSession(candidate.sessionId).native.provider);
+          const provider = this.store.getSession(candidate.sessionId).native.provider;
+          if (provider !== 'agy' || Date.now() >= this.agyAuthRetryAt) providers.add(provider);
         }
+        if (this.agyAuthRetryAt && Date.now() >= this.agyAuthRetryAt) providers.add('agy');
         await Promise.allSettled([...providers].map(provider => this.restoreProviderAfterReconnect(provider)));
       }
       if (!this.polling || this.closing || this.closed) return;

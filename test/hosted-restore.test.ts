@@ -13,6 +13,7 @@ import { parseFeishuText } from '../src/unified/feishu-codec.js';
 import type { ChannelAction, FeishuPort } from '../src/unified/feishu-channel.js';
 import { FeishuSdkPort, handleSdkCardCallback } from '../src/unified/feishu-sdk-port.js';
 import { AgyAcpTransport } from '../src/unified/agy-transport.js';
+import type { AgyRequestOptions } from '../src/unified/agy/transport-common.js';
 import { AgyAdapter } from '../src/unified/agy-adapter.js';
 import { ClaudeAdapter } from '../src/unified/claude-adapter.js';
 import { CodexAdapter } from '../src/unified/codex-adapter.js';
@@ -29,9 +30,9 @@ import { UnifiedCore } from '../src/unified/service.js';
 import { contractError } from '../src/unified/errors.js';
 import { AgyQuotaClient } from '../src/unified/agy-quota.js';
 import type { ChannelCard } from '../src/unified/feishu-cards.js';
-import type { HostedContinuityPort, PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
-import { answerDigest, type Interaction, type Message, type Provider, type Session, type Turn } from '../src/unified/contracts.js';
-import { HostedPlatformPort, localHostedRead, type HostedLiveSnapshot, type HostedObservationHandler, type HostEvent } from '../src/unified/session-host/hosted-port.js';
+import type { DispatchGuard, HostedContinuityPort, PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
+import { answerDigest, type Interaction, type Message, type NativeSessionRef, type Provider, type Session, type Turn } from '../src/unified/contracts.js';
+import { AdapterSessionHostRunner, HostedPlatformPort, localHostedRead, type HostedLiveSnapshot, type HostedObservationHandler, type HostEvent } from '../src/unified/session-host/hosted-port.js';
 import { HostError, type Fields } from '../src/unified/session-host/protocol.js';
 import { idleRunnerState } from '../src/unified/session-host/server.js';
 
@@ -374,10 +375,10 @@ async function startBridge(t: TestContext, dir: string) {
 
 type Delivery = { kind: 'send' | 'update'; messageId: string; card: ChannelCard; deliveryId: string };
 
-async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send() { return 'card'; }, async update() {}, async sendFile() {} }, autoTakeControlOnInput = false) {
+async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send() { return 'card'; }, async update() {}, async sendFile() {} }, autoTakeControlOnInput = false, extraSessions = false) {
   const dir = mkdtempSync(join(tmpdir(), 'hr-projection-'));
   mkdirSync(join(dir, 'catalog'));
-  const cfg = { ...config(dir), autoTakeControlOnInput };
+  const cfg = { ...config(dir), autoTakeControlOnInput, allowedDestinations: [destination, 'chat-2', 'chat-3'] };
   const available = { status: 'available' } as const;
   const nativeSession: Session = { native: ref, project: dir, title: 'Fixture', status: 'waiting_approval', revision: 8,
     sessionId: ref.nativeSessionId,
@@ -396,6 +397,13 @@ async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send(
     expectedRevision: 0, controlGeneration: 0, identity }, session, { mode: 'interactive' }, 5,
   { messages: [], turns: [nativeTurn], interactions: [nativeInteraction] });
   store.setHostedCursor(session.sessionId, { instanceId: 'original-host', lastSeq: 5, releaseDir });
+  const additional = extraSessions ? ['2', '3'].map(suffix => {
+    const extra = { ...session, sessionId: `mapped-${suffix}`, native: { ...ref, nativeSessionId: `hosted-${suffix}` } };
+    store.attachSession({ operationId: `seed-${suffix}`, idempotencyKey: `seed-${suffix}`, targetId: extra.sessionId,
+      expectedRevision: 0, controlGeneration: 0, identity }, extra, { mode: 'interactive' }, 5);
+    store.putTurn({ ...nativeTurn, sessionId: extra.sessionId });
+    return extra;
+  }) : [];
   store.close();
   let handler: HostedObservationHandler | undefined;
   let acks: number[] = [];
@@ -410,21 +418,26 @@ async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send(
   const live: HostedLiveSnapshot = { session: nativeSession, turns: [nativeTurn], messages: [], interactions: [nativeInteraction],
     activeTurnId: nativeTurn.turnId, connectionGeneration: 5, controlGeneration: 9, toolProgress: [], hasResidual: false, residualUnknown: false };
   let mutateBeforeCommit: (() => void) | undefined;
+  let ackFailure: Error | undefined;
+  let dead = false;
   const base = new AgyAdapter(new AgyAcpTransport(), new AgyCatalog({ brainDir: dir }), ref.hostId, ref.serviceId);
-  const port: HostedContinuityPort = Object.assign(base, {
+  const port = Object.assign(base, {
     hostedContinuity: true,
-    probe: async () => ({ status: 'alive' as const, instanceId, releaseDir }),
+    probe: async (): ReturnType<NonNullable<HostedContinuityPort['probe']>> => ({
+      status: dead ? 'dead' : 'alive', instanceId, releaseDir, nativeActive: live.session?.control.input === 'available',
+    }),
     hostedInstanceId: () => attachedInstance,
     hasActiveNativeSession: () => !!attachedInstance && live.session?.control.input === 'available',
-    async attachHosted() {
+    async attachHosted(native: NativeSessionRef = ref) {
       attachCalls++;
       mutateBeforeCommit?.();
       attachedInstance = instanceId;
       return { mode: 'snapshot' as const, instanceId, releaseDir, barrierSeq: 6, connectionGeneration: 17,
-        controlGeneration: 18, replayedEvents: [], snapshot: { snapshotId: 'snapshot', barrierSeq: 6, ref: hostRef,
+        controlGeneration: 18, replayedEvents: [], snapshot: { snapshotId: 'snapshot', barrierSeq: 6, ref: [native.provider, native.hostId, native.serviceId, native.nativeSessionId] as const,
           events: [], state: { ...idleRunnerState, data: live } } };
     },
     async commitAck(_ref: typeof ref, seq: number) {
+      if (ackFailure) throw ackFailure;
       assert.equal(runtime.store.getHostedCursor(session.sessionId)?.lastSeq, seq);
       acks.push(seq);
     },
@@ -440,7 +453,7 @@ async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send(
     },
     setHostedObservationHandler(value: HostedObservationHandler | undefined) { handler = value; },
     async close(options?: { detachOnly?: boolean }) { closeOptions = options; },
-  });
+  } satisfies Partial<HostedContinuityPort>);
   const runtime = await createIntegratedRuntime(cfg, feishu, [port]);
   t.after(async () => {
     try { await runtime.close(); }
@@ -450,8 +463,10 @@ async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send(
     instanceId: 'original-host', seq, ref: hostRef, connectionGeneration: 17, lease: 'lease', observation,
   } satisfies HostEvent);
   return {
-    runtime, session, nativeInteraction, emit, inputReceipts, journalReceipts, live, port, offsets,
+    runtime, session, additional, nativeInteraction, emit, inputReceipts, journalReceipts, live, port, offsets,
     setInstance(value: string) { instanceId = value; },
+    setDead(value: boolean) { dead = value; },
+    failAck(error: Error) { ackFailure = error; },
     setBeforeCommit(callback: () => void) { mutateBeforeCommit = callback; },
     get acks() { return acks; }, get attaches() { return attachCalls; }, get detaches() { return detachCalls; },
     get closeOptions() { return closeOptions; },
@@ -891,24 +906,312 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.equal(core.isPendingHostedVerification(id), false);
   });
 
-  test('a verified replacement clears its stale offset when the snapshot needs no new translation', async t => {
+  function bindFixture(f: Awaited<ReturnType<typeof sessionFixture>>, session = f.session, target = destination) {
+    f.runtime.channel.importMigrationBinding(`bind:${target}`, { destination: target, sessionId: session.sessionId, bindingId: `scope:${target}`, owner: identity });
+    const db = new DatabaseSync(f.runtime.config.channelDb);
+    try { db.prepare("UPDATE channel_bindings SET access_mode='interactive' WHERE destination=?").run(target); }
+    finally { db.close(); }
+  }
+
+  function finishFixtureWork(f: Awaited<ReturnType<typeof sessionFixture>>) {
+    const { store } = f.runtime;
+    const id = f.session.sessionId;
+    store.putTurn({ ...store.listTurns(id)[0]!, status: 'completed' });
+    store.expireNativeInteraction(f.nativeInteraction.interactionId, 5, f.nativeInteraction.nativeRequestId, 'expired');
+    f.live.turns = [];
+    f.live.interactions = [];
+    f.live.activeTurnId = null;
+  }
+
+  test('startup leaves a dead idle host readable and attaches on the first user input', async t => {
+    const f = await sessionFixture(t, undefined, true);
+    const { store, core, channel } = f.runtime;
+    const id = f.session.sessionId;
+    finishFixtureWork(f);
+    bindFixture(f);
+    f.setDead(true);
+    let loaded = false;
+    f.setInstance('replacement-host');
+    f.live.connectionGeneration = 3;
+    f.live.controlGeneration = 2;
+    const passive = { ...f.live.session!, status: 'read_only' as const,
+      control: { ...f.live.session!.control, owner: null, input: 'unavailable' as const } };
+    f.live.session = passive;
+    t.mock.method(f.port, 'read', async () => ({ session: f.live.session!, connectionGeneration: 3, turns: [], interactions: [], messages: [] }));
+    const resume = t.mock.method(f.port, 'resume', async () => {
+      loaded = true;
+      f.live.session = { ...passive, status: 'idle', control: { ...passive.control, generation: 2, owner: ref.serviceId, input: 'available' } };
+      return { status: 'submitted', nativeReference: ref.nativeSessionId, connectionGeneration: 3 };
+    });
+    await f.runtime.restoreBindings();
+    assert.equal(f.attaches, 0);
+    assert.equal(resume.mock.callCount(), 0);
+    assert.equal((await core.getSnapshot(id)).value.session.status, 'read_only');
+    assert.equal(store.getSession(id).control.reason, 'session awaits on-demand attach after host restart');
+    assert.equal(store.getHostedCursor(id), null);
+    assert.equal(core.isPendingHostedVerification(id), false);
+    assert.equal(f.runtime.health().status, 'healthy');
+    const result = await channel.handle({ eventId: 'lazy-input', destination, identity }, { action: 'input', mode: 'new', text: 'continue' });
+    assert.ok(loaded);
+    assert.equal(resume.mock.callCount(), 1);
+    assert.equal((result as { action?: string }).action, 'submitInput');
+  });
+
+  test('startup attaches a live host and cold-loads a dead host with unfinished work', async t => {
+    const alive = await sessionFixture(t);
+    bindFixture(alive);
+    await alive.runtime.restoreBindings();
+    assert.equal(alive.attaches, 1);
+    assert.equal(alive.runtime.core.didHostedSessionSurvive(alive.session.sessionId), true);
+    const dead = await sessionFixture(t);
+    bindFixture(dead);
+    dead.setDead(true);
+    dead.live.turns = [];
+    dead.live.interactions = [];
+    dead.live.activeTurnId = null;
+    dead.live.session = { ...dead.live.session!, status: 'idle', control: { ...dead.live.session!.control, generation: 10 } };
+    dead.live.controlGeneration = 10;
+    t.mock.method(dead.port, 'resume', async () => ({ status: 'submitted', nativeReference: ref.nativeSessionId, connectionGeneration: 5 }));
+    t.mock.method(dead.port, 'read', async () => ({
+      session: dead.live.session!, connectionGeneration: 5 + (dead.offsets.at(-1)?.connection ?? 0),
+      turns: [], interactions: [], messages: [],
+    }));
+    await dead.runtime.restoreBindings();
+    assert.equal(dead.attaches, 2);
+    assert.equal(dead.runtime.store.listTurns(dead.session.sessionId)[0]?.status, 'failed');
+    assert.equal(dead.runtime.health().status, 'healthy');
+  });
+
+  test('an alive provider host that exited clears its cursor and offset without claiming restoration', async t => {
     const f = await sessionFixture(t);
     const { store, core } = f.runtime;
     const id = f.session.sessionId;
+    finishFixtureWork(f);
     const db = new DatabaseSync(f.runtime.config.coreDb);
     db.prepare('INSERT INTO hosted_generation_offsets VALUES(?,?,?)').run(id, 40, 30);
     db.close();
     f.setInstance('replacement-host');
     f.live.session = { ...f.live.session!, status: 'read_only',
-      control: { ...f.live.session!.control, generation: 12, owner: null, input: 'unavailable' } };
+      control: { ...f.live.session!.control, generation: 12, owner: null, input: 'unavailable', reason: 'provider host exited' } };
     f.live.connectionGeneration = 7;
     f.live.controlGeneration = 12;
-    f.live.interactions = [];
-    await core.restoreInteractive(id, identity, async () => true);
-    assert.equal(store.getHostedCursor(id)?.instanceId, 'replacement-host');
+    assert.equal(await core.restoreInteractiveWithOutcome(id, identity, async () => true), 'skipped');
+    assert.equal(f.detaches, 1);
+    assert.equal(store.getHostedCursor(id), null);
     assert.equal(store.getHostedGenerationOffset(id), null);
-    assert.deepEqual(f.offsets, [null]);
+    assert.equal(core.didHostedSessionSurvive(id), false);
+    assert.equal(core.isPendingHostedVerification(id), false);
+    assert.equal(store.recoveryQuarantined(id), false);
   });
+
+  test('AGY startup auth breaker defers unfinished loads and allows one probe per cooldown', async t => {
+    const f = await sessionFixture(t, undefined, false, true);
+    const { runtime } = f;
+    bindFixture(f);
+    f.additional.forEach((session, index) => bindFixture(f, session, `chat-${index + 2}`));
+    f.setDead(true);
+    const nativeSession = f.live.session!;
+    t.mock.method(f.port, 'read', async (native: NativeSessionRef) => ({
+      session: { ...nativeSession, native, sessionId: native.nativeSessionId }, connectionGeneration: 5,
+      turns: [], interactions: [], messages: [],
+    }));
+    const resume = t.mock.method(f.port, 'resume', async () => { throw contractError('unauthorized', 'Authentication required'); });
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    await runtime.restoreBindings();
+    assert.equal(resume.mock.callCount(), 1);
+    assert.equal(runtime.store.recoveryQuarantineCount(), 0);
+    assert.equal(runtime.health().status, 'degraded');
+    assert.equal((await runtime.restoreProviderAfterReconnect('agy')).failed.length, 3);
+    assert.equal(resume.mock.callCount(), 1);
+    // The first failed load can leave an otherwise live host without any provider snapshot.
+    f.setDead(false);
+    f.live.session = null;
+    now += 45_001;
+    assert.equal((await runtime.restoreProviderAfterReconnect('agy')).failed.length, 3);
+    assert.equal(resume.mock.callCount(), 2);
+  });
+
+  test('first takeover with an already linked replacement translates generations and fences a failed barrier', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const id = f.session.sessionId;
+    finishFixtureWork(f);
+    assert.equal(await core.restoreInteractiveWithOutcome(id, identity, async () => true), 'restored');
+    store.setConnectionGeneration(id, 5, 44);
+    const current = store.getSession(id);
+    store.updateSession({ ...current, status: 'read_only', revision: current.revision + 1,
+      control: { ...current.control, generation: 44, owner: null, input: 'unavailable' } }, current.revision, current.control.generation);
+    f.setInstance('linked-host');
+    await f.port.attachHosted();
+    f.live.session = { ...f.live.session!, status: 'idle', control: { ...f.live.session!.control, generation: 2 } };
+    f.live.controlGeneration = 2;
+    f.live.connectionGeneration = 3;
+    // A previous lease can still be open after a failed/read-only attach.
+    t.mock.method(f.port, 'hasActiveNativeSession', () => true);
+    t.mock.method(f.port, 'read', async () => ({ session: f.live.session!, connectionGeneration: 3, turns: [], interactions: [], messages: [] }));
+    const resume = t.mock.method(f.port, 'resume', async () => ({ status: 'submitted', nativeReference: ref.nativeSessionId, connectionGeneration: 3 }));
+    const request = (operationId: string) => ({
+      context: { operationId, idempotencyKey: operationId, targetId: id, expectedRevision: current.revision + 1, controlGeneration: 44, identity },
+      payload: { ...ref, mode: 'interactive' as const },
+    });
+    store.setHostedCursor(id, { instanceId: 'obsolete-host', lastSeq: 5, releaseDir });
+    assert.equal((await core.attachSession(request('linked-takeover'))).status, 'completed');
+    assert.equal(resume.mock.callCount(), 1);
+    assert.deepEqual(store.getHostedGenerationOffset(id), { connection: 42, control: 43 });
+    assert.equal(store.connectionGeneration(id), 45);
+    assert.equal(store.getSession(id).control.generation, 45);
+
+    store.quarantineRecovery(id, 'unknown release', 45);
+    f.failAck(new Error('barrier acknowledgment lost'));
+    await assert.rejects(core.attachSession(request('lost-barrier')), /barrier acknowledgment lost/);
+    assert.equal(store.hasOperation('lost-barrier'), false);
+    assert.equal(core.isPendingHostedVerification(id), true);
+    assert.equal(f.port.hostedInstanceId(), undefined);
+  });
+
+  test('upgrade input survives a transient submit failure and is registered once on sync retry', async t => {
+    const f = await sessionFixture(t, undefined, true);
+    const { store, core, channel } = f.runtime;
+    const id = f.session.sessionId;
+    finishFixtureWork(f);
+    f.live.session = { ...f.live.session!, status: 'idle' };
+    channel.importMigrationBinding('input-upgrade', { destination, sessionId: id, bindingId: 'readonly', owner: identity });
+    const submit = core.submitInput.bind(core);
+    const calls: string[] = [];
+    t.mock.method(core, 'submitInput', async (input: Parameters<UnifiedCore['submitInput']>[0]) => {
+      calls.push(input.context.operationId);
+      if (calls.length === 1) throw new Error('temporary submit failure');
+      return submit(input);
+    });
+    await assert.rejects(channel.handle({ eventId: 'upgrade-input', destination, identity }, { action: 'input', mode: 'new', text: 'keep this' }),
+      /temporary submit failure/);
+    const db = new DatabaseSync(f.runtime.config.channelDb);
+    try {
+      const pending = () => db.prepare('SELECT text FROM channel_upgrade_pending_inputs').get()?.text;
+      assert.equal(pending(), 'keep this');
+      assert.equal(store.hasOperation(calls[0]!), false);
+      await channel.advanceCompleted();
+      await channel.advanceCompleted();
+      assert.deepEqual(calls, [calls[0], calls[0]]);
+      assert.ok(calls[0]?.endsWith(':auto-input'));
+      assert.equal(store.getOperation(calls[0]!).action, 'submitInput');
+      assert.equal(pending(), undefined);
+    } finally { db.close(); }
+  });
+
+  test('host restart settles persisted turns and readonly topic ignores a fresh bridge turn', async t => {
+    const cards: ChannelCard[] = [];
+    const f = await sessionFixture(t, {
+      isTopicDestination: () => true, rootMessageId: () => 'root',
+      async send() { return 'card'; }, async update(_dest, _id, card) { cards.push(card); }, async sendFile() {},
+    });
+    const runner = new class extends AdapterSessionHostRunner {
+      protected inspect() { return {}; }
+    }(f.port, ref);
+    runner.start({
+      getState: () => ({ ...idleRunnerState, activeTurn: true, data: { ...f.live, turns: [
+        ...f.live.turns, { ...f.live.turns[0]!, turnId: 'queued', status: 'queued' },
+      ] } }),
+      setState() {}, emit: () => 1, bindNativeSession: () => hostRef, reconcileOperation() {},
+    });
+    const hosted = runner.getRunnerState().data as HostedLiveSnapshot;
+    assert.equal(hosted.activeTurnId, null);
+    assert.ok(hosted.turns.every(turn => turn.status === 'failed' && turn.endedAt));
+    const id = f.session.sessionId;
+    const current = f.runtime.store.getSession(id);
+    f.runtime.store.updateSession({ ...current, status: 'read_only', updatedAt: new Date().toISOString(), revision: current.revision + 1,
+      control: { ...current.control, generation: current.control.generation + 1, owner: null, input: 'unavailable' } }, current.revision, current.control.generation);
+    f.runtime.channel.importMigrationBinding('bridge-turn', { destination, sessionId: id, bindingId: 'bridge-turn', owner: identity });
+    await f.runtime.channel.handle({ eventId: 'bridge-turn-title', destination, identity }, { action: 'rename', title: 'Fresh title' });
+    assert.match(cards[0]?.text ?? '', /只读/);
+    assert.doesNotMatch(cards[0]?.text ?? '', /终端运行中|CLI 正在运行中/);
+  });
+
+  test('guarded hosted interrupt settles a deterministic rejection and preserves transport uncertainty', async t => {
+    const f = await sessionFixture(t);
+    const { store, core } = f.runtime;
+    const id = f.session.sessionId;
+    await core.restoreInteractive(id, identity, async () => true);
+    for (const [code, status] of [['stale_revision', 'failed'], ['temporarily_unavailable', 'unknown'], ['outcome_unknown', 'unknown']] as const) {
+      const current = store.getSession(id);
+      const turnId = `turn-${code}`;
+      store.putTurn({ ...store.listTurns(id)[0]!, turnId, status: 'running' });
+      t.mock.method(f.port, 'interrupt', async (_ref: NativeSessionRef, _turn: string, guard: DispatchGuard) => {
+        guard.assertCurrent();
+        throw contractError(code, 'turn is no longer running');
+      });
+      const operation = await core.interruptTurn({ context: { operationId: code, idempotencyKey: code, targetId: id,
+        expectedRevision: current.revision, controlGeneration: current.control.generation, identity }, payload: { turnId } });
+      const result = await core.dispatch(operation.operationId);
+      assert.equal(result.status, status);
+      assert.equal(result.error?.code, status === 'failed' ? code : 'outcome_unknown');
+      store.putTurn({ ...store.listTurns(id).find(turn => turn.turnId === turnId)!, status: 'completed' });
+    }
+  });
+
+  for (const shortTimeout of [false, true]) {
+    test(`ACP session/load ${shortTimeout ? 'closes a late worker before retry' : 'uses a 120s deadline and coalesces concurrent calls'}`, async t => {
+      const dir = mkdtempSync(join(tmpdir(), 'hr-agy-load-'));
+      const bin = join(dir, 'agy.mjs');
+      const log = join(dir, 'rpc.log');
+      writeFileSync(bin, `#!/usr/bin/env node
+        import { createInterface } from 'node:readline';
+        import { appendFileSync, createReadStream, writeSync } from 'node:fs';
+        let loadId;
+        const reply = (id, result) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+        createInterface({ input: createReadStream(undefined, { fd: 0, autoClose: false }), crlfDelay: Infinity }).on('line', line => {
+          const { id, method } = JSON.parse(line);
+          appendFileSync(${JSON.stringify(log)}, line + '\\n');
+          if (method === 'initialize') reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true } });
+          else if (method === 'session/new') reply(id, { sessionId: ${JSON.stringify(ref.nativeSessionId)} });
+          else if (method === 'session/load') loadId = id;
+          else if (method === 'fixture/release') {
+            reply(loadId, { sessionId: ${JSON.stringify(ref.nativeSessionId)} });
+            reply(id, {});
+          } else reply(id, {});
+        });`, { mode: 0o700 });
+      const transport = new AgyAcpTransport({ agyBin: bin });
+      const adapter = new AgyAdapter(transport, new AgyCatalog({ brainDir: dir }), ref.hostId, ref.serviceId,
+        undefined, { disableIdleSweep: true, externalHolderDetector: () => null, ...(shortTimeout ? { loadSessionTimeoutMs: 250 } : {}) });
+      t.after(async () => {
+        try { await adapter.close(); }
+        finally { rmSync(dir, { recursive: true, force: true }); }
+      });
+      await transport.connect();
+      await adapter.create(dir, null);
+      await adapter.control(ref, 'release', { expectedControlGeneration: 1, expectedConnectionGeneration: transport.connectionGeneration, assertCurrent() {} });
+      const request = transport.request.bind(transport);
+      const deadlines: Array<number | null | undefined> = [];
+      t.mock.method(transport, 'request', (method: string, params?: unknown, options?: number | AgyRequestOptions) => {
+        if (method === 'session/load') deadlines.push(typeof options === 'object' ? options.timeoutMs : options);
+        return request(method, params, options);
+      });
+      const rpcCount = (method: string) => lines<{ method: string }>(log).filter(row => row.method === method).length;
+      const first = adapter.resume(ref);
+      const second = adapter.resume(ref);
+      if (!shortTimeout) {
+        await until(() => rpcCount('session/load') === 1, 'the ACP child receiving session/load');
+        await transport.request('fixture/release');
+        assert.deepEqual(await Promise.all([first, second]), [await first, await first]);
+        assert.deepEqual(deadlines, [120_000]);
+      } else {
+        await Promise.all([first, second].map(load => assert.rejects(load, { code: 'outcome_unknown', message: /request timed out/ })));
+        assert.deepEqual(deadlines, [250]);
+        await assert.rejects(adapter.resume(ref), { code: 'outcome_unknown', message: /awaiting cleanup/ });
+        await transport.request('fixture/release');
+        await until(() => rpcCount('session/close') === 2, 'orphaned worker close');
+        // Flush the close acknowledgement before issuing another load.
+        await transport.request('fixture/checkpoint');
+        assert.equal(adapter.hasActiveNativeSession(ref), false);
+        const retry = adapter.resume(ref);
+        await until(() => rpcCount('session/load') === 2, 'retry after a confirmed close');
+        await transport.request('fixture/release');
+        await retry;
+      }
+      assert.equal(adapter.hasActiveNativeSession(ref), true);
+    });
+  }
 
   test('requestControl on a released session commits the new hosted barrier before returning', async t => {
     const f = await sessionFixture(t);

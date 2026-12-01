@@ -126,6 +126,8 @@ export interface AgyRequestOptions {
   isWaitingForUser?: () => boolean;
   /** Optional synchronous callback invoked when the request settles, before subsequent stdout lines are processed. */
   onSettled?: (outcome: { ok: true; result: unknown } | { ok: false; error: unknown }) => void;
+  /** Optional callback for the response to an already timed-out request on this connection. */
+  onLateResponse?: AgyRequestOptions['onSettled'];
 }
 
 export interface AgyStreamUsage {
@@ -262,6 +264,7 @@ export interface AgyStreamRunResult {
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_LOAD_SESSION_TIMEOUT_MS = 120_000;
 export const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 export const DEFAULT_CLIENT_CAPABILITIES: Record<string, unknown> = {
   elicitation: {

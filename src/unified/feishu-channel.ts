@@ -64,14 +64,11 @@ export interface FeishuPort {
   topicLinkForTask?(destination:string,taskId:string):Promise<string | null>;
 }
 function isExternallyWorking(snap: SessionSnapshot): boolean {
-  if (snap.session.status !== 'read_only') return false;
-  if (snap.turns?.some(t => t.status === 'running')) return true;
-  const latest = snap.messages.at(-1);
-  if (latest?.role === 'user' && snap.session.updatedAt) {
-    const ageMs = Date.now() - Date.parse(snap.session.updatedAt);
-    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 120_000) return true;
-  }
-  return false;
+  if (snap.session.status !== 'read_only' || !snap.session.updatedAt) return false;
+  const ageMs = Date.now() - Date.parse(snap.session.updatedAt);
+  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= 120_000) return false;
+  return snap.messages.at(-1)?.role === 'user' ||
+    !!snap.turns?.some(turn => turn.status === 'running' && /^(?:step|line)-\d+$/.test(turn.turnId));
 }
 
 class BindingManagementDenied extends Error {}

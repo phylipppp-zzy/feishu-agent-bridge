@@ -484,7 +484,12 @@ export class UnifiedStore {
     return Number(row?.value ?? 0);
   }
   /** Attach a native mapping and an idempotent bootstrap receipt in one transaction. */
-  attachSession(context: WriteContext, session: Session, payload: unknown, connectionGeneration: number | null = null, observed?: {messages:Message[];interactions:Interaction[];turns?:Turn[]}, recoverQuarantine = false, hostedOffset?: HostedGenerationOffset): Operation { return this.transaction(() => {
+  attachSession(context: WriteContext, session: Session, payload: unknown, connectionGeneration?: number | null,
+    observed?: {messages:Message[];interactions:Interaction[];turns?:Turn[]}, recoverQuarantine?: boolean, hostedOffset?: HostedGenerationOffset): Operation;
+  attachSession(context: WriteContext, session: Session, payload: unknown, connectionGeneration: number | null,
+    observed: {messages:Message[];interactions:Interaction[];turns?:Turn[]}, recoverQuarantine: boolean,
+    hostedOffset: HostedGenerationOffset | undefined, deferReceipt: boolean): Operation | null;
+  attachSession(context: WriteContext, session: Session, payload: unknown, connectionGeneration: number | null = null, observed?: {messages:Message[];interactions:Interaction[];turns?:Turn[]}, recoverQuarantine = false, hostedOffset?: HostedGenerationOffset, deferReceipt = false): Operation | null { return this.transaction(() => {
     const old = this.existing(context, 'attachSession', payload); if (old.operation) return old.operation;
     if (connectionGeneration !== null && (!Number.isSafeInteger(connectionGeneration) || connectionGeneration < 0)) return fail('invalid_request','invalid connection generation');
     const existing = this.findSession(session.native); const mapped = existing ?? session;
@@ -523,11 +528,12 @@ export class UnifiedStore {
       for (const native of observed.interactions) { const value={...native,sessionId:mapped.sessionId}; const prior=this.row('SELECT session_id FROM interactions WHERE id=?',value.interactionId); if(prior && prior.session_id !== mapped.sessionId) return fail('idempotency_conflict','interaction id belongs to another session'); if(!prior) { if(value.connectionGeneration !== this.connectionGeneration(mapped.sessionId)) { if(hostedOffset && native.status !== 'awaiting_answer') continue; return fail('interaction_expired'); } this.run('INSERT INTO interactions(id,session_id,value) VALUES(?,?,?)',value.interactionId,mapped.sessionId,JSON.stringify(value)); if(native.status === 'awaiting_answer') this.run('INSERT INTO native_interactions(id,value) VALUES(?,?)',value.interactionId,JSON.stringify(native)); this.eventFor(mapped.sessionId,value.interactionId,value.revision,'interaction.created',null,value); } }
     }
     if ((payload as {mode?:string}).mode === 'interactive') this.run('INSERT OR IGNORE INTO interactive_intent(session_id) VALUES(?)',mapped.sessionId);
+    if (recoverQuarantine) this.run('DELETE FROM recovery_quarantine WHERE session_id=?',mapped.sessionId);
+    if (hostedOffset) this.setHostedGenerationOffset(mapped.sessionId, hostedOffset);
+    if (deferReceipt) return null;
     const op: Operation = {operationId:context.operationId,idempotencyKey:context.idempotencyKey,targetId:context.targetId,action:'attachSession',payloadDigest:old.digest,status:'completed',revision:1,error:null,result:{kind:'session',sessionId:mapped.sessionId}};
     this.run('INSERT INTO operations(id,idem,digest,value) VALUES(?,?,?,?)',op.operationId,op.idempotencyKey,old.digest,JSON.stringify(op));
     this.run('INSERT INTO outbox(operation_id,kind,payload,context,connection_generation,state) VALUES(?,?,?,?,?,?)',op.operationId,'attachSession',JSON.stringify(payload),JSON.stringify(context),connectionGeneration ?? 0,'done');
-    if (recoverQuarantine) this.run('DELETE FROM recovery_quarantine WHERE session_id=?',mapped.sessionId);
-    if (hostedOffset) this.setHostedGenerationOffset(mapped.sessionId, hostedOffset);
     this.eventFor(mapped.sessionId,op.operationId,1,'operation.completed',op.operationId,op);return op;
   }); }
   /** Record a new attach receipt for an already-authorized unchanged session. */
@@ -831,6 +837,13 @@ export class UnifiedStore {
         OR (kind='submitInput' AND state='cancelled' AND operation_id=? AND json_extract(value,'$.error.message')=?)
       ) LIMIT 1`,sessionId,inputId,inputId,STOPPED_QUEUE);
   }
+  hasUnfinishedSessionWork(id: string): boolean {
+    return !!this.row(`SELECT 1 FROM turns WHERE session_id=? AND json_extract(value,'$.status') IN ('running','queued')
+      UNION ALL SELECT 1 FROM interactions WHERE session_id=? AND json_extract(value,'$.status') IN ('awaiting_answer','answer_pending_delivery')
+      UNION ALL SELECT 1 FROM outbox WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight','unknown')
+      UNION ALL SELECT 1 FROM steer_outbox_v1 WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight','unknown')
+      LIMIT 1`, id, id, id, id);
+  }
   hasPendingOutbox(id: string): boolean {
     return !!this.row("SELECT 1 FROM outbox WHERE operation_id=? AND state='pending' AND operation_id NOT IN (SELECT operation_id FROM first_prompt_suspensions) UNION ALL SELECT 1 FROM steer_outbox_v1 WHERE operation_id=? AND state='pending' LIMIT 1",id,id);
   }
@@ -915,7 +928,7 @@ export class UnifiedStore {
   }
   private markHistoryBaseline(message: Message): void {
     if (isAgyTranscriptMessage(message)) {
-      this.run('INSERT INTO history_baseline_messages(session_id,message_id) VALUES(?,?)', message.sessionId, message.messageId);
+      this.run('INSERT OR IGNORE INTO history_baseline_messages(session_id,message_id) VALUES(?,?)', message.sessionId, message.messageId);
     }
   }
   private messageMap(sessionId: string): Map<string,Message> {
