@@ -115,7 +115,7 @@ source = re.sub(r'^RELEASES_ROOT = .*$', lambda _: f'RELEASES_ROOT = Path({str(r
                 script.read_text(), count=1, flags=re.M)
 fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-sys.argv = [str(script), '--force']
+sys.argv = [str(script), '--force', '--core-db', str(root / 'absent.sqlite')]
 exec(compile(source, str(script), 'exec'))
 `, tempDir(t)]);
   assert.deepEqual(result, { status: 1, stdout: '', stderr: 'Another production deployment is already in progress.\n' });
@@ -277,7 +277,7 @@ with guard_temp('deploy-dirty-') as tmp:
     test_guard = fixture_guard(repo, guard)
     if test_guard != guard:
         src = re.sub(r'^DEV_GUARD = .*$', lambda _: f'DEV_GUARD = Path({str(test_guard)!r})', src, count=1, flags=re.M)
-    sys.argv = [str(script), '--force']
+    sys.argv = [str(script), '--force', '--core-db', str(rel_root / 'absent.sqlite')]
     try:
         exec(compile(src, str(script), 'exec'))
     finally:

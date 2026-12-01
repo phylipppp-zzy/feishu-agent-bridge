@@ -342,6 +342,7 @@ sys.exit(scope['main'](sys.argv[3:]))
     const generation = JSON.parse(readFileSync(join(release, 'generation.json'), 'utf8'));
     const sha = createHash('sha256').update(readFileSync(packageLock)).digest('hex').slice(0, 16);
     assert.equal(generation.sessionHostProtocolVersion, 1);
+    assert.deepEqual(generation.stage3Capabilities, []);
     assert.equal(generation.depsSha256, sha);
     assert.equal(generation.depsDir, join(root, 'deps', sha));
     assert.equal(readlinkSync(join(release, 'node_modules')), join(generation.depsDir, 'node_modules'));
@@ -414,6 +415,17 @@ scope['active_work_blocked'] = lambda _args: next(checks)
 sys.exit(scope['main'](['--skip-guard', '--seamless']))
 `, root, repo);
   assert.equal(lateAbort.status, 2, lateAbort.stderr);
+  assert.deepEqual(readdirSync(join(root, 'releases')).sort(), beforeAbort);
+  assert.equal(readFileSync(unit, 'utf8'), priorUnit);
+  assert.equal(readFileSync(config, 'utf8'), priorConfig);
+  const beforeSwap = await python('-c', loadDeploy + `
+scope['REPO'] = Path(sys.argv[2]); db = Path(sys.argv[1]) / 'swap-core.sqlite'
+def inject(_r, _u):
+    with sqlite3.connect(db) as c: c.executescript("CREATE TABLE hosted_retirements (state TEXT); INSERT INTO hosted_retirements VALUES ('draining');")
+scope['run_post_deploy_guard'] = inject
+sys.exit(scope['main'](['--force', '--core-db', str(db)]))
+`, root, repo);
+  assert.equal(beforeSwap.status, 2, beforeSwap.stderr);
   assert.deepEqual(readdirSync(join(root, 'releases')).sort(), beforeAbort);
   assert.equal(readFileSync(unit, 'utf8'), priorUnit);
   assert.equal(readFileSync(config, 'utf8'), priorConfig);
