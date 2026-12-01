@@ -1,6 +1,6 @@
 import type { HistoryReader } from './history-port.js';
 import { randomUUID } from 'node:crypto';
-import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, type HostedGenerationOffset } from './hosted-restore.js';
+import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, readHostedLocal, type HostedGenerationOffset } from './hosted-restore.js';
 import type { AttachOptions, InputScopeValidator, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
 import { contractError, type ContractError } from './errors.js';
@@ -380,11 +380,13 @@ export class UnifiedCore implements UnifiedService {
       const readonly = current.status === 'read_only' && current.control.input !== 'available';
       if (!allowInteractive && !readonly) return fail('busy','only read-only sessions can be refreshed');
       const quarantine = this.store.getRecoveryQuarantine(id);
-      // AGY snapshots merge disk history with live messages from the held subscription.
-      if (this.store.isDetached(id) || (quarantine && (!readonly || (current.native.provider === 'agy' && !quarantine.releaseConfirmed)))) return false;
+      if (this.store.isDetached(id) || (quarantine && !readonly)) return false;
       const generation = this.store.connectionGeneration(id);
-      const observed=supplied ?? await this.port(current).read(current.native); if (payloadDigest(observed.session.native)!==payloadDigest(current.native) || observed.session.project!==current.project) return fail('invalid_request','provider returned wrong native session or project');
-      if (observed.connectionGeneration !== undefined && (observed.connectionGeneration < generation || current.control.input === 'available' && observed.connectionGeneration !== generation)) return fail('control_conflict','stale connection generation');
+      const port = this.port(current);
+      const readLocal = readonly && quarantine && isHostedContinuity(port);
+      const observed = readLocal ? await readHostedLocal(port, current.native) : supplied ?? await port.read(current.native);
+      if (payloadDigest(observed.session.native)!==payloadDigest(current.native) || observed.session.project!==current.project) return fail('invalid_request','provider returned wrong native session or project');
+      if (!readLocal && observed.connectionGeneration !== undefined && (observed.connectionGeneration < generation || current.control.input === 'available' && observed.connectionGeneration !== generation)) return fail('control_conflict','stale connection generation');
       if ((observed.turns ?? []).some(t=>t.sessionId!==current!.native.nativeSessionId)) return fail('invalid_request','snapshot turn namespace mismatch');
       if (this.closed) return false;
       const committed = this.store.applyHistoryRefresh(current,generation,observed);

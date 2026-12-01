@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { HostedContinuityPort, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, type Interaction, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
 import { contractError } from './errors.js';
-import { HostedPlatformPort, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
+import { HostedPlatformPort, localHostedRead, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
 import { sameRef } from './session-host/protocol.js';
 import { SessionHostRegistry } from './session-host/registry.js';
 import { SessionHostJournal } from './session-host/journal.js';
@@ -32,11 +32,15 @@ function offsetObservation(observation: PlatformObservation, offset: HostedGener
   return { ...observation, connectionGeneration: observation.connectionGeneration + offset.connection };
 }
 
-/** Stage 2 closes all links owned by a port. Give each session its own lease owner. */
 export function isHostedContinuity(port: PlatformPort): port is HostedContinuityPort {
   return (port as HostedContinuityPort).hostedContinuity === true || port instanceof HostedPlatformPort;
 }
 
+export function readHostedLocal(port: HostedContinuityPort, ref: NativeSessionRef): Promise<SessionSnapshot> {
+  return localHostedRead.run(true, () => port.read(ref));
+}
+
+/** Stage 2 closes all links owned by a port. Give each session its own lease owner. */
 export function createHostedBridgePort(options: HostedPlatformPortOptions): HostedContinuityPort {
   const { local, clientId = randomUUID() } = options;
   const leases = new Map<string, HostedPlatformPort>();
@@ -118,6 +122,7 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
     setHostedDisconnectHandler(value) { onSessionDisconnected = value; },
     onObservation(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async read(ref) {
+      if (localHostedRead.getStore()) return local.read(ref);
       const port = leases.get(keyFor(ref));
       const snapshot = await (port ?? local).read(ref);
       const offset = port && offsets.get(keyFor(ref));

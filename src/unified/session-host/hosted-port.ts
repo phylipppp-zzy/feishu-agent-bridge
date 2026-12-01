@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type {
@@ -14,8 +15,12 @@ import {
 } from './protocol.js';
 import { SessionHostRegistry } from './registry.js';
 import {
-  idleRunnerState, type RunnerCommand, type RunnerContext, type RunnerState, type SessionHostRunner,
+  idleRunnerState, queryKinds, type RunnerCommand, type RunnerContext, type RunnerState, type SessionHostRunner,
 } from './server.js';
+
+// ScopedPort and EnrichedPort preserve the read call through the runtime's
+// authorization and project checks. Carry the local-only route across those wrappers.
+export const localHostedRead = new AsyncLocalStorage<true>();
 
 export type { HostCursor, HostEvent, HostSnapshot } from './client.js';
 
@@ -412,14 +417,7 @@ export class HostedPlatformPort implements PlatformPort {
     try {
       const result = await link.client.command(operationId, kind, args, attachment);
       if (result.state !== 'terminal') throw contractError('outcome_unknown');
-      const receipt = result.receipt;
-      if (receipt !== null && typeof receipt === 'object' && 'providerRejection' in receipt) {
-        const error = object(receipt.providerRejection);
-        if (!isContractCode(error.code)) throw new HostError('invalid_request', 'invalid provider rejection');
-        throw contractError(error.code, typeof error.message === 'string' ? error.message : undefined);
-      }
-      if (receipt === undefined) throw new HostError('invalid_request', 'missing provider command result');
-      return receipt as T;
+      return this.providerResult<T>(result.receipt);
     } catch (error) {
       if (error instanceof HostError && error.code === 'invalid_request') {
         // Stage 1 reports digest reuse as invalid_request. Confirm it with the durable receipt.
@@ -432,6 +430,27 @@ export class HostedPlatformPort implements PlatformPort {
       if (error instanceof HostError && error.code === 'temporarily_unavailable' && (kind === 'create' || guardedCommands.has(kind))) {
         throw contractError('outcome_unknown', 'host connection lost during command');
       }
+      if (error instanceof HostError && isContractCode(error.code)) throw contractError(error.code, error.message);
+      throw error;
+    }
+  }
+
+  private providerResult<T>(receipt: unknown): T {
+    if (receipt !== null && typeof receipt === 'object' && 'providerRejection' in receipt) {
+      const error = object(receipt.providerRejection);
+      if (!isContractCode(error.code)) throw new HostError('invalid_request', 'invalid provider rejection');
+      throw contractError(error.code, typeof error.message === 'string' ? error.message : undefined);
+    }
+    if (receipt === undefined) throw new HostError('invalid_request', 'missing provider result');
+    return receipt as T;
+  }
+
+  private async invokeQuery<T>(link: Link, kind: string, args: Fields = {}): Promise<T> {
+    if (!link.client.supportsQuery) return this.invoke<T>(link, randomUUID(), kind, args);
+    try {
+      return this.providerResult<T>(object(await link.client.query(kind, args)).result);
+    } catch (error) {
+      if (error instanceof HostError && error.code === 'fenced') throw contractError('control_conflict');
       if (error instanceof HostError && isContractCode(error.code)) throw contractError(error.code, error.message);
       throw error;
     }
@@ -466,8 +485,10 @@ export class HostedPlatformPort implements PlatformPort {
 
   list(cursor: string | null, limit: number) { return this.local.list(cursor, limit); }
   read(ref: NativeSessionRef) {
-    const link = this.connected(this.verifyRef(ref));
-    return link ? this.invoke<SessionSnapshot>(link, randomUUID(), 'read', {}) : this.local.read(ref);
+    const tuple = this.verifyRef(ref);
+    const link = localHostedRead.getStore() ? undefined : this.connected(tuple);
+    return link && (link.client.supportsQuery || link.nativeActive)
+      ? this.invokeQuery<SessionSnapshot>(link, 'read') : this.local.read(ref);
   }
   async resume(ref: NativeSessionRef) {
     const acknowledgement = await this.route(ref, 'resume');
@@ -505,24 +526,33 @@ export class HostedPlatformPort implements PlatformPort {
   archive(ref: NativeSessionRef, archived: boolean, guard: DispatchGuard) {
     return this.route(ref, 'archive', { archived }, guard);
   }
-  inspectTurnResidual(ref: NativeSessionRef, turnId: string) { return this.route(ref, 'inspectTurnResidual', { turnId }); }
+  async inspectTurnResidual(ref: NativeSessionRef, turnId: string) {
+    const link = this.readableLink(ref);
+    if (!link) throw contractError('temporarily_unavailable', 'hosted session is detached or awaiting commit');
+    return this.invokeQuery<Result<'inspectTurnResidual'>>(link, 'inspectTurnResidual', { turnId });
+  }
   private readableLink(ref: NativeSessionRef): Link | undefined {
     const link = this.connected(this.verifyRef(ref));
     return link?.waitingForCommit ? undefined : link;
   }
   listModels(ref: NativeSessionRef) {
-    return this.readableLink(ref) ? this.route(ref, 'listModels') : this.local.listModels(ref);
+    const link = this.readableLink(ref);
+    return link ? this.invokeQuery<Result<'listModels'>>(link, 'listModels') : this.local.listModels(ref);
   }
   getContextUsage(ref: NativeSessionRef) {
-    return this.readableLink(ref) ? this.route(ref, 'getContextUsage') : this.local.getContextUsage?.(ref) ?? Promise.resolve(null);
+    const link = this.readableLink(ref);
+    return link?.client.supportsQuery ? this.invokeQuery<Result<'getContextUsage'>>(link, 'getContextUsage')
+      : this.local.getContextUsage?.(ref) ?? Promise.resolve(null);
   }
   listArtifacts(ref: NativeSessionRef) {
-    return this.readableLink(ref) ? this.route(ref, 'listArtifacts') : this.local.listArtifacts(ref);
+    const link = this.readableLink(ref);
+    return link?.client.supportsQuery ? this.invokeQuery<Result<'listArtifacts'>>(link, 'listArtifacts')
+      : this.local.listArtifacts(ref);
   }
   async readArtifact(ref: NativeSessionRef, artifactId: string, contentVersion: string): Promise<Uint8Array> {
     const link = this.readableLink(ref);
-    if (!link) return this.local.readArtifact(ref, artifactId, contentVersion);
-    const data = await this.invoke<string>(link, randomUUID(), 'readArtifact', { artifactId, contentVersion });
+    if (!link?.client.supportsQuery) return this.local.readArtifact(ref, artifactId, contentVersion);
+    const data = await this.invokeQuery<string>(link, 'readArtifact', { artifactId, contentVersion });
     return Buffer.from(data, 'base64');
   }
   hasActiveNativeSession(ref: NativeSessionRef): boolean {
@@ -562,7 +592,7 @@ export interface NativeRunnerState {
 }
 
 const guardedCommands = new Set(['input', 'interrupt', 'respond', 'updateSettings', 'control', 'archive']);
-const readCommands = new Set(['resume', 'snapshot', 'read', 'inspectTurnResidual', 'listModels', 'getContextUsage', 'listArtifacts', 'readArtifact']);
+const readCommands = new Set(['resume', 'snapshot', ...queryKinds]);
 const isPending = (interaction: Interaction) =>
   interaction.status === 'awaiting_answer' || interaction.status === 'answer_pending_delivery';
 
@@ -570,6 +600,7 @@ const isPending = (interaction: Interaction) =>
 export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   private readonly steer: 'available' | 'unsupported';
   get capabilities() { return { steer: this.steer, attachments: true, continuity: this.continuity }; }
+  private readonly readingQuery = new AsyncLocalStorage<{ active: boolean }>();
   private continuity: ContinuitySummary = { activeTurnId: null, pendingInteractionCount: 0, nativeActive: false };
   protected ref: NativeSessionRef | null;
   private context?: RunnerContext;
@@ -622,7 +653,7 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   protected async connectProvider(): Promise<void> {}
 
   protected refreshState(): void {
-    if (!this.context) return;
+    if (!this.context || this.readingQuery.getStore()?.active) return;
     const state = this.getRunnerState();
     const encoded = json(state);
     if (encoded === this.lastState) return;
@@ -634,6 +665,9 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   }
 
   private observe(observation: PlatformObservation): void {
+    // AGY transcript reads can emit warnings and enrich messages synchronously.
+    // Query-produced data belongs in the reply. Independent live observations keep their normal path.
+    if (this.readingQuery.getStore()?.active) return;
     if (this.creating) {
       this.creating.push(observation);
       return;
@@ -764,12 +798,15 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   }
 
   async execute(command: RunnerCommand, context: RunnerContext): Promise<unknown> {
+    const query = command.readOnlyQuery ? { active: true } : undefined;
     try {
-      const result = await this.dispatch(command, context);
-      this.refreshState();
+      const result = await (query
+        ? this.readingQuery.run(query, () => this.dispatch(command, context))
+        : this.dispatch(command, context));
+      if (!query) this.refreshState();
       return result;
     } catch (error) {
-      this.refreshState();
+      if (!query) this.refreshState();
       // A deterministic provider rejection is a durable receipt. An ambiguous write
       // must reach Stage 1 so its journal preserves an unknown outcome.
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
@@ -778,6 +815,8 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
         return { providerRejection: { code, ...(typeof detail.message === 'string' ? { message: detail.message.slice(0, 4096) } : {}) } };
       }
       throw error;
+    } finally {
+      if (query) query.active = false;
     }
   }
 
@@ -873,13 +912,13 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
         if (adapter.inspectTurnResidual) return adapter.inspectTurnResidual(ref, args.turnId as string);
         break;
       case 'listModels':
-        await this.connectProvider();
+        if (!command.readOnlyQuery || adapter.provider !== 'agy') await this.connectProvider();
         return adapter.listModels(ref);
       case 'getContextUsage': return await adapter.getContextUsage?.(ref) ?? null;
       case 'listArtifacts': return adapter.listArtifacts(ref);
       case 'readArtifact': return Buffer.from(await adapter.readArtifact(ref, args.artifactId as string, args.contentVersion as string)).toString('base64');
       case 'read':
-        await this.connectProvider();
+        if (!command.readOnlyQuery || adapter.provider !== 'agy') await this.connectProvider();
         return adapter.read(ref);
     }
     throw contractError('unsupported');

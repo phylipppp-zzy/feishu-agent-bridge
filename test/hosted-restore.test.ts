@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { parseFeishuText } from '../src/unified/feishu-codec.js';
 import type { ChannelAction, FeishuPort } from '../src/unified/feishu-channel.js';
 import { FeishuSdkPort, handleSdkCardCallback } from '../src/unified/feishu-sdk-port.js';
 import { AgyAcpTransport } from '../src/unified/agy-transport.js';
@@ -17,7 +18,7 @@ import { ClaudeAdapter } from '../src/unified/claude-adapter.js';
 import { CodexAdapter } from '../src/unified/codex-adapter.js';
 import { CodexTransport } from '../src/unified/codex-transport.js';
 import { AgyCatalog } from '../src/unified/agy-catalog.js';
-import { createHostedBridgePort } from '../src/unified/hosted-restore.js';
+import { createHostedBridgePort, readHostedLocal } from '../src/unified/hosted-restore.js';
 import { createIntegratedRuntime, createLiveRuntime, liveRuntimeLifecycle, UnifiedRuntime, validateRuntimeConfig, type RuntimeConfig } from '../src/unified/runtime.js';
 import { isStampedProcessAlive, processStamp, SessionHostLauncher } from '../src/unified/session-host/launcher.js';
 import { SessionHostClient, type ClientOptions } from '../src/unified/session-host/client.js';
@@ -29,8 +30,8 @@ import { contractError } from '../src/unified/errors.js';
 import { AgyQuotaClient } from '../src/unified/agy-quota.js';
 import type { ChannelCard } from '../src/unified/feishu-cards.js';
 import type { HostedContinuityPort, PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
-import { answerDigest, type Interaction, type Provider, type Session, type Turn } from '../src/unified/contracts.js';
-import type { HostedLiveSnapshot, HostedObservationHandler, HostEvent } from '../src/unified/session-host/hosted-port.js';
+import { answerDigest, type Interaction, type Message, type Provider, type Session, type Turn } from '../src/unified/contracts.js';
+import { HostedPlatformPort, localHostedRead, type HostedLiveSnapshot, type HostedObservationHandler, type HostEvent } from '../src/unified/session-host/hosted-port.js';
 import { HostError, type Fields } from '../src/unified/session-host/protocol.js';
 import { idleRunnerState } from '../src/unified/session-host/server.js';
 
@@ -373,10 +374,10 @@ async function startBridge(t: TestContext, dir: string) {
 
 type Delivery = { kind: 'send' | 'update'; messageId: string; card: ChannelCard; deliveryId: string };
 
-async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send() { return 'card'; }, async update() {}, async sendFile() {} }) {
+async function sessionFixture(t: TestContext, feishu: FeishuPort = { async send() { return 'card'; }, async update() {}, async sendFile() {} }, autoTakeControlOnInput = false) {
   const dir = mkdtempSync(join(tmpdir(), 'hr-projection-'));
   mkdirSync(join(dir, 'catalog'));
-  const cfg = config(dir);
+  const cfg = { ...config(dir), autoTakeControlOnInput };
   const available = { status: 'available' } as const;
   const nativeSession: Session = { native: ref, project: dir, title: 'Fixture', status: 'waiting_approval', revision: 8,
     sessionId: ref.nativeSessionId,
@@ -571,6 +572,209 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
   e2e('kill', 'claude');
   e2e('graceful', 'codex');
   e2e('kill', 'codex');
+
+  test('legacy topic commands return bridge guidance without taking control or submitting input', async t => {
+    const cards: ChannelCard[] = [];
+    const f = await sessionFixture(t, {
+      async send(_destination, card) { cards.push(card); return String(cards.length); },
+      async update() {}, async sendFile() {},
+    }, true);
+    const { runtime, session, port } = f;
+    runtime.channel.importMigrationBinding('bind-notices', { destination, sessionId: session.sessionId, bindingId: 'bind', owner: identity });
+    const calls = [t.mock.method(runtime.core, 'attachSession'), t.mock.method(runtime.core, 'submitInput'),
+      t.mock.method(port, 'resume'), t.mock.method(port, 'input')];
+    const db = new DatabaseSync(runtime.config.channelDb);
+    try {
+      for (const mode of ['read_only', 'interactive']) {
+        db.prepare('UPDATE channel_bindings SET access_mode=? WHERE destination=?').run(mode, destination);
+        for (const command of ['/pause', '/resume-sync']) {
+          for (const args of ['', ' ignored args']) {
+            const text = command + args;
+            const action = parseFeishuText(text, { passthroughUnknownSlash: true });
+            assert.deepEqual(action, { action: 'bridge_command_notice', command });
+            assert.deepEqual(await runtime.channel.handle({ eventId: mode + text, destination, identity }, action), { status: 'guidance' });
+            const card = cards.at(-1)!;
+            assert.equal(card.title, command);
+            assert.match(card.text, command === '/pause' ? /\/stop.*暂停通知/ : /自动同步.*恢复通知/);
+            assert.ok(card.actions.some(button => button.label === '会话控制' && button.value.action === 'panel'));
+          }
+        }
+      }
+      for (const call of calls) assert.equal(call.mock.callCount(), 0);
+      assert.equal(f.attaches, 0);
+      for (const command of ['/compact', '/goal', '/skill-foo']) {
+        assert.deepEqual(parseFeishuText(command, { passthroughUnknownSlash: true }),
+          { action: 'input', text: command, mode: 'new' });
+      }
+    } finally { db.close(); }
+  });
+
+  test('AGY attach and hosted restore deduplicate and keep transcript backfill out of all proactive delivery paths', async t => {
+    const deliveries: Delivery[] = [];
+    const f = await sessionFixture(t, {
+      async send(_destination, card, deliveryId) {
+        const messageId = String(deliveries.length + 1);
+        deliveries.push({ kind: 'send', card, deliveryId, messageId });
+        return messageId;
+      },
+      async update(_destination, messageId, card, deliveryId) { deliveries.push({ kind: 'update', card, deliveryId, messageId }); },
+      async sendFile() {},
+    });
+    const { runtime, session, live } = f;
+    const { store, core, channel } = runtime;
+    const id = session.sessionId;
+    const turn = (turnId: string): Turn => ({
+      ...live.turns[0]!, turnId, status: 'completed', endedAt: new Date().toISOString(),
+    });
+    const message = (turnId: string, role: 'user' | 'assistant', text: string, sequence: number): Message => ({
+      turnId, role, sessionId: ref.nativeSessionId, messageId: turnId + ':' + role, revision: 1, sequence,
+      source: 'agy', final: true, blocks: [{ type: 'text', text }],
+    });
+    channel.importMigrationBinding('bind-backfill', { destination, sessionId: id, bindingId: 'bind', owner: identity });
+    const channelDb = new DatabaseSync(runtime.config.channelDb);
+    t.after(() => channelDb.close());
+    channelDb.prepare("UPDATE channel_bindings SET access_mode='interactive' WHERE destination=?").run(destination);
+    await channel.sync(destination);
+    const persistedTurn = '69c07372-d9cb-4a3a-a968-934b1bc2028f';
+    store.putMessage({ ...message(persistedTurn, 'user', 'duplicate prompt', 1), sessionId: id }, null);
+    store.putMessage({ ...message(persistedTurn, 'assistant', 'duplicate reply', 2), sessionId: id }, null);
+    await channel.sync(destination);
+    assert.equal(deliveries.filter(item => item.kind === 'send' && item.card.text.includes('duplicate reply')).length, 1);
+    deliveries.length = 0;
+    const imported = message('line-1', 'assistant', 'attach history', 3);
+    store.attachSession({ operationId: 'backfill-attach', idempotencyKey: 'backfill-attach', targetId: id,
+      expectedRevision: store.getSession(id).revision, controlGeneration: 9, identity },
+    { ...session, control: { ...session.control, generation: 10 } }, { mode: 'interactive' }, 5,
+    { messages: [imported], turns: [turn(imported.turnId)], interactions: [] });
+    const restoredPrompt = message('step-8', 'user', 'old unrelated prompt', 6);
+    const restored = message('step-9', 'assistant', 'restore history', 7);
+    live.messages = [message('step-2', 'user', 'duplicate prompt', 4),
+      message('step-3', 'assistant', 'duplicate reply enriched', 5), restoredPrompt, restored,
+      message(persistedTurn, 'user', 'duplicate prompt', 1), message(persistedTurn, 'assistant', 'duplicate reply', 2)];
+    live.turns.push(...live.messages.filter(row => row.turnId !== persistedTurn).map(row => turn(row.turnId)));
+    assert.equal(await core.restoreInteractiveWithOutcome(id, identity, async () => true), 'restored');
+    assert.deepEqual((await core.readHistory(id, { limit: 20 })).items.map(row => row.messageId).sort(),
+      [persistedTurn + ':user', persistedTurn + ':assistant', imported.messageId, restoredPrompt.messageId, restored.messageId].sort());
+    assert.deepEqual(store.findMessage(id, persistedTurn + ':assistant')?.blocks,
+      [{ type: 'text', text: 'duplicate reply enriched' }]);
+
+    await channel.sync(destination);
+    assert.equal(deliveries.filter(item => /attach history|restore history/.test(item.card.text)).length, 0);
+    assert.equal(deliveries.filter(item => item.kind === 'send' && item.card.text.includes('duplicate reply')).length, 0);
+    // Skip message events while leaving a later event available to enter the unseen scan.
+    channelDb.prepare('UPDATE channel_cursors SET cursor=? WHERE destination=?').run((await core.getSnapshot(id)).cursor, destination);
+    const forgetBackfill = () => channelDb.prepare('DELETE FROM channel_known_messages WHERE message_id IN (?, ?, ?)')
+      .run(imported.messageId, restoredPrompt.messageId, restored.messageId);
+    forgetBackfill();
+    const real = message('f4310787-146e-447e-b5a7-25f03102d0c9', 'assistant', 'live reply after restore', 8);
+    await f.emit(7, { type: 'message', ref, connectionGeneration: 5, message: real });
+    await f.emit(8, { type: 'turn', ref, connectionGeneration: 5, turn: turn(real.turnId) });
+    await channel.sync(destination);
+    assert.equal(deliveries.filter(item => item.kind === 'send' && item.card.text.includes('live reply after restore')).length, 1);
+    store.compactEvents(id, (await core.getSnapshot(id)).cursor);
+    forgetBackfill();
+    channelDb.prepare('UPDATE channel_cursors SET cursor=? WHERE destination=?').run(store.initialCursor(id), destination);
+    await channel.sync(destination);
+    assert.equal(deliveries.filter(item => item.kind === 'send' && item.card.text.includes('live reply after restore')).length, 1);
+    assert.equal(deliveries.filter(item => /attach history|restore history/.test(item.card.text)).length, 0);
+    const reopened = new UnifiedStore(runtime.config.coreDb);
+    try { assert.deepEqual(reopened.snapshot(id).value.historyBaselineMessageIds?.sort(), [imported.messageId, restoredPrompt.messageId, restored.messageId].sort()); }
+    finally { reopened.close(); }
+    const coreDb = new DatabaseSync(runtime.config.coreDb);
+    try {
+      assert.equal(coreDb.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+      assert.deepEqual(coreDb.prepare('PRAGMA foreign_key_check').all(), []);
+    } finally { coreDb.close(); }
+
+    channelDb.prepare("UPDATE channel_bindings SET access_mode='read_only' WHERE destination=?").run(destination);
+    assert.equal(await channel.replayReadonlyHistoryOnce(id), true);
+    assert.equal(deliveries.filter(item => item.kind === 'send' && item.card.text.includes('attach history')).length, 1);
+    assert.equal(deliveries.filter(item => item.kind === 'send' && item.card.text.includes('restore history')).length, 1);
+
+  });
+
+  test('hosted read methods negotiate queries and keep legacy disk reads off the host', async t => {
+    const f = await sessionFixture(t);
+    const { port: local, runtime } = f;
+    const stateDir = runtime.config.claudeStateDir;
+    const port = new HostedPlatformPort({ local, stateDir, releaseDir, hostId: ref.hostId, serviceId: ref.serviceId, bridgeEpoch: 1 });
+    const snapshot = { session: f.live.session!, messages: [], turns: [], interactions: [] };
+    const read = t.mock.method(local, 'read', async () => snapshot);
+    const usage = t.mock.method(local as AgyAdapter, 'getContextUsage', async () => null);
+    const artifacts = t.mock.method(local, 'listArtifacts', async () => []);
+    const artifact = t.mock.method(local, 'readArtifact', async () => Buffer.from('local'));
+    const query = t.mock.fn(async (kind: string) => ({ result: kind === 'readArtifact' ? Buffer.from('host').toString('base64') : kind }));
+    const command = t.mock.fn(async (_id: string, kind: string) => ({ state: 'terminal', receipt: kind }));
+    const client = { supportsQuery: true, query, command };
+    const link = { nativeActive: false, waitingForCommit: false, client };
+    t.mock.method(port as unknown as { connected: () => typeof link }, 'connected', () => link);
+    const kinds = ['getContextUsage', 'read', 'listModels', 'listArtifacts', 'readArtifact', 'inspectTurnResidual'];
+    assert.equal(await port.getContextUsage(ref), 'getContextUsage');
+    assert.equal(await port.read(ref), 'read');
+    assert.equal(await port.listModels(ref), 'listModels');
+    assert.equal(await port.listArtifacts(ref), 'listArtifacts');
+    assert.equal(Buffer.from(await port.readArtifact(ref, 'id', 'version')).toString(), 'host');
+    assert.equal(await port.inspectTurnResidual(ref, 'turn'), 'inspectTurnResidual');
+    assert.deepEqual(query.mock.calls.map(call => call.arguments[0]), kinds);
+    assert.equal(command.mock.callCount(), 0);
+    for (const call of [read, usage, artifacts, artifact]) assert.equal(call.mock.callCount(), 0);
+
+    client.supportsQuery = false;
+    assert.equal(await port.getContextUsage(ref), null);
+    assert.equal(await port.read(ref), snapshot);
+    assert.deepEqual(await port.listArtifacts(ref), []);
+    assert.equal(Buffer.from(await port.readArtifact(ref, 'id', 'version')).toString(), 'local');
+    assert.equal(command.mock.callCount(), 0);
+    for (const call of [read, usage, artifacts, artifact]) assert.equal(call.mock.callCount(), 1);
+    assert.equal(await port.listModels(ref), 'listModels');
+    assert.equal(await port.inspectTurnResidual(ref, 'turn'), 'inspectTurnResidual');
+    link.nativeActive = true;
+    assert.equal(await port.read(ref), 'read');
+    assert.deepEqual(command.mock.calls.map(call => call.arguments[1]), ['listModels', 'inspectTurnResidual', 'read']);
+    client.supportsQuery = true;
+    assert.equal(await readHostedLocal(port, ref), snapshot);
+    assert.equal(query.mock.callCount(), kinds.length);
+  });
+
+  test('quarantined AGY history refresh and hydrate use the local transcript while input remains fenced', async t => {
+    const cards: ChannelCard[] = [];
+    const f = await sessionFixture(t, {
+      async send(_destination, card) { cards.push(card); return String(cards.length); },
+      async update() {}, async sendFile() {},
+    });
+    const { store, core, channel } = f.runtime;
+    const id = f.session.sessionId;
+    const readonly: Session = { ...f.session, status: 'read_only',
+      control: { ...f.session.control, owner: null, input: 'unavailable', generation: 10 } };
+    store.registerOperation({ operationId: 'release', idempotencyKey: 'release', targetId: id,
+      expectedRevision: f.session.revision, controlGeneration: f.session.control.generation, identity },
+    'releaseControl', { owner: null, strategy: 'wait' });
+    assert.equal(store.claimOutbox('release'), true);
+    store.completeControl('release', readonly);
+    store.quarantineRecovery(id, 'unknown release', 12);
+    channel.importMigrationBinding('bind-quarantine', { destination, sessionId: id, bindingId: 'bind', owner: identity });
+    await channel.sync(destination);
+    const readLocal = t.mock.fn(async () => ({
+      session: { ...readonly, sessionId: ref.nativeSessionId }, turns: [], interactions: [], connectionGeneration: 1,
+      messages: [{ messageId: 'quarantine-history', sessionId: ref.nativeSessionId, turnId: 'step-2',
+        role: 'assistant' as const, source: 'agy', final: true, sequence: 1, revision: 1, blocks: [{ type: 'text' as const, text: 'new CLI reply during quarantine' }] }],
+    }));
+    t.mock.method(f.port, 'read', async () => {
+      if (!localHostedRead.getStore()) throw new Error('quarantined host read');
+      return readLocal();
+    });
+    assert.deepEqual(store.getRecoveryQuarantine(id), { generation: 12, releaseConfirmed: false });
+    assert.equal(await core.refreshReadOnlySession(id), true);
+    assert.equal(await core.hydrateSessionHistory(id), true);
+    assert.equal(readLocal.mock.callCount(), 2);
+    await channel.sync(destination);
+    assert.equal(cards.filter(card => card.text.includes('new CLI reply during quarantine')).length, 1);
+    assert.deepEqual((await core.readHistory(id, { limit: 10 })).items.map(row => row.messageId), ['quarantine-history']);
+    const current = store.getSession(id);
+    await assert.rejects(core.submitInput({ context: { operationId: 'blocked', idempotencyKey: 'blocked', targetId: id,
+      expectedRevision: current.revision, controlGeneration: current.control.generation, identity },
+    mode: 'new', blocks: [{ type: 'text', text: 'blocked' }] }), /quarantine|continuity verification/);
+  });
 
   test('integrated scope wrapper keeps the hosted barrier, native approval and detach semantics', async t => {
     const f = await sessionFixture(t);
