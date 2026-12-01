@@ -3,6 +3,13 @@ import type { Session } from './contracts.js';
 import type { UnifiedRuntime } from './runtime.js';
 import type { RuntimeInteractive } from './runtime-interactive.js';
 
+async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  const pending = items.values();
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    for (const item of pending) await worker(item);
+  }));
+}
+
 export async function runBackgroundWork(
   runtime: UnifiedRuntime,
   interactive: RuntimeInteractive,
@@ -27,6 +34,7 @@ export async function runBackgroundWork(
   await isolate(() => runtime.channel.advanceCompleted(op => interactive.notifyOperation(op.operationId), activeOperation));
   await isolate(refresh);
   const bindings = new Map(runtime.channel.bindingsForRestore().map(binding => [binding.destination, binding]));
+  const eligibleDestinations: string[] = [];
   for (const destination of runtime.channel.boundDestinations()) {
     const binding = bindings.get(destination);
     let session: Session | undefined;
@@ -35,11 +43,18 @@ export async function runBackgroundWork(
     }
     if (session && session.status === 'read_only' && session.control.input !== 'available' && !existsSync(session.project)) continue;
     if (requireReadonlyHydration && binding?.accessMode === 'read_only' && !runtime.channel.readonlyHydrated(destination, binding.sessionId)) continue;
+    eligibleDestinations.push(destination);
+  }
+  await runBounded(eligibleDestinations, 4, async destination => {
+    // A foreground sync can start while this destination is waiting for a worker.
+    if (!settleIntake && interactive.isSyncingChannel(destination)) return;
     await isolate(() => interactive.syncChannel(destination));
-  }
-  for (const binding of runtime.taskChannel?.listActiveBindings() ?? []) {
+  });
+  const eligibleTasks = runtime.taskChannel?.listActiveBindings() ?? [];
+  await runBounded(eligibleTasks, 4, async binding => {
+    if (!settleIntake && interactive.isSyncingTask(binding.taskId)) return;
     await isolate(() => interactive.syncTask(binding.taskId));
-  }
+  });
   await isolate(async () => { runtime.compactEventHistory(); });
   runtime.syncUnknownDeliveryAlerts();
   if (runtime.usageHub?.shouldFlushScheduled()) {

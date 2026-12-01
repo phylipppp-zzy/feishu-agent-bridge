@@ -172,6 +172,14 @@ export class RuntimeInteractive {
     });
   }
 
+  isSyncingChannel(destination: string): boolean {
+    return this.syncs.has(`channel:${destination}`);
+  }
+
+  isSyncingTask(taskId: string): boolean {
+    return this.syncs.has(`task:${taskId}`);
+  }
+
   syncChannel(destination: string): Promise<void> {
     return this.sync(`channel:${destination}`, async () => {
       try {
