@@ -405,10 +405,10 @@ export class UnifiedStore {
     // Validate before the new generation expires pending interactions.
     for (const value of snapshot.interactions) {
       const old = this.findInteraction(value.interactionId);
+      const incomingActive = value.status === 'awaiting_answer' || value.status === 'answer_pending_delivery';
       if (old && (old.sessionId !== sessionId || old.turnId !== value.turnId ||
           old.nativeRequestId !== value.nativeRequestId || old.toolInputDigest !== value.toolInputDigest ||
-          ((old.status === 'awaiting_answer' || old.status === 'answer_pending_delivery') &&
-            old.connectionGeneration !== value.connectionGeneration))) {
+          (incomingActive && old.connectionGeneration !== value.connectionGeneration))) {
         return fail('invalid_request', 'hosted request identity changed');
       }
     }
