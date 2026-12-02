@@ -182,7 +182,7 @@ export class SessionHostServer {
           throw new HostError('invalid_request', 'only unknown operations can be reconciled');
         }
         const late = options.journal.getLateOperation(operationId);
-        if (late?.kind === 'input') options.journal.reconcileLateOperation({
+        if (late?.kind === 'input' || late?.kind === 'interrupt') options.journal.reconcileLateOperation({
           ...late, state: 'reconciled', v1Receipt: receipt, evidence: receipt,
         });
         else options.journal.markOperationTerminal(operationId, receipt);
@@ -623,12 +623,18 @@ export class SessionHostServer {
     const digest = hex(p.digest, 'digest');
     if (commandDigest(kind, p.args, attachment) !== digest) throw new HostError('invalid_request', 'command digest mismatch');
     const journal = this.options.journal;
-    const late = kind === 'input' && lease.capabilities.late_result ? {
+    const late = (kind === 'input' || kind === 'interrupt') && lease.capabilities.late_result ? {
       operationId, kind, businessDigest: businessCommandDigest(kind, p.args, attachment), wireDigest: digest,
       instanceId: this.options.instanceId, targetTurnId: optionalString(object(p.args).turnId, 'turnId'),
       subscriptionId: optionalString(p.subscriptionId, 'subscriptionId'),
       rpcDeadlineMs: counter(p.rpcDeadlineMs, 'rpcDeadlineMs', 1),
     } : undefined;
+    const subscriptionId = lease.capabilities.subscription_epoch
+      ? (this.state.data as { subscriptionId?: string } | null)?.subscriptionId : undefined;
+    if (late && kind === 'interrupt' && attachment !== null) throw new HostError('invalid_request', 'interrupt has no attachment');
+    if (late && kind === 'interrupt' && late.subscriptionId !== (subscriptionId ?? null)) {
+      throw new HostError('fenced', 'interrupt subscription changed');
+    }
     const previous = journal.getOperation(operationId);
     const recorded = late && journal.getLateOperation(operationId);
     if (recorded) {
@@ -646,8 +652,6 @@ export class SessionHostServer {
     const command = { operationId, kind, args: p.args, attachment };
     this.options.runner.validateCommand?.(command);
     if (late) {
-      const subscriptionId = lease.capabilities.subscription_epoch
-        ? (this.state.data as { subscriptionId?: string } | null)?.subscriptionId : undefined;
       if (late.subscriptionId !== (subscriptionId ?? null)) throw new HostError('fenced', 'input subscription changed');
       journal.prepareLateOperation(late);
       journal.markLateOperationSubmitted(operationId);
