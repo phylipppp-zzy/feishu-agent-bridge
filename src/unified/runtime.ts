@@ -29,7 +29,7 @@ import { AgyQuotaClient, type AgyQuotaSnapshot } from './agy-quota.js';
 import { AgyAcpTransport } from './agy-transport.js';
 import { agyFileFingerprint } from './agy/catalog-summaries.js';
 import { resolveAgySummariesDbPaths } from './agy/catalog-types.js';
-import { defaultAgyConversationsDir } from './agy/process-guard.js';
+import { defaultAgyConversationsDir, readAgyNativeStepActivity, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
 import { AgyCliWaitingDetector } from './agy/cli-waiting-detector.js';
 import { readDelegatedSessionActivity } from './agy/delegated-status.js';
 import { readReadonlyAgyLiveTurn } from './agy/readonly-live-turn.js';
@@ -270,10 +270,21 @@ export class UnifiedRuntime {
         this.restartPending=this.store.pendingOutbox();
         const allowedProjectRoots = options.allowedProjectRoots ?? config.allowedProjectRoots ?? [];
         const agyConfig = config.agy;
+        const agyConversationsDir = agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir);
+        let agyHoldersCache: { at: number; map: Map<string, AgySessionHolder[]> } | null = null;
+        const readAgySessionHolder = (session: Session): AgySessionHolder | null => {
+          if (session.native.provider !== 'agy') return null;
+          const now = Date.now();
+          if (!agyHoldersCache || now - agyHoldersCache.at > 1500) {
+            agyHoldersCache = { at: now, map: scanAgySessionHolders(agyConversationsDir) };
+          }
+          const holders = agyHoldersCache.map.get(session.native.nativeSessionId) ?? [];
+          return holders.find(h => h.kind === 'external_cli') ?? holders[0] ?? null;
+        };
         if (options.runtimeObservationShadow !== false) {
           const shadow = this.runtimeObservationShadow = new RuntimeObservationShadow({
             logPath: join(dirname(resolve(config.coreDb)), 'runtime-observation-shadow.jsonl'),
-            conversationsDir: agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir),
+            conversationsDir: agyConversationsDir,
             ...options.runtimeObservationShadow,
           });
           this.core.onHostedRuntimeEvent = event => shadow.record(event);
@@ -283,6 +294,8 @@ export class UnifiedRuntime {
           allowedProjectRoots, enabledProviders: providers.map(port => port.provider),
           ...(config.autoTakeControlOnInput ? { autoTakeControlOnInput: true } : {}),
           canReconcileReleasedReadonly: session => this.canReconcileReleasedReadonly(session),
+          readAgySessionHolder,
+          reconcileStaleRunningBeforeInput: session => this.reconcileStaleRunningBeforeInput(session),
           onInteractionChanged: (sessionId, interactionId) => this.interactive.notifyInteraction(sessionId, interactionId),
           onProgressWake: destination => { if (!this.closing && !this.closed) this.interactive.notifyChannelProgress(destination); },
           readAgyStatus: () => collectAgyStatusSnapshot({
@@ -1067,6 +1080,22 @@ export class UnifiedRuntime {
     return !this.unavailableProviders.has(provider) && this.core.hasProvider(provider) &&
       !this.store.hasInteractiveIntent(sessionId) && !this.store.recoveryQuarantined(sessionId) &&
       this.store.getSession(sessionId).revision === revision;
+  }
+  private async reconcileStaleRunningBeforeInput(session: Session): Promise<boolean> {
+    if (session.status !== 'running' || session.native.provider !== 'agy') return false;
+    if (this.store.hasOpenInteraction(session.sessionId)) return false;
+    const agyConfig = this.config.agy;
+    const conversationsDir = agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir);
+    const nativeSteps = readAgyNativeStepActivity(session.native.nativeSessionId, conversationsDir);
+    if (nativeSteps === null || nativeSteps.activeStepCount > 0) return false;
+    const port = this.providers.find(p => p.provider === session.native.provider);
+    if (port?.probe) {
+      const probe = await port.probe(session.native).catch(() => null);
+      if (probe?.status === 'alive' && (probe.activeTurnId || (probe.pendingInteractionCount ?? 0) > 0)) {
+        return false;
+      }
+    }
+    return this.store.reconcileStaleRunningTurns(session.sessionId);
   }
   private recordRestoredSession(sessionId: string): void {
     this.recoveryFailedSessions.delete(sessionId);
