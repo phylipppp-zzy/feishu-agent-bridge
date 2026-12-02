@@ -22,7 +22,7 @@ import { TestLaneRuntime } from './test-lane.js';
 import { ArtifactRegistry } from './artifact-registry.js';
 import { EnrichedPort, nativeRefKey } from './port-enrichment.js';
 import { localFileLinks } from '../claude/deliver.js';
-import { payloadDigest, type Identity, type Session, type Message, type Provider, type Snapshot, type SessionSnapshot } from './contracts.js';
+import { payloadDigest, type Identity, type Session, type Message, type Provider, type Snapshot, type SessionSnapshot, type SubmitInput } from './contracts.js';
 import { AgyAdapter } from './agy-adapter.js';
 import { AgyCatalog } from './agy-catalog.js';
 import { AgyQuotaClient, type AgyQuotaSnapshot } from './agy-quota.js';
@@ -261,6 +261,7 @@ export class UnifiedRuntime {
           this.recordRestoredSession(sessionId);
         };
         this.core.onHostedVerificationRequired = sessionId => {
+          this.captureRecoveryBoundary(undefined, sessionId);
           this.recoveryFailedSessions.add(sessionId);
           if (!this.hostedRecoveryBackoff.has(sessionId)) {
             this.hostedRecoveryBackoff.set(sessionId, { attempts: 0, nextAt: 0 });
@@ -637,6 +638,8 @@ export class UnifiedRuntime {
     this.interactive = new RuntimeInteractive(this.core, this.store, this.channel, this._taskChannel, this._pendingHub, () => {
       this.lastError = 'interactive dispatch or synchronization failed';
     }, options.requireReadonlyHydration === true);
+    this.core.topicRecovery = this.channel.recoveryBoundary.bind(this.channel);
+    this.captureRecoveryBoundary();
     const hasAgy=(config.agy !== undefined && config.agy.enabled !== false) || providers.some(p=>p.provider==='agy');
     const healthComponents=['core','feishu_delivery','feishu_callback','feishu_resources','codex_connection','codex_run','claude_connection','claude_run','claude_quota',...(hasAgy ? ['agy_connection','agy_run','agy_quota'] : []),'interaction_return'];
     for(const component of healthComponents) try {this.channel.invalidateHealth(component,'进程重启后尚未重新观测');} catch {}
@@ -1040,12 +1043,46 @@ export class UnifiedRuntime {
   }
 
   recordProviderConnection(provider:Provider,ready:boolean):void {if(ready)this.providerEverConnected.add(provider);try {this.channel.recordHealth(`${provider}_connection`,ready?'healthy':'degraded',ready?null:'连接不可用');} catch {}}
+  private captureRecoveryBoundary(provider?: Provider, sessionId?: string): void {
+    const sessions = new Map(this.store.listSessions().map(session => [session.sessionId, session]));
+    this.channel.captureRecoveryBoundary(id => {
+      if (sessionId !== undefined && id !== sessionId) return;
+      const session = sessions.get(id);
+      if (!session || provider && session.native.provider !== provider) return;
+      const instance = this.store.getHostedCursor(id)?.instanceId;
+      return {
+        sequence: this.store.eventWatermark(id),
+        activeTurns: instance ? this.store.listTurns(id).filter(turn => turn.status === 'running').map(turn => turn.turnId) : [],
+        instance,
+        messageCurrent: message => this.store.matchesMessageDeliveryEvidence(message),
+        pendingInputs: [...this.store.pendingOutbox(id, 'submitInput'), ...this.store.unsettledHostedOperationIds(id)]
+          .flatMap(operationId => {
+            const out = this.store.getOutbox(operationId);
+            const scope = (out.payload as SubmitInput).channelScope;
+            return out.kind === 'submitInput' && out.state !== 'unknown' && scope && scope.ownerSource === out.context.identity.source &&
+              scope.ownerSubject === out.context.identity.subject ? [{ operationId, scope }] : [];
+          }),
+        verifiedInstance: () => !this.unavailableProviders.has(session.native.provider) &&
+          !this.core.isPendingHostedVerification(id) && this.core.didHostedSessionSurvive(id)
+          ? this.store.getHostedCursor(id)?.instanceId : undefined,
+        interactionCurrent: interaction => !this.core.isPendingHostedVerification(id) &&
+          !this.unavailableProviders.has(session.native.provider) && !this.store.recoveryQuarantined(id) &&
+          this.core.isCurrentHostedInteraction(id, interaction.interactionId) &&
+          interaction.connectionGeneration === this.store.connectionGeneration(id) &&
+          this.store.getSession(id).status === (interaction.kind === 'approval' ? 'waiting_approval' : 'waiting_question'),
+      };
+    }, provider === undefined && sessionId === undefined, operationId => {
+      if (!this.store.hasOperation(operationId)) return false;
+      return ['pending', 'in_flight'].includes(this.store.getOutbox(operationId).state);
+    }, !!this._taskChannel);
+  }
   setProviderReady(provider:Provider,ready:boolean):void {
     if (ready) {
       this.unavailableProviders.delete(provider);
       this.providerEverConnected.add(provider);
     } else {
       const wasReady = !this.unavailableProviders.has(provider);
+      if (wasReady && this.providerEverConnected.has(provider)) this.captureRecoveryBoundary(provider);
       this.unavailableProviders.add(provider);
       const affectedSessionIds = new Set(
         this.collectInteractiveRestoreCandidates(provider)
@@ -1235,6 +1272,7 @@ export class UnifiedRuntime {
   /** Retry persisted interactive intent (including runtime-disconnected and taskTopic targets) for the provider that just reconnected. */
   async restoreProviderAfterReconnect(provider:Provider, options?: { respectBackoff?: boolean }):Promise<{restored:string[];failed:string[]}> {
     if (this.reconnectRestorations.has(provider)) return { restored: [], failed: [] };
+    if (!options?.respectBackoff && !this.providerWasDisconnected.has(provider)) this.captureRecoveryBoundary(provider);
     this.reconnectRestorations.add(provider);
     try {
     const restoredIds: string[] = [];
@@ -1283,7 +1321,11 @@ export class UnifiedRuntime {
   private projectHostedRestore(id: string): void {
     if (this.closing || !this.core.didHostedSessionSurvive(id)) return;
     this.interactive.notifySession(id, true);
-    for (const interaction of this.store.snapshot(id).value.interactions) this.interactive.notifyInteraction(id, interaction.interactionId);
+    for (const interaction of this.store.snapshot(id).value.interactions) {
+      if (interaction.status === 'awaiting_answer' || interaction.status === 'answer_pending_delivery') {
+        this.interactive.notifyInteraction(id, interaction.interactionId);
+      }
+    }
   }
   private hasPendingOrActiveWork():boolean {
     if(this.channel.pendingInbox().length>0) return true;

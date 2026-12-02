@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { relative, isAbsolute, sep } from 'node:path';
 import type { UnifiedService } from './adapter.js';
-import type { Answer, Artifact, Identity, Operation, Provider, WriteContext, Session, SessionSnapshot, Message, Turn, Event } from './contracts.js';
+import type { Answer, Artifact, ChannelInputScope, Identity, Interaction, Operation, Provider, WriteContext, Session, SessionSnapshot, Message, Turn, Event } from './contracts.js';
 import { payloadDigest, shouldAutoQueueInput } from './contracts.js';
 import { contractError } from './errors.js';
 import { encodeCursor, StoreError } from './store.js';
@@ -31,6 +31,7 @@ import { formatCompactModelBadge, isSubagentActiveStatus, turnProcessCard, type 
 import { buildArtifactTreeCard, buildProjectFilesCard } from './artifact-tree-card.js';
 import { inputConfirmationCard, needsOperationNotice, operationFromReceipt, patchOperationCard, pendingSessionAuthorization, publishOperationFeedback, suppressInputFailure, SUPPRESSED_COMPLETED_ACTIONS } from './feishu-operation-notices.js';
 import { BindingExpired, ReadAuthorizationRevoked, TOPIC_TITLE_SCHEMA, setCustomTopicTitle, syncTopicRootTitle } from './topic-title-sync.js';
+import { targetBindingScope, type BindingRow as TaskBindingRow, type TargetRow as TaskTargetRow } from './task-topic/types.js';
 import {
   buildAdminHelpCard,
   buildMainChatTopicOnlyGuidanceCard,
@@ -80,6 +81,30 @@ export function isExternallyWorkingState(session: Session, turns: readonly Turn[
 }
 
 class BindingManagementDenied extends Error {}
+type RecoveryEvidence = {
+  sequence: number;
+  activeTurns: readonly string[];
+  instance: string | undefined;
+  verifiedInstance: () => string | undefined;
+  messageCurrent: (message: Message) => boolean;
+  pendingInputs: ReadonlyArray<{ operationId: string; scope: ChannelInputScope }>;
+  interactionCurrent: (interaction: Interaction) => boolean;
+};
+export type RecoveryBoundary = RecoveryEvidence & {
+  sessionId: string;
+  scope: string;
+  hostedTurns: Map<string, string>;
+  operations: Set<string>;
+  interactions: Set<string>;
+};
+export function allowsRecoveryInteraction(boundary: RecoveryBoundary, interaction: Interaction): boolean {
+  if (interaction.status === 'awaiting_answer') {
+    if (!boundary.interactionCurrent(interaction) ||
+        interaction.expiresAt !== null && !(Date.parse(interaction.expiresAt) > Date.now())) return false;
+    boundary.interactions.add(interaction.interactionId);
+  }
+  return boundary.interactions.has(interaction.interactionId);
+}
 export type AuthorizeBindingAdmin = (identity: Identity, destination: string, sessionId: string) => Promise<boolean>;
 export type Authorize = (identity: Identity, destination: string, sessionId: string | null) => Promise<boolean>;
 export type ChannelAction = (
@@ -141,6 +166,8 @@ export class FeishuChannel {
   private readonly interactionCards: FeishuInteractionCards;
   protected readonly turnCards: TurnCardDelivery;
   private readonly topicSyncs = new Map<string, Promise<void>>();
+  private readonly recoveryBoundaries = new Map<string, Map<string, RecoveryBoundary>>();
+  private startupDeliveryChecks: Set<string> | undefined;
   private migrationLocked=false;
   private closed = false;
   private readonly unregisterInputScope: (() => void) | undefined;
@@ -314,6 +341,66 @@ export class FeishuChannel {
     const rows=this.db.prepare('SELECT destination,session_id,access_mode,owner_source,owner_subject,binding_id,revision FROM channel_bindings ORDER BY destination').all() as Array<{destination:string;session_id:string;access_mode:'read_only'|'interactive';owner_source:string;owner_subject:string;binding_id:string;revision:number}>;
     return rows.map(r=>({destination:r.destination,sessionId:r.session_id,accessMode:r.access_mode,owner:{source:r.owner_source,subject:r.owner_subject},bindingId:r.binding_id,revision:r.revision}));
   }
+  captureRecoveryBoundary(read: (sessionId: string) => RecoveryEvidence | undefined, startup: boolean,
+    activeOperation: (id: string) => boolean, includeTaskTopics: boolean): void {
+    const scopes = new Set<string>();
+    const markers = this.db.prepare(`SELECT object_key FROM channel_notice_markers
+      WHERE destination=? AND session_id=? AND binding_scope=? AND category='recovery_hosted_turn'`);
+    const insert = this.db.prepare("INSERT OR IGNORE INTO channel_notice_markers VALUES (?,?,?,'recovery_hosted_turn',?)");
+    const bindings = this.bindingsForRestore().map(b => ({ ...b, scope: this.bindingScope(b.destination) }));
+    if (includeTaskTopics) {
+      const targets = this.db.prepare("SELECT * FROM task_targets_v1 WHERE task_id=? AND state='active'");
+      for (const b of this.db.prepare("SELECT * FROM task_bindings_v1 WHERE state='active'").all() as unknown as TaskBindingRow[]) {
+        for (const t of targets.all(b.task_id) as unknown as TaskTargetRow[]) bindings.push({
+          destination: b.destination, sessionId: t.session_id, scope: targetBindingScope(b, t),
+          owner: { source: b.owner_source, subject: b.owner_subject }, accessMode: t.access_mode,
+          bindingId: t.target_id, revision: t.target_generation,
+        });
+      }
+    }
+    for (const { destination, sessionId, owner, scope } of bindings) {
+      const evidence = read(sessionId);
+      if (!evidence) continue;
+      const key = [destination, sessionId, scope] as const;
+      // Retain the exact hosted turn across crashes between Core's commit and the Feishu receipt.
+      const hostedTurns = new Map(markers.all(...key).map(row => JSON.parse(String(row.object_key)) as [string, string]));
+      if (evidence.instance) {
+        for (const turn of evidence.activeTurns) {
+          insert.run(...key, JSON.stringify([turn, evidence.instance]));
+          hostedTurns.set(turn, evidence.instance);
+        }
+      }
+      const previous = this.recoveryBoundary(destination, sessionId, scope);
+      const operations = previous?.operations ?? new Set<string>();
+      for (const pending of evidence.pendingInputs) {
+        if (pending.scope.destination === destination && pending.scope.bindingScope === scope && pending.scope.ownerSource === owner.source &&
+            pending.scope.ownerSubject === owner.subject) operations.add(pending.operationId);
+      }
+      // A reconnect must preserve live work already admitted by this process, even if its cursor is behind.
+      this.setRecoveryBoundary(destination, { ...evidence, sessionId, scope, hostedTurns,
+        sequence: previous?.sequence ?? evidence.sequence, operations,
+        interactions: previous?.interactions ?? new Set() });
+      scopes.add(JSON.stringify(key));
+    }
+    this.sessionBinding.captureRecoveryBoundary((destination, id, scope) => scopes.has(JSON.stringify([destination, id, scope])), startup, activeOperation);
+    if (startup) this.startupDeliveryChecks = new Set(this.pendingDeliveries().map(row => row.deliveryId));
+  }
+
+  recoveryBoundary(destination: string, sessionId: string, scope: string): RecoveryBoundary | undefined {
+    const boundary = this.recoveryBoundaries.get(destination)?.get(scope);
+    return boundary?.sessionId === sessionId ? boundary : undefined;
+  }
+
+  private setRecoveryBoundary(destination: string, boundary: RecoveryBoundary): void {
+    const scopes = this.recoveryBoundaries.get(destination) ?? new Map<string, RecoveryBoundary>();
+    scopes.set(boundary.scope, boundary);
+    this.recoveryBoundaries.set(destination, scopes);
+  }
+
+  private async checkProjection(key: [string, string, string], boundary: RecoveryBoundary | undefined): Promise<void> {
+    await this.checkBinding(...key);
+    if (this.recoveryBoundary(...key) !== boundary) throw new BindingExpired('recovery boundary changed');
+  }
   recordRestartResumeCandidate(sessionId: string, destination: string, owner: Identity, interruptedAt = Date.now(), evidence: import('./hosted-restore.js').RestartResumeIdentity = {}): void {
     this.db.prepare(`INSERT INTO channel_restart_resume_queue
       (session_id,destination,owner_source,owner_subject,interrupted_at,turn_id,instance_id,connection_generation,binding_scope,reason)
@@ -388,7 +475,14 @@ export class FeishuChannel {
   advanceOperation(operationId: string): Promise<Operation | null> {
     return this.sessionBinding.advanceOperation(operationId);
   }
-  advanceCompleted(onDerived?: (operation: Operation) => void, skip?: (operationId: string) => boolean): Promise<void> {
+  async advanceCompleted(onDerived?: (operation: Operation) => void, skip?: (operationId: string) => boolean): Promise<void> {
+    for (const id of this.startupDeliveryChecks ?? []) {
+      if (!this.db.prepare('SELECT 1 FROM channel_deliveries WHERE delivery_id=?').get(id)) {
+        this.startupDeliveryChecks?.delete(id);
+        continue;
+      }
+      if (await this.reconcileDelivery(id) !== 'unknown') this.startupDeliveryChecks?.delete(id);
+    }
     return this.sessionBinding.advanceCompleted(onDerived,skip);
   }
   pendingOperations(destination: string): Array<{operationId:string;kind:string;state:string}> { return this.db.prepare("SELECT operation_id AS operationId,kind,state FROM channel_pending WHERE destination=? AND state='pending'").all(destination) as Array<{operationId:string;kind:string;state:string}>; }
@@ -443,6 +537,12 @@ export class FeishuChannel {
     const staged = this.db.prepare('SELECT event_id,snapshot FROM channel_auto_baselines WHERE destination=? AND session_id=? AND binding_scope=?')
       .get(destination, sessionId, scope);
     const max = this.service.eventWatermark?.(sessionId);
+    const boundaries = this.recoveryBoundaries.get(destination);
+    const previous = [...boundaries?.values() ?? []].find(boundary => boundary.sessionId === sessionId);
+    if (previous && !boundaries?.has(scope) && max !== undefined) {
+      this.setRecoveryBoundary(destination, { ...previous, scope, sequence: max,
+        hostedTurns: new Map(), operations: new Set(), interactions: new Set() });
+    }
     const baseline = staged ? JSON.parse(String(staged.snapshot)) as { cursor: string; provenIds?: string[]; replayIds?: string[] } : undefined;
     const priorKey = [destination, sessionId, priorScope ?? ''] as const;
     const prior = priorScope && max !== undefined ? parseCursorSeqStrict(this.db.prepare(
@@ -1298,14 +1398,22 @@ export class FeishuChannel {
     if (this.binding(destination) !== sessionId) return;
     const notice = this.noticeSettings(destination,sessionId,scope);
     try {
-      await this.interactionCards.render(destination,sessionId,interactionId,scope,!notice.paused && notice.waiting);
+      await this.renderTopicInteraction([destination, sessionId, scope], interactionId, !notice.paused && notice.waiting);
     } catch (error) {
       if (!(error instanceof BindingExpired || error instanceof ReadAuthorizationRevoked)) throw error;
     }
   }
   private async reconcileCards(destination:string, sessionId:string, scope:string): Promise<void> {
-    const rows = this.db.prepare('SELECT interaction_id FROM channel_interaction_cards WHERE destination=? AND session_id=?').all(destination,sessionId) as Array<{interaction_id:string}>;
-    for (const row of rows) await this.interactionCards.render(destination,sessionId,row.interaction_id,scope);
+    const rows = this.db.prepare('SELECT interaction_id FROM channel_interaction_cards WHERE destination=? AND session_id=? AND binding_scope=?').all(destination,sessionId,scope) as Array<{interaction_id:string}>;
+    for (const row of rows) await this.renderTopicInteraction([destination, sessionId, scope], row.interaction_id);
+  }
+  private renderTopicInteraction(key: [string, string, string], id: string, allowCreate = true): Promise<void> {
+    const [destination, sessionId, scope] = key;
+    const boundary = this.recoveryBoundary(...key);
+    return this.interactionCards.render(destination, sessionId, id, scope, allowCreate, boundary && {
+      guard: () => this.checkProjection(key, boundary),
+      allows: interaction => allowsRecoveryInteraction(boundary, interaction),
+    });
   }
   private allowTurnPush(destination: string, sessionId: string, scope: string): boolean {
     const notice = this.noticeSettings(destination,sessionId,scope);
@@ -1373,8 +1481,14 @@ export class FeishuChannel {
 
   private async syncTopic(destination: string): Promise<boolean> {
     const row=this.db.prepare('SELECT session_id,binding_id,revision,access_mode FROM channel_bindings WHERE destination=?').get(destination) as {session_id:string;binding_id:string;revision:number;access_mode:'read_only'|'interactive'}|undefined; if(!row) throw new Error('destination is not bound'); const sessionId=row.session_id, scope=JSON.stringify(row);
-    const syncGuard=()=>this.checkBinding(destination,sessionId,scope);
     const scopeKey: [string, string, string] = [destination, sessionId, scope];
+    const recovery = this.recoveryBoundary(...scopeKey);
+    const recoveryScopes = this.recoveryBoundaries.get(destination);
+    if (recovery) for (const priorScope of recoveryScopes?.keys() ?? []) {
+      if (priorScope !== scope) recoveryScopes?.delete(priorScope);
+    }
+    const syncGuard = () => this.checkProjection(scopeKey, recovery);
+    let titleEvidence = !recovery;
     const publishFeedback = (operation: Operation) => publishOperationFeedback(this.db,this.service,this.authorize,scopeKey,operation,syncGuard,
       async session => {
         const externalHolder = this.readExternalHolder(session);
@@ -1382,6 +1496,7 @@ export class FeishuChannel {
       },
       (envelope,card,suffix,guard) => this.deliverOrUpdate(envelope,card,suffix,guard,false));
     const syncTitle = async (session: Session, externallyWorking: boolean) => {
+      if (!titleEvidence) return;
       const externalHolder = this.readExternalHolder(session);
       const queuedCount = await this.readQueuedCount(sessionId, row.access_mode);
       const activeBackgroundCount = await this.readActiveBackgroundCount(session, externallyWorking);
@@ -1418,7 +1533,7 @@ export class FeishuChannel {
           await syncGuard();
           if (operation?.status === 'completed') {
             // Sync may have passed the completion event before the receipt became visible.
-            if (release.state === 'completed' && !this.db.prepare('SELECT 1 FROM channel_deliveries WHERE delivery_id=?')
+            if (release.state === 'completed' && (!recovery || recovery.operations.has(operation.operationId)) && !this.db.prepare('SELECT 1 FROM channel_deliveries WHERE delivery_id=?')
               .get(`${release.eventId}:reply:update`)) await publishFeedback(operation);
             return false;
           }
@@ -1464,6 +1579,47 @@ export class FeishuChannel {
     let expiredFrom: number | undefined;
     let more = false;
     let cursor = opaque ? savedCursor ?? cursors.get(destination, sessionId, sibling)?.cursor as string | undefined : consume.ok ? savedCursor : savedCursor === undefined && startEventSeq !== undefined ? encodeCursor(sessionId, startEventSeq) : undefined;
+    const fresh = (sequence: number | null | undefined): sequence is number => sequence != null && (!recovery || sequence > recovery.sequence);
+    const currentMessages = new Map<Message, boolean>();
+    const currentMessageEvidence = (message: Message) => {
+      if (!recovery) return true;
+      if (!currentMessages.has(message)) currentMessages.set(message, recovery.messageCurrent(message));
+      return currentMessages.get(message) === true;
+    };
+    const messageEvidence = (snapshot: SessionSnapshot, message: Message, after = -1) => {
+      const meta = snapshot.messageDeliveryMeta?.[message.messageId];
+      return message.sessionId === sessionId && meta?.deliveryEligible === true && fresh(meta.eligibleEventSeq) &&
+        meta.eligibleEventSeq > after && currentMessageEvidence(message);
+    };
+    let recoveryTurns: Set<string> | undefined;
+    const turnEvidence = (snapshot: SessionSnapshot, events: readonly Event[]) => {
+      if (!recovery) return;
+      const ids = new Set<string>();
+      const statuses = new Map(snapshot.turns?.map(t => [t.turnId, t.status]));
+      const instance = recovery.verifiedInstance();
+      for (const turn of snapshot.turns ?? []) {
+        if (turn.sessionId === sessionId && turn.status === 'running' && instance && recovery.hostedTurns.get(turn.turnId) === instance) ids.add(turn.turnId);
+      }
+      for (const t of snapshot.turnProgress?.timing ?? []) {
+        if (statuses.get(t.turnId) === 'running' && fresh(t.liveStartSequence) || fresh(t.liveEndSequence) ||
+            instance && recovery.hostedTurns.get(t.turnId) === instance && t.liveEndSequence !== null) ids.add(t.turnId);
+      }
+      for (const t of snapshot.turnProgress?.tools ?? []) {
+        if (statuses.get(t.turnId) === 'running' && fresh(t.sequence)) ids.add(t.turnId);
+      }
+      for (const m of snapshot.messages) {
+        if (overrides.has(m.messageId) || (m.role === 'assistant' && m.final || statuses.get(m.turnId) === 'running') &&
+            (messageEvidence(snapshot, m) || instance && recovery.hostedTurns.get(m.turnId) === instance && currentMessageEvidence(m))) {
+          ids.add(m.turnId || m.messageId);
+        }
+      }
+      for (const e of events) {
+        if (e.type !== 'artifact.available' || !fresh(e.sequence)) continue;
+        const id = (e.data as {turnId?: string} | null)?.turnId;
+        if (id && this.turnCards.hasSentReply([...scopeKey, id])) ids.add(id);
+      }
+      return ids;
+    };
     const allowedPush = () => this.allowTurnPush(destination,sessionId,scope);
     const remember = this.db.prepare('INSERT OR REPLACE INTO channel_known_messages VALUES (?,?,?,?)');
     const known = this.db.prepare('SELECT revision FROM channel_known_messages WHERE destination=? AND session_id=? AND message_id=?');
@@ -1479,8 +1635,17 @@ export class FeishuChannel {
       const eventSeqs = messageEventSequences(events, snapshot);
       const baselineIds = new Set(snapshot.historyBaselineMessageIds);
       const inFlightIds = new Set(activeMessages.all(...scopeKey).map(r => String(r.current_message)));
+      const artifactMessages = new Set(events.flatMap(e => {
+        const data = e.data as {messageId?: string; turnId?: string} | null;
+        return e.type === 'artifact.available' && fresh(e.sequence) && data?.messageId && data.turnId &&
+          this.turnCards.hasSentReply([...scopeKey, data.turnId]) ? [data.messageId] : [];
+      }));
       return (m: Message) => {
         const id = m.messageId, meta = snapshot.messageDeliveryMeta?.[id];
+        if (recovery && artifactMessages.has(id) && currentMessageEvidence(m)) return true;
+        if (recovery && !overrides.has(id) && !messageEvidence(snapshot, m) &&
+            !(recovery.hostedTurns.has(m.turnId) && recovery.hostedTurns.get(m.turnId) === recovery.verifiedInstance() &&
+              currentMessageEvidence(m))) return false;
         if (opaque && meta?.deliveryEligible == null) return !baselineIds.has(id) &&
           !this.turnCards.isBaselinedMessage(scopeKey, id, m.revision);
         return evaluateMessageDelivery(m, meta, {
@@ -1574,6 +1739,7 @@ export class FeishuChannel {
       snapshot: SessionSnapshot | null,
       events: readonly Event[] = [],
       canDeliver?: (message: Message) => boolean,
+      recoveryTurns?: ReadonlySet<string>,
     ): Promise<{ handledIds: Set<string>; skipTurnIds: Set<string>; liveRunning: boolean }> => {
       const handledIds = new Set<string>();
       const skipTurnIds = new Set<string>();
@@ -1592,7 +1758,7 @@ export class FeishuChannel {
       await syncGuard();
       let active = readonlySlot.get(...scopeKey) as ReadonlyCardRow | undefined;
       const routes = readonlyRoutes.all(...scopeKey) as ReadonlyRoute[];
-      const liveRunning = live?.state === 'running';
+      let liveRunning = live?.state === 'running';
       const hasWork = Boolean(live?.tools.some(tool => tool.tool !== 'thinking' || tool.phase === 'running') || live?.activeSubagents.length);
       const displayLive = liveRunning && (hasWork || Boolean(live?.previewText));
       if (!active && !routes.length && (!cliReadonly || !this.channelOptions.readReadonlyLiveTurn)) return result();
@@ -1604,6 +1770,26 @@ export class FeishuChannel {
       const canDeliverMessage = canDeliver ?? eligible(snap, events);
       const ordered = snapshotMessages.filter(canDeliverMessage);
       await syncGuard();
+      const hasNewPrompt = (anchor: string) => {
+        const step = anchorStep(anchor);
+        return step !== undefined && ordered.some(m => m.role === 'user' && m.turnId === `step-${step}` && messageEvidence(snap, m));
+      };
+      if (recovery && live && !hasNewPrompt(live.anchorId)) {
+        liveRunning = false;
+        live = null;
+      }
+      if (recovery && active && !hasNewPrompt(active.anchor_id) && !recoveryTurns?.has(active.anchor_id)) {
+        const id = processCreateId(active.anchor_id);
+        if (this.db.prepare('SELECT state FROM channel_deliveries WHERE delivery_id=?').get(id) &&
+            await this.reconcileDelivery(id) === 'sent' && !active.card_id) {
+          const cardId = await this.port.lookupMessageId?.(id);
+          await syncGuard();
+          if (cardId) this.db.prepare(`UPDATE channel_readonly_live_cards SET card_id=?
+            WHERE destination=? AND session_id=? AND binding_scope=? AND anchor_id=?`).run(cardId, ...scopeKey, active.anchor_id);
+        }
+        if (live) clearReadonlySlot.run(...scopeKey, active.anchor_id);
+        active = undefined;
+      }
       const routesByAnchor = new Map(routes.map(route => [route.anchor_id, route]));
       const anchorSteps = new Set([...routesByAnchor.keys(), active?.anchor_id, live?.anchorId]
         .flatMap(anchor => anchor ? [anchorStep(anchor)] : []).filter(step => step !== undefined));
@@ -1666,6 +1852,7 @@ export class FeishuChannel {
         const sourceTurn = emptyFailure ?? (sourceId ? turns.get(sourceId) : undefined);
         const sourceTiming = (sourceTurn && timing.get(sourceTurn.turnId)) ?? (sourceId ? timing.get(sourceId) : undefined);
         const turnId = route?.reply_turn_id ?? sourceId ?? slot.anchor_id;
+        if (recoveryTurns && ![turnId, ...(sourceId ? [sourceId] : [])].some(id => recoveryTurns.has(id))) return false;
         const process = 'process_input' in slot ? JSON.parse(slot.process_input) as Partial<ReadonlyProcess> : {};
         const previous = route ? JSON.parse(route.terminal_input) as ReadonlyTerminal : undefined;
         const terminal: ReadonlyTerminal = {
@@ -1690,12 +1877,12 @@ export class FeishuChannel {
         const message = last && sourceId ? aggregateTurnAssistantMessage(candidates, sourceId) : undefined;
         const key: [...typeof scopeKey, string] = [...scopeKey, turnId];
         const input = {
-          ...terminal, key, message, timing: sourceTiming, provider: session.native.provider, isCliReadonly: true,
+          ...terminal, key, message, timing: sourceTiming, provider: session.native.provider, isCliReadonly: true, guard: syncGuard,
           ...('card_id' in slot && slot.card_id ? { processCardId: slot.card_id } : {}),
         };
         let ready = false;
         try {
-          const needsFinalization = await this.turnCards.needsFinalization(input, candidates, scopedEvents, expiredFrom,
+          const needsFinalization = await this.turnCards.needsFinalization(input, candidates, scopedEvents, recovery ? undefined : expiredFrom,
             candidates.some(m => m.final && unseen(m)), opaque);
           await syncGuard();
           if (needsFinalization) {
@@ -1725,6 +1912,7 @@ export class FeishuChannel {
       // Resolve late history against the original CLI anchor, including the idle-grace placeholder.
       for (const route of routes) {
         const aliases = JSON.parse(route.source_turn_ids) as string[];
+        if (recoveryTurns && ![route.reply_turn_id, ...aliases].some(id => recoveryTurns.has(id))) continue;
         for (const alias of aliases) skipTurnIds.add(alias);
         skipTurnIds.add(route.reply_turn_id);
         if (route.anchor_id === active?.anchor_id) continue;
@@ -1912,16 +2100,34 @@ export class FeishuChannel {
     };
     const deliverMessages = async (snapshot: SessionSnapshot, events: readonly Event[]) => {
       const canDeliver = eligible(snapshot, events);
+      recoveryTurns = turnEvidence(snapshot, events);
+      const progress = snapshot.turnProgress?.timing ?? [];
+      const consumed = consume.ok ? consume.seq : startEventSeq ?? Infinity;
+      if (recovery && (progress.some(t => [t.liveStartSequence, t.liveEndSequence].some(seq => fresh(seq) && seq > consumed)) ||
+          events.some(e => e.type === 'operation.received' && fresh(e.sequence) && !e.objectId.startsWith('restore:')) ||
+          snapshot.messages.some(m => (m.role === 'user' || recoveryTurns?.has(m.turnId || m.messageId)) &&
+            messageEvidence(snapshot, m, consumed)))) {
+        titleEvidence = true;
+      }
       const push = { ...snapshot, messages: snapshot.messages.filter(m => m.sessionId === sessionId && canDeliver(m)) };
       for (const m of push.messages) if (overrides.has(m.messageId) &&
         (m.role === 'assistant' || m.role === 'user' && m.final && row.access_mode === 'read_only')) pendingCut.add(m.messageId);
       await deliverCliPrompts(push.session, push.messages);
-      const ro = await syncReadonlyLiveCard(push.session, snapshot, events, canDeliver);
+      const ro = await syncReadonlyLiveCard(push.session, snapshot, events, canDeliver, recoveryTurns);
       const candidates = push.messages.filter(m => m.role === 'assistant' && unseen(m) && !ro.handledIds.has(m.messageId));
-      const handled = await this.turnCards.sync(scopeKey, snapshot, events, candidates, allowedPush, expiredFrom, {
+      const handled = await this.turnCards.sync(scopeKey, snapshot, events, candidates, allowedPush, recovery ? undefined : expiredFrom, {
         isCliReadonly: isCliReadonly(push.session), skipTurnIds: ro.skipTurnIds, eligible: canDeliver, startEventSeq, opaque,
+        recoveryTurns, guard: syncGuard,
       });
       await syncGuard();
+      if (recovery) for (const [id, instance] of recovery.hostedTurns) {
+        const key = [...scopeKey, id] as [string, string, string, string];
+        if (!snapshot.turns?.some(t => t.turnId === id && isTerminalTurn(t.status)) ||
+            !this.turnCards.hasSentReply(key) || this.turnCards.hasPendingFinalization(key)) continue;
+        this.db.prepare(`DELETE FROM channel_notice_markers WHERE destination=? AND session_id=? AND binding_scope=?
+          AND category='recovery_hosted_turn' AND object_key=?`).run(...scopeKey, JSON.stringify([id, instance]));
+        recovery.hostedTurns.delete(id);
+      }
       for (const m of snapshot.messages) if ((m.sessionId === sessionId || opaque && m.sessionId === undefined) &&
         (handled.has(m.messageId) || ro.handledIds.has(m.messageId))) settled(m);
       return ro.liveRunning;
@@ -1944,6 +2150,7 @@ export class FeishuChannel {
           ).get();
           if (!overrides.size && replayUntilEventSeq === null && !hasPendingCards && !hasInteractionCards && !hasReadonlyLiveCard && !hasPendingCli) {
             const session = await this.service.getSession(sessionId); await syncGuard();
+            if (recovery) return reconcileReleasedReadonly(session);
             const { liveRunning } = await syncReadonlyLiveCard(session, null);
             const externallyWorking = session.status === 'read_only' && (liveRunning ||
               (this.topicTitleIsRunning(destination, sessionId, scope) &&
@@ -1953,7 +2160,7 @@ export class FeishuChannel {
           }
         }
         const snapshot=await this.service.getSnapshot(sessionId); await syncGuard();
-        for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
+        for (const i of snapshot.value.interactions) await this.renderTopicInteraction(scopeKey, i.interactionId, allowWaiting);
         const deliveryEvents = events.events;
         const liveRunning = await deliverMessages(snapshot.value, deliveryEvents);
         await syncTitle(snapshot.value.session, liveRunning || isExternallyWorking(snapshot.value));
@@ -1963,6 +2170,12 @@ export class FeishuChannel {
         const hasTurnFailure=visible.some(event=>event.type==='turn.updated' && (event.data as {status?:string}|null)?.status==='failed');
         for (const event of deliveryEvents) {
           await syncGuard();
+          if (recovery) {
+            if (!fresh(event.sequence)) continue;
+            if (event.type === 'operation.received' && !event.objectId.startsWith('restore:')) recovery.operations.add(event.objectId);
+            if (event.type.startsWith('operation.') && !recovery.operations.has(event.objectId)) continue;
+            if (event.type === 'session.updated' || event.type === 'turn.updated' && !recoveryTurns?.has(event.objectId)) continue;
+          }
           if (event.type === 'message.updated' || event.type === 'tool.updated' || event.type === 'artifact.available') continue;
         // The reply card presents terminal status. Interruption feedback also reports residual background work.
         const turnStatus = event.type === 'turn.updated' ? (event.data as {status?: Turn['status']} | undefined)?.status : undefined;
@@ -2011,7 +2224,7 @@ export class FeishuChannel {
           this.db.exec('COMMIT');
         } catch (error) { this.db.exec('ROLLBACK'); throw error; }
         await syncTitle(snapshot.value.session, isExternallyWorking(snapshot.value));
-        for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
+        for (const i of snapshot.value.interactions) await this.renderTopicInteraction(scopeKey, i.interactionId, allowWaiting);
         return false;
       }
       if (opaque && !savedCursor) {
@@ -2021,7 +2234,7 @@ export class FeishuChannel {
       const liveRunning = await deliverMessages(snapshot.value, []);
       await syncTitle(snapshot.value.session, liveRunning || isExternallyWorking(snapshot.value));
       if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
-      for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
+      for (const i of snapshot.value.interactions) await this.renderTopicInteraction(scopeKey, i.interactionId, allowWaiting);
       cursor = snapshot.cursor;
     }
     await syncGuard();

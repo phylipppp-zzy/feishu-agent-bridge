@@ -128,11 +128,13 @@ export class UnifiedCore implements UnifiedService {
     return [...this.localInputScopeValidators].some(validate => validate(scope, sessionId));
   }
   onAcceptedObservation?: (observation:PlatformObservation)=>void;
+  topicRecovery?: import('./feishu-channel.js').FeishuChannel['recoveryBoundary'];
   private readonly unsubscribe: Array<() => void> = [];
   private readonly pendingHostedVerification = new Set<string>();
   private readonly retiredHostedSessions = new Set<string>();
   private readonly hostedWakes = new Map<string, { source: Session; ready: Promise<number> }>();
   private readonly survivedHostedRestore = new Set<string>();
+  private readonly hostedSnapshotInteractions = new Map<string, Set<string>>();
   private dispatchStopped = false;
   onHostedVerificationRequired?: (sessionId: string) => void;
   onHostedRuntimeEvent?: (event: HostedRuntimeEvent) => void;
@@ -140,6 +142,9 @@ export class UnifiedCore implements UnifiedService {
     try { this.onHostedRuntimeEvent?.(event); } catch { /* Passive observation must not affect continuity. */ }
   }
   isPendingHostedVerification(id: string): boolean { return this.pendingHostedVerification.has(id); }
+  isCurrentHostedInteraction(id: string, interactionId: string): boolean {
+    return this.hostedSnapshotInteractions.get(id)?.has(interactionId) ?? true;
+  }
   isHostedRetired(id: string): boolean { return this.retiredHostedSessions.has(id); }
   reconcileHostedRetirements(): void {
     for (const id of this.store.pendingHostedRetirementExits()) {
@@ -916,6 +921,8 @@ export class UnifiedCore implements UnifiedService {
       }
       this.pendingHostedVerification.delete(id);
       this.preResumeRecoveryFailures.delete(id);
+      if (projection.snapshot) this.hostedSnapshotInteractions.set(id, new Set(projection.snapshot.interactions
+        .filter(i => i.status === 'awaiting_answer' || i.status === 'answer_pending_delivery').map(i => i.interactionId)));
       if (this.onHostedRuntimeEvent) this.publishHostedRuntimeEvent({
         source: 'hosted_attach', sessionId: id, ref: current.native, instanceId: attachment.instanceId,
         seq: attachment.barrierSeq, ...(projection.snapshot
@@ -1618,6 +1625,11 @@ export class UnifiedCore implements UnifiedService {
   }
   private publishObservations(observations: PlatformObservation[]): void {
     for (const observation of observations) {
+      if (observation.type === 'interaction') {
+        const current = this.hostedSnapshotInteractions.get(observation.interaction.sessionId);
+        if (observation.interaction.status === 'awaiting_answer') current?.add(observation.interaction.interactionId);
+        else if (observation.interaction.status !== 'answer_pending_delivery') current?.delete(observation.interaction.interactionId);
+      }
       try { this.onAcceptedObservation?.(observation); }
       catch { this.observationFailure = 'observation projection notification failed'; }
     }

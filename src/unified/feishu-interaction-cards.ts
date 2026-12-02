@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { UnifiedService } from './adapter.js';
-import { payloadDigest } from './contracts.js';
+import { payloadDigest, type Interaction } from './contracts.js';
 import { interactionCard, interactionStatusText, type ChannelCard } from './feishu-cards.js';
 import { questionForm } from './feishu-question-forms.js';
 import type { FeishuPort } from './feishu-channel.js';
@@ -35,22 +35,26 @@ export class FeishuInteractionCards {
     `).get(destination,sessionId,interactionId,messageId,scope);
   }
 
-  async render(destination: string, sessionId: string, interactionId: string, scope: string, allowCreate=true): Promise<void> {
+  async render(destination: string, sessionId: string, interactionId: string, scope: string, allowCreate=true,
+    recovery?: { guard: Guard; allows: (interaction: Interaction) => boolean }): Promise<void> {
     const key = JSON.stringify([destination,sessionId,interactionId]);
     const previous = this.interactionLocks.get(key) ?? Promise.resolve();
-    const rendering = previous.catch(()=>{}).then(() => this.renderCurrentInteraction(destination,sessionId,interactionId,scope,allowCreate));
+    const rendering = previous.catch(()=>{}).then(() => this.renderCurrentInteraction(destination,sessionId,interactionId,scope,allowCreate,recovery));
     this.interactionLocks.set(key,rendering);
     try { await rendering; }
     finally { if (this.interactionLocks.get(key) === rendering) this.interactionLocks.delete(key); }
   }
 
-  private async renderCurrentInteraction(destination: string, sessionId: string, interactionId: string, scope: string, allowCreate: boolean): Promise<void> {
-    const guard = () => this.channel.checkBinding(destination,sessionId,scope);
+  private async renderCurrentInteraction(destination: string, sessionId: string, interactionId: string, scope: string, allowCreate: boolean,
+    recovery?: { guard: Guard; allows: (interaction: Interaction) => boolean }): Promise<void> {
+    const guard = recovery?.guard ?? (() => this.channel.checkBinding(destination,sessionId,scope));
     const row = this.db.prepare('SELECT revision,message_id,binding_scope FROM channel_interaction_cards WHERE destination=? AND session_id=? AND interaction_id=?').get(destination,sessionId,interactionId) as {revision:number;message_id:string;binding_scope:string} | undefined;
     if (!row && !allowCreate) return;
     await guard();
     const interaction = await this.service.getInteraction(interactionId);
     if (interaction.sessionId !== sessionId) throw new Error('interaction target mismatch');
+    if (row && row.binding_scope !== scope && interaction.status !== 'awaiting_answer') return;
+    if (recovery && (row && row.binding_scope !== scope || !recovery.allows(interaction))) return;
     const op = interaction.status === 'awaiting_answer' ? undefined : await this.service.getResponseOperation?.(interactionId);
     await guard();
     if (!row && interaction.status !== 'awaiting_answer' && interaction.status !== 'answer_pending_delivery') return;
