@@ -1172,7 +1172,7 @@ export class UnifiedRuntime {
     })().catch(()=>{this.recoveryFailure='binding recovery failed; inspect before retry';});
     return this.recoveryStarted;
   }
-  private async restoreCandidate(provider: Provider, candidate: ReturnType<UnifiedRuntime['collectInteractiveRestoreCandidates']>[number], startup: boolean) {
+  private async restoreCandidate(provider: Provider, candidate: ReturnType<UnifiedRuntime['collectInteractiveRestoreCandidates']>[number]) {
     const { sessionId, owner, stillAuthorized } = candidate;
     const prior = this.restartTurnConnection(sessionId);
     const pending = this.config.autoResumeOnRestart ? this.channel.peekRestartResumeCandidate(sessionId) : null;
@@ -1180,12 +1180,17 @@ export class UnifiedRuntime {
       pending.owner.source === owner.source && pending.owner.subject === owner.subject &&
       (!pending.instanceId || pending.instanceId === prior.instanceId) &&
       (pending.connectionGeneration == null || pending.connectionGeneration === prior.generation) &&
-      !!pending.turnId && !this.store.hasRestartStopIntent(sessionId, pending.turnId);
+      !!pending.turnId && !this.store.hasRestartStopIntent(sessionId, pending.turnId) &&
+      this.store.listTurns(sessionId).some(turn => turn.turnId === pending.turnId && turn.status === 'failed') &&
+      this.channel.bindingsForRestore().some(binding => binding.sessionId === sessionId &&
+        binding.destination === pending.destination && binding.accessMode === 'interactive' &&
+        binding.owner.source === owner.source && binding.owner.subject === owner.subject &&
+        (!pending.bindingScope || pending.bindingScope === this.restartBindingScope(binding)));
     let coldAttempted = false;
     let authProbe = false;
     try {
       const outcome = await this.core.restoreInteractiveWithOutcome(sessionId, owner, stillAuthorized, {
-        skipIdleColdRestore: startup || (provider === 'agy' && this.agyAuthRetryAt !== 0),
+        skipIdleColdRestore: true,
         restartResumeCandidate,
         canColdRestore: () => {
           if (provider !== 'agy') return true;
@@ -1235,7 +1240,7 @@ export class UnifiedRuntime {
       handled.add(sessionId);
       if (this.recoveryFailedSessions.has(sessionId)) continue;
       try {
-        const { outcome, prior } = await this.restoreCandidate(provider, candidate, true);
+        const { outcome, prior } = await this.restoreCandidate(provider, candidate);
         if (outcome === 'restored') {
           this.projectHostedRestore(sessionId);
           await this.maybeAutoResumeAfterRestore(sessionId, prior);
@@ -1290,7 +1295,7 @@ export class UnifiedRuntime {
       if(!await candidate.checkInitialAuth() || unavailable()) continue;
       handled.add(candidate.sessionId);
       try {
-        const { outcome, prior } = await this.restoreCandidate(provider, candidate, false);
+        const { outcome, prior } = await this.restoreCandidate(provider, candidate);
         if (outcome === 'deferred') failedIds.push(candidate.sessionId);
         if (outcome === 'restored' && !unavailable()) {
           restoredIds.push(candidate.sessionId);

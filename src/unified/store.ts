@@ -1314,6 +1314,14 @@ export class UnifiedStore {
       UNION ALL SELECT 1 FROM steer_outbox_v1 WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight','unknown')
       LIMIT 1`, id, id, id, id);
   }
+  /** Unknown receipts need separate continuity evidence before they can justify a native load. */
+  hasColdRestoreWork(id: string): boolean {
+    return !!this.row(`SELECT 1 FROM turns WHERE session_id=? AND json_extract(value,'$.status') IN ('running','queued')
+      UNION ALL SELECT 1 FROM interactions WHERE session_id=? AND json_extract(value,'$.status') IN ('awaiting_answer','answer_pending_delivery')
+      UNION ALL SELECT 1 FROM outbox WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight')
+      UNION ALL SELECT 1 FROM steer_outbox_v1 WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight')
+      LIMIT 1`, id, id, id, id);
+  }
   hasPendingOutbox(id: string): boolean {
     return !!this.row("SELECT 1 FROM outbox WHERE operation_id=? AND state='pending' AND operation_id NOT IN (SELECT operation_id FROM first_prompt_suspensions) UNION ALL SELECT 1 FROM steer_outbox_v1 WHERE operation_id=? AND state='pending' LIMIT 1",id,id);
   }
