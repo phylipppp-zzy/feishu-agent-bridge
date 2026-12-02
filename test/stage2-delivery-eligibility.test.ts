@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import type { PlatformObservation, PlatformPort } from '../src/unified/adapter.js';
+import type { ReadonlyLiveTurnView } from '../src/unified/agy/readonly-live-turn.js';
 import type { Message, Session, Turn } from '../src/unified/contracts.js';
 import { parseCursorSeqStrict } from '../src/unified/turn-card-delivery.js';
 import { FeishuChannel, type FeishuPort } from '../src/unified/feishu-channel.js';
 import { hostedProjection } from '../src/unified/hosted-restore.js';
+import { matchRegisteredReplyFiles } from '../src/unified/reply-artifacts.js';
 import { UnifiedCore } from '../src/unified/service.js';
 import { SessionHostJournal } from '../src/unified/session-host/journal.js';
 import { sessionKey } from '../src/unified/session-host/protocol.js';
@@ -25,7 +27,7 @@ const finished = (turnId: string): Turn =>
 const observation = (message: Message): PlatformObservation =>
   ({ type: 'message', ref: native, message: { ...message, sessionId: native.nativeSessionId }, connectionGeneration: 0 });
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, readReadonlyLiveTurn?: () => ReadonlyLiveTurnView | null) {
   const dir = mkdtempSync(join(tmpdir(), 'stage2-delivery-')), coreDb = join(dir, 'core'), channelDb = join(dir, 'channel');
   const session: Session = {
     sessionId: id, native, project: dir, title: 'Fixture', status: 'idle', revision: 0,
@@ -52,7 +54,8 @@ function fixture(t: TestContext) {
     update: async (destination, _cardId, card, id) => { output.push({ destination, id, text: card.text, update: true }); },
     sendFile: async () => {}, lookupDelivery: async id => id === reconciled ? 'sent' : 'unknown',
   };
-  const open = () => new FeishuChannel(core, port, async () => true, channelDb);
+  const open = () => new FeishuChannel(core, port, async () => true, channelDb, undefined, false,
+    readReadonlyLiveTurn ? { readReadonlyLiveTurn } : {});
   let regular = open();
   const close = () => { regular.close(); core.close(); store.close(); };
   const db = new DatabaseSync(channelDb);
@@ -65,8 +68,8 @@ function fixture(t: TestContext) {
       store = new UnifiedStore(coreDb); core = new UnifiedCore(store, [platform], () => true);
       regular = open();
     },
-    bind: (eventId = 'bind', destination = 'regular') =>
-      regular.handle({ identity, destination, eventId }, { action: 'bind', sessionId: id, mode: 'read_only' }),
+    bind: (eventId = 'bind', destination = 'regular', sessionId = id) =>
+      regular.handle({ identity, destination, eventId }, { action: 'bind', sessionId, mode: 'read_only' }),
     sync: () => regular.sync('regular'),
     refresh: (messages: Message[]) => assert.ok(store.applyHistoryRefresh(store.getSession(id), 0, { session, messages, interactions: [] })),
     loseReceipt(kind: typeof fault) { fault = kind; },
@@ -169,6 +172,159 @@ test('fixed cuts, expired scans and in-place eligibility promotion', async t => 
   assert.equal(f.db.prepare("SELECT 1 FROM channel_turn_card_views WHERE turn_id='historical-event' UNION ALL SELECT 1 FROM channel_turn_reply_cards WHERE turn_id='historical-event'").get(), undefined);
   assert.equal(f.db.prepare('SELECT start_event_seq FROM channel_binding_watermarks').get()?.start_event_seq, before);
 });
+test('polls and expired cursors leave 32 sent replies alone while a new turn syncs', async t => {
+  const f = fixture(t);
+  let usedTokens = 1_000;
+  t.mock.method(f.core, 'getContextUsage', async () => ({ usedTokens, maxTokens: 100_000 }));
+  await f.bind();
+  const now = new Date().toISOString();
+  for (let i = 1; i <= 32; i++) {
+    const turnId = `step-${i}`;
+    f.store.putMessage({ ...msg(`old-${i}`, turnId), sequence: i }, null);
+    f.store.putTurn(finished(turnId));
+    f.store.appendObservedEvent({ eventId: `tool-${i}`, sessionId: id, objectId: `call-${i}`, objectRevision: 1,
+      type: 'tool.updated', occurredAt: now, receivedAt: now, operationId: null,
+      data: { turnId, callId: `call-${i}`, tool: 'shell', phase: 'succeeded', summary: 'finished' } }, 0);
+  }
+  await f.sync();
+  assert.equal(f.replies('regular').length, 32);
+  assert.equal(f.store.snapshot(id).value.turnProgress?.tools.length, 32);
+  const oldSlots = f.db.prepare('SELECT * FROM channel_turn_reply_cards ORDER BY turn_id').all();
+  assert.equal(oldSlots.length, 32);
+  f.output.length = 0;
+
+  usedTokens = 85_000;
+  f.store.putTurn({ ...finished('step-33'), status: 'running' });
+  await f.sync();
+  assert.deepEqual(f.replies('regular'), []);
+  assert.deepEqual(f.replies('regular', true), []);
+
+  f.store.putMessage({ ...msg('new reply', 'step-33'), sequence: 33 }, null);
+  f.store.putTurn(finished('step-33'));
+  const prior = f.db.prepare('SELECT cursor FROM channel_cursors WHERE destination=?').get('regular')?.cursor as string;
+  f.store.compactEvents(id, f.store.snapshot(id).cursor);
+  assert.equal(f.store.subscribeEvents(id, prior, 100).status, 'snapshot_required');
+  await f.sync();
+  assert.deepEqual(f.replies('regular'), ['new reply']);
+  assert.deepEqual(f.replies('regular', true), []);
+
+  usedTokens = 95_000;
+  f.store.putTurn({ ...finished('step-33'), model: 'new-model' });
+  await f.sync();
+  await f.sync();
+  assert.deepEqual(f.replies('regular'), ['new reply']);
+  assert.deepEqual(f.replies('regular', true), []);
+  assert.deepEqual(f.db.prepare("SELECT * FROM channel_turn_reply_cards WHERE turn_id<>'step-33' ORDER BY turn_id").all(), oldSlots);
+});
+
+for (const routed of [false, true]) {
+  test(`known terminal reply gets its late files through ${routed ? 'the readonly CLI route' : 'regular sync'}`, async t => {
+    let live: ReadonlyLiveTurnView | null = { anchorId: 'cli-live:native:user-0', state: 'running', running: true,
+      previewText: 'working', tools: [], activeSubagents: [], signature: 'running' };
+    const f = fixture(t, routed ? () => live : undefined);
+    const body = msg('local-reply', 'step-1', 'See report.txt and summary.txt');
+    const foreign = { ...msg('foreign-reply', 'step-1', 'foreign reply'), sessionId: 'other', sequence: 2 };
+    const snapshot = f.core.getSnapshot.bind(f.core);
+    let mixed = false;
+    t.mock.method(f.core, 'getSnapshot', async (sessionId: string) => {
+      const snap = await snapshot(sessionId);
+      delete snap.value.messageDeliveryMeta;
+      if (mixed && routed) {
+        snap.value.messages.push(foreign);
+        snap.value.turns?.push({ ...finished('step-1'), sessionId: foreign.sessionId, status: 'failed' });
+      }
+      return snap;
+    });
+    const files: Awaited<ReturnType<typeof f.core.findRegisteredReplyFiles>> = [];
+    t.mock.method(f.core, 'findRegisteredReplyFiles', async (_id: string, blocks: Message['blocks']) =>
+      matchRegisteredReplyFiles(f.session.project, blocks, files));
+    const sent: { target: string; template: string | undefined; text: string }[] = [];
+    const patches: { target: string; text: string; files: boolean }[] = [];
+    const send = f.port.send;
+    f.port.send = async (destination, card, delivery) => {
+      const target = await send(destination, card, delivery);
+      if (target && delivery.startsWith('turn-reply:')) sent.push({ target, template: card.template, text: card.text });
+      return target;
+    };
+    f.port.update = async (_destination, target, card, delivery) => {
+      if (delivery.startsWith('turn-reply-update:')) {
+        patches.push({ target, text: card.text, files: card.actions.some(action => action.value.action === 'artifacts') });
+      }
+    };
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    await f.bind();
+    await f.sync();
+    live = null;
+    mixed = true;
+    t.mock.timers.tick(3000);
+    f.store.putMessage(body, null);
+    f.store.putTurn(finished(body.turnId));
+    await f.sync();
+    assert.deepEqual(sent.map(({ template, text }) => [template, text]), [['green', 'See report.txt and summary.txt']]);
+    const target = sent[0]!.target;
+    assert.equal(f.db.prepare('SELECT revision FROM channel_known_messages WHERE message_id=?').get(body.messageId)?.revision, 1);
+    assert.equal(Boolean(f.db.prepare('SELECT 1 FROM channel_readonly_turn_routes').get()), routed);
+
+    for (const [index, name] of ['report.txt', 'summary.txt'].entries()) {
+      const cursor = f.store.snapshot(id).cursor;
+      const file = { artifactId: name, sessionId: id, name, relativePath: name, mediaType: 'text/plain', size: 1, contentVersion: 'v1' };
+      files.push(file);
+      const now = new Date().toISOString();
+      f.store.appendObservedEvent({ eventId: name, sessionId: id, objectId: name, objectRevision: 1,
+        type: 'artifact.available', occurredAt: now, receivedAt: now, operationId: null,
+        data: { ...file, turnId: body.turnId, messageId: body.messageId } }, 0);
+      const events = f.store.subscribeEvents(id, cursor, 100);
+      assert.equal(events.status, 'events');
+      if (events.status === 'events') assert.deepEqual(events.events.map(event => event.type), ['artifact.available']);
+      if (index === 1) {
+        f.store.compactEvents(id, f.store.snapshot(id).cursor);
+        assert.equal(f.store.subscribeEvents(id, cursor, 100).status, 'snapshot_required');
+      }
+      await f.sync();
+      await f.sync();
+      assert.equal(patches.length, index + 1);
+      assert.deepEqual(patches.at(-1), { target, text: 'See report.txt and summary.txt', files: true });
+    }
+    assert.equal(sent.length, 1);
+
+    const revised = { ...body, revision: 2, blocks: [{ type: 'text' as const, text: 'Updated report.txt and summary.txt' }] };
+    f.store.putMessage(revised, 1);
+    f.db.prepare('UPDATE channel_known_messages SET revision=? WHERE message_id=?').run(revised.revision, revised.messageId);
+    await f.sync();
+    await f.sync();
+    assert.equal(patches.length, 3);
+    assert.deepEqual(patches.at(-1), { target, text: 'Updated report.txt and summary.txt', files: true });
+  });
+}
+
+test('same step-1 in two sessions keeps independent reply evidence and slots', async t => {
+  const f = fixture(t);
+  const other = 'other-session';
+  f.store.insertSession({ ...f.session, sessionId: other, native: { ...native, nativeSessionId: 'other-native' } });
+  await f.bind();
+  await f.bind('bind-other', 'other', other);
+  const first = msg('first reply', 'step-1');
+  const second = { ...msg('second reply', 'step-1'), sessionId: other };
+  f.store.putMessage(first, null);
+  f.store.putMessage(second, null);
+  f.store.putTurn(finished('step-1'));
+  f.store.putTurn({ ...finished('step-1'), sessionId: other });
+  await f.sync();
+  await f.regular.sync('other');
+  assert.deepEqual(f.replies('regular'), ['first reply']);
+  assert.deepEqual(f.replies('other'), ['second reply']);
+  const otherSlot = f.db.prepare('SELECT * FROM channel_turn_reply_cards WHERE session_id=?').get(other);
+  assert.ok(otherSlot);
+
+  f.store.putMessage({ ...first, revision: 2, blocks: [{ type: 'text', text: 'first revised' }] }, 1);
+  await f.regular.sync('other');
+  await f.sync();
+  await f.sync();
+  assert.deepEqual(f.replies('regular', true), ['first revised']);
+  assert.deepEqual(f.replies('other', true), []);
+  assert.deepEqual(f.db.prepare('SELECT * FROM channel_turn_reply_cards WHERE session_id=?').get(other), otherSlot);
+});
+
 for (const mode of ['existing replay', 'new replay', 'proven mirror'] as const) {
   test(`durable scoped cut — ${mode}`, async t => {
     const f = fixture(t);

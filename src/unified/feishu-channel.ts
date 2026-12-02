@@ -24,7 +24,7 @@ import { buildHealthCard, buildQuotaCard } from './health-card.js';
 import { queryAgyQuota, type AgyQuotaSnapshot } from './agy-quota.js';
 import { buildAgyStatusCard } from './agy-status-card.js';
 import { collectAgyStatusSnapshot, type AgyStatusSnapshot } from './agy/session-status.js';
-import { isTerminalTurn, readToolProgress } from './tool-progress.js';
+import { isTerminalTurn } from './tool-progress.js';
 import type { AgySessionHolder } from './agy/process-guard.js';
 import type { ReadonlyLiveTurnView } from './agy/readonly-live-turn.js';
 import { formatCompactModelBadge, isSubagentActiveStatus, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
@@ -1472,7 +1472,7 @@ export class FeishuChannel {
     const settled = (m: Message) => {
       if (!m.final) return;
       pendingCut.delete(m.messageId);
-      remember.run(destination, sessionId, m.messageId, m.revision);
+      if (!isKnown(m)) remember.run(destination, sessionId, m.messageId, m.revision);
     };
     const activeMessages = this.db.prepare("SELECT current_message FROM channel_stream_cards WHERE destination=? AND session_id=? AND binding_scope=? AND card_id IS NOT NULL");
     const eligible = (snapshot: SessionSnapshot & { historyBaselineMessageIds?: string[] }, events: readonly Event[]) => {
@@ -1573,6 +1573,7 @@ export class FeishuChannel {
       session: Session,
       snapshot: SessionSnapshot | null,
       events: readonly Event[] = [],
+      canDeliver?: (message: Message) => boolean,
     ): Promise<{ handledIds: Set<string>; skipTurnIds: Set<string>; liveRunning: boolean }> => {
       const handledIds = new Set<string>();
       const skipTurnIds = new Set<string>();
@@ -1597,22 +1598,27 @@ export class FeishuChannel {
       if (!active && !routes.length && (!cliReadonly || !this.channelOptions.readReadonlyLiveTurn)) return result();
       if (!snapshot && !active && !displayLive) return result(liveRunning);
       const snap = snapshot ?? (await this.service.getSnapshot(sessionId)).value;
-      const delivered = snapshot ? snap.messages : snap.messages.filter(eligible(snap, events));
+      const owns = (entity: { sessionId?: string }) => entity.sessionId === sessionId || opaque && entity.sessionId === undefined;
+      const snapshotMessages = snap.messages.filter(owns)
+        .sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
+      const canDeliverMessage = canDeliver ?? eligible(snap, events);
+      const ordered = snapshotMessages.filter(canDeliverMessage);
       await syncGuard();
-      const ordered = [...delivered].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
       const routesByAnchor = new Map(routes.map(route => [route.anchor_id, route]));
       const anchorSteps = new Set([...routesByAnchor.keys(), active?.anchor_id, live?.anchorId]
         .flatMap(anchor => anchor ? [anchorStep(anchor)] : []).filter(step => step !== undefined));
+      const scopedEvents = events.filter(owns);
+      const updatedMessages = new Set(scopedEvents.filter(event => event.type === 'message.updated').map(event => event.objectId));
       const eventTurns = new Set<string>();
-      for (const e of events) {
+      for (const e of scopedEvents) {
         if (e.type === 'turn.updated') eventTurns.add(e.objectId);
-        else if (e.type === 'tool.updated' || e.type === 'artifact.available') {
-          const id = e.type === 'tool.updated' ? readToolProgress(e.data)?.turnId : (e.data as { turnId?: string } | undefined)?.turnId;
+        else if (e.type === 'artifact.available') {
+          const id = (e.data as { turnId?: string } | undefined)?.turnId;
           if (id) eventTurns.add(id);
         }
       }
-      const turns = new Map(snap.turns?.map(turn => [turn.turnId, turn]));
-      for (const e of events) {
+      const turns = new Map(snap.turns?.filter(owns).map(turn => [turn.turnId, turn]));
+      for (const e of scopedEvents) {
         if (e.type !== 'turn.updated' || turns.has(e.objectId)) continue;
         const turn = e.data as Turn | undefined;
         if (turn && isTerminalTurn(turn.status)) turns.set(e.objectId, { ...turn, turnId: e.objectId });
@@ -1640,7 +1646,7 @@ export class FeishuChannel {
       const terminalWithoutReply = (anchorId: string): Turn | undefined => {
         const step = anchorStep(anchorId);
         const promptTurnId = step === undefined ? undefined : `step-${step}`;
-        const prompt = ordered.find(m => m.role === 'user' && m.turnId === promptTurnId);
+        const prompt = snapshotMessages.find(m => m.role === 'user' && m.turnId === promptTurnId);
         // AGY can emit synthetic completed steps for prompts. A failure or interruption
         // is sufficient terminal evidence when it explicitly identifies this anchor.
         return [...turns.values()].find(turn => (turn.status === 'failed' || turn.status === 'interrupted') &&
@@ -1681,15 +1687,21 @@ export class FeishuChannel {
         if (sourceId) aliases.add(sourceId);
         for (const alias of aliases) { knownHandled.add(alias); skipTurnIds.add(alias); }
         skipTurnIds.add(turnId);
-        saveReadonlyRoute.run(...scopeKey, slot.anchor_id, slot.baseline_msg_seq, turnId, JSON.stringify(terminal), JSON.stringify([...aliases]));
         const message = last && sourceId ? aggregateTurnAssistantMessage(candidates, sourceId) : undefined;
         const key: [...typeof scopeKey, string] = [...scopeKey, turnId];
+        const input = {
+          ...terminal, key, message, timing: sourceTiming, provider: session.native.provider, isCliReadonly: true,
+          ...('card_id' in slot && slot.card_id ? { processCardId: slot.card_id } : {}),
+        };
         let ready = false;
         try {
-          ready = await this.turnCards.finalizeTurnCard({
-            ...terminal, key, message, timing: sourceTiming, provider: session.native.provider, isCliReadonly: true,
-            ...('card_id' in slot && slot.card_id ? { processCardId: slot.card_id } : {}),
-          });
+          const needsFinalization = await this.turnCards.needsFinalization(input, candidates, scopedEvents, expiredFrom,
+            candidates.some(m => m.final && unseen(m)), opaque);
+          await syncGuard();
+          if (needsFinalization) {
+            saveReadonlyRoute.run(...scopeKey, slot.anchor_id, slot.baseline_msg_seq, turnId, JSON.stringify(terminal), JSON.stringify([...aliases]));
+            ready = await this.turnCards.finalizeTurnCard(input);
+          } else ready = true;
           mark(candidates, ready);
           return ready;
         } finally {
@@ -1701,17 +1713,24 @@ export class FeishuChannel {
       };
       const steps = [...new Set([...anchorSteps].map(Number))].sort((a, b) => a - b);
       const nextSteps = new Map(steps.slice(0, -1).map((step, index) => [step, steps[index + 1]]));
-      const scopedMessages = (slot: Pick<ReadonlyCardRow, 'anchor_id' | 'baseline_msg_seq'>) =>
-        turnScopedMessages(ordered, slot.baseline_msg_seq, slot.anchor_id, nextSteps.get(Number(anchorStep(slot.anchor_id))));
+      const scopedMessages = (slot: Pick<ReadonlyCardRow, 'anchor_id' | 'baseline_msg_seq'>, route?: ReadonlyRoute) => {
+        const nextStep = nextSteps.get(Number(anchorStep(slot.anchor_id)));
+        if (!route || !this.turnCards.hasSentReply([...scopeKey, route.reply_turn_id])) {
+          return turnScopedMessages(ordered, slot.baseline_msg_seq, slot.anchor_id, nextStep);
+        }
+        const aliases = new Set<string>(JSON.parse(route.source_turn_ids) as string[]);
+        return turnScopedMessages(snapshotMessages, slot.baseline_msg_seq, slot.anchor_id, nextStep)
+          .filter(m => aliases.has(m.turnId || m.messageId) || canDeliverMessage(m));
+      };
       // Resolve late history against the original CLI anchor, including the idle-grace placeholder.
       for (const route of routes) {
         const aliases = JSON.parse(route.source_turn_ids) as string[];
         for (const alias of aliases) skipTurnIds.add(alias);
         skipTurnIds.add(route.reply_turn_id);
         if (route.anchor_id === active?.anchor_id) continue;
-        const candidates = scopedMessages(route)
+        const candidates = scopedMessages(route, route)
           .filter(m => !handledIds.has(m.messageId) && !knownHandled.has(m.turnId || m.messageId));
-        if (candidates.some(m => m.final && unseen(m)) ||
+        if (expiredFrom !== undefined || candidates.some(m => m.final && (unseen(m) || updatedMessages.has(m.messageId))) ||
           this.turnCards.hasPendingFinalization([...scopeKey, route.reply_turn_id]) ||
           aliases.some(id => eventTurns.has(id)) || eventTurns.has(route.reply_turn_id)) {
           await reconcileReadonlyFinalCard(route, candidates, null, route);
@@ -1754,7 +1773,7 @@ export class FeishuChannel {
           return result();
         }
         if (finishing) {
-          const candidates = scopedMessages(active);
+          const candidates = scopedMessages(active, route);
           const idleSince = active.idle_since ?? now;
           if (active.idle_since === null) {
             this.db.prepare(`UPDATE channel_readonly_live_cards SET idle_since=? WHERE destination=? AND session_id=? AND binding_scope=?`).run(idleSince, ...scopeKey);
@@ -1897,13 +1916,14 @@ export class FeishuChannel {
       for (const m of push.messages) if (overrides.has(m.messageId) &&
         (m.role === 'assistant' || m.role === 'user' && m.final && row.access_mode === 'read_only')) pendingCut.add(m.messageId);
       await deliverCliPrompts(push.session, push.messages);
-      const ro = await syncReadonlyLiveCard(push.session, push, events);
+      const ro = await syncReadonlyLiveCard(push.session, snapshot, events, canDeliver);
       const candidates = push.messages.filter(m => m.role === 'assistant' && unseen(m) && !ro.handledIds.has(m.messageId));
       const handled = await this.turnCards.sync(scopeKey, snapshot, events, candidates, allowedPush, expiredFrom, {
         isCliReadonly: isCliReadonly(push.session), skipTurnIds: ro.skipTurnIds, eligible: canDeliver, startEventSeq, opaque,
       });
       await syncGuard();
-      for (const m of push.messages) if (handled.has(m.messageId) || ro.handledIds.has(m.messageId)) settled(m);
+      for (const m of snapshot.messages) if ((m.sessionId === sessionId || opaque && m.sessionId === undefined) &&
+        (handled.has(m.messageId) || ro.handledIds.has(m.messageId))) settled(m);
       return ro.liveRunning;
     };
     if (cursor) {
