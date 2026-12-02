@@ -12,7 +12,7 @@ import { isTerminalTurn, readToolProgress, type ToolProgress } from '../tool-pro
 import { SessionHostClient, type ClientOptions, type HostCursor, type HostEvent, type HostSnapshot } from './client.js';
 import { isStampedProcessAlive, SessionHostLauncher, type LauncherOptions } from './launcher.js';
 import {
-  commandDigest, counter, errno, HostError, json, MAX_PAYLOAD_BYTES, object, privateDirectory, sameRef, sessionKey,
+  businessCommandDigest, commandDigest, counter, errno, HostError, json, MAX_PAYLOAD_BYTES, object, privateDirectory, sameRef, sessionKey,
   sha256, string, writePrivateAtomic, type Fields, type HostCapabilities, type HostIdentity, type HostRef,
 } from './protocol.js';
 import { inspectReadOnly, SessionHostJournal } from './journal.js';
@@ -120,11 +120,15 @@ export interface HostedPlatformPortOptions extends LauncherOptions {
   /** Provider-only bootstrap settings, persisted in a private file. */
   config?: Fields;
   requestTimeoutMs?: number;
+  capabilities?: HostCapabilities;
   onLinkDropped?: (ref: NativeSessionRef) => void;
 }
 
 const hostRef = (ref: NativeSessionRef): HostRef => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId];
 export function readHostedJournalKey(stateDir: string, ref: NativeSessionRef, currentInstanceId?: string): string | undefined {
+  return readHostedJournalKeys(stateDir, ref, currentInstanceId)[0];
+}
+function readHostedJournalKeys(stateDir: string, ref: NativeSessionRef, currentInstanceId?: string, historical = false): string[] {
   const native = hostRef(ref);
   try {
     return inspectReadOnly(join(stateDir, 'session-host', 'registry.sqlite'), db => {
@@ -135,12 +139,13 @@ export function readHostedJournalKey(stateDir: string, ref: NativeSessionRef, cu
       const bound = matches.filter(row => row.create_operation_id !== null);
       if (active.length > 1 || (!active.length && bound.length > 1)) throw new HostError('identity_mismatch');
       const current = active[0] ?? bound[0] ?? matches.find(row => row.host_key === sessionKey(native));
-      if (!current || (currentInstanceId !== undefined && current.instance_id !== currentInstanceId)) return undefined;
+      if (!current || (currentInstanceId !== undefined && current.instance_id !== currentInstanceId))
+        return historical ? matches.map(row => string(row.host_key, 'host key')) : [];
       if (current.protocol_version !== null && current.protocol_version !== 1) throw new HostError('version_mismatch');
-      return string(current.host_key, 'host key');
+      return [string(current.host_key, 'host key')];
     }, true);
   } catch (error) {
-    if (errno(error, 'ENOENT')) return undefined;
+    if (errno(error, 'ENOENT')) return [];
     throw error;
   }
 }
@@ -185,6 +190,10 @@ function dispatchArgs(guard: DispatchGuard): Fields {
 
 type Method = Exclude<keyof PlatformPort, 'provider'>;
 type Result<K extends Method> = Awaited<ReturnType<NonNullable<PlatformPort[K]>>>;
+export interface HostedInputOrigin {
+  hostKey: string; originInstanceId: string; originSubscriptionId: string | null;
+  businessDigest: string; wireDigest: string; rpcDeadlineMs: number;
+}
 type Link = {
   client: SessionHostClient;
   ref: HostRef | null;
@@ -357,7 +366,7 @@ export class HostedPlatformPort implements PlatformPort {
     });
     try {
       if (client.hello.instanceId !== instanceId) throw new HostError('identity_mismatch', 'host instance changed during launch');
-      const attached = await client.attach({ subscription_epoch: true });
+      const attached = await client.attach(this.options.capabilities ?? { subscription_epoch: true });
       if (attached.mode === 'replay' && (pending.at(-1)?.seq ?? cursor?.seq ?? 0) < attached.barrierSeq) {
         // The attach reply and replay frames can arrive in separate socket reads.
         if (failure) throw failure;
@@ -487,9 +496,9 @@ export class HostedPlatformPort implements PlatformPort {
     return this.closing;
   }
 
-  private async invoke<T>(link: Link, operationId: string, kind: string, args: Fields, attachment: Uint8Array | null = null): Promise<T> {
+  private async invoke<T>(link: Link, operationId: string, kind: string, args: Fields, attachment: Uint8Array | null = null, rpcDeadlineMs?: number): Promise<T> {
     try {
-      const result = await link.client.command(operationId, kind, args, attachment);
+      const result = await link.client.command(operationId, kind, args, attachment, rpcDeadlineMs);
       if (result.state !== 'terminal') throw contractError('outcome_unknown');
       return this.providerResult<T>(result.receipt);
     } catch (error) {
@@ -549,8 +558,15 @@ export class HostedPlatformPort implements PlatformPort {
     const translator = this.translator(ref);
     const nativeGuard = guard && (translator?.guard(guard) ?? guard);
     if (translator && kind === 'respond') args = { ...args, interaction: translator.respondInteraction(args.interaction as Interaction) };
-    const receipt = await this.invoke<PlatformAcknowledgement>(link, operationId, kind,
-      { ...args, ...(nativeGuard ? dispatchArgs(nativeGuard) : {}) }, attachment);
+    const wire = { ...args, ...(nativeGuard ? dispatchArgs(nativeGuard) : {}) };
+    const rpcDeadlineMs = kind === 'input' && link.attachment.negotiatedCapabilities?.late_result
+      ? link.client.commandDeadline() : undefined;
+    if (rpcDeadlineMs !== undefined) {
+      guard?.recordHostedInput?.({ hostKey: link.client.hostKey, originInstanceId: link.attachment.instanceId,
+        originSubscriptionId: link.attachment.subscriptionId ?? null, rpcDeadlineMs,
+        businessDigest: businessCommandDigest(kind, wire, attachment), wireDigest: commandDigest(kind, wire, attachment) });
+    }
+    const receipt = await this.invoke<PlatformAcknowledgement>(link, operationId, kind, wire, attachment, rpcDeadlineMs);
     return translator ? translator.receipt(receipt) : receipt;
   }
 
@@ -580,9 +596,14 @@ export class HostedPlatformPort implements PlatformPort {
   }
   readHostedLateOperation(ref: NativeSessionRef, instanceId: string, operationId: string) {
     this.verifyRef(ref);
-    const key = readHostedJournalKey(this.options.stateDir, ref, instanceId);
-    const record = key === undefined ? undefined : SessionHostJournal.readLateOperationReadOnly(this.options.stateDir, key, operationId);
-    return record?.instanceId === instanceId ? record : undefined;
+    const { stateDir } = this.options;
+    const keys = readHostedJournalKeys(stateDir, ref, instanceId, true);
+    for (const hostKey of keys) {
+      const record = SessionHostJournal.readLateOperationReadOnly(stateDir, hostKey, operationId);
+      if (record?.instanceId === instanceId) return record.kind === 'input'
+        ? { ...record, hostKey, stored: SessionHostJournal.readOperationReadOnly(stateDir, hostKey, operationId) } : record;
+    }
+    return undefined;
   }
 
   async resume(ref: NativeSessionRef, operationId?: string) {

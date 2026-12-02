@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import {
-  checkPrivateSocket, chunkPayload, commandDigest, counter, handshakeMac, hex, hostCapabilities, HostError, joinChunks, json,
-  MAX_PAYLOAD_BYTES, negotiateHostCapabilities, nonce, object, parseHostCapabilities, parseJson, parseRef, privateDirectory, RpcWire, runtimePaths, sameRef,
-  snapshotDigest, string, verifyMac, type Challenge, type Fields, type HostRef, type RpcId, type RpcMessage, type SnapshotPage,
+  businessCommandDigest, checkPrivateSocket, chunkPayload, commandDigest, counter, handshakeMac, hex, hostCapabilities, HostError, joinChunks, json,
+  MAX_PAYLOAD_BYTES, negotiateHostCapabilities, nonce, object, optionalString, parseHostCapabilities, parseJson, parseRef, privateDirectory, RpcWire, runtimePaths, sameRef,
+  snapshotDigest, string, verifyMac, type Challenge, type Fields, type HostCapabilities, type HostRef, type RpcId, type RpcMessage, type SnapshotPage,
 } from './protocol.js';
 import { SessionHostJournal, type JournalEvent, type StoredOperation } from './journal.js';
 import type { InstanceState } from './registry.js';
@@ -73,6 +73,7 @@ export interface SessionHostServerOptions {
   secret: Uint8Array;
   journal: SessionHostJournal;
   runner: SessionHostRunner;
+  capabilities?: HostCapabilities;
   maxRingEntries?: number;
   maxRingBytes?: number;
   snapshotPageBytes?: number;
@@ -106,6 +107,7 @@ interface Peer {
 }
 interface Lease {
   token: string;
+  capabilities: HostCapabilities;
   peer: Peer;
   lastPing: number;
   snapshot?: Snapshot;
@@ -179,7 +181,11 @@ export class SessionHostServer {
         if (options.journal.getOperation(operationId)?.state !== 'unknown') {
           throw new HostError('invalid_request', 'only unknown operations can be reconciled');
         }
-        options.journal.markOperationTerminal(operationId, receipt);
+        const late = options.journal.getLateOperation(operationId);
+        if (late?.kind === 'input') options.journal.reconcileLateOperation({
+          ...late, state: 'reconciled', v1Receipt: receipt, evidence: receipt,
+        });
+        else options.journal.markOperationTerminal(operationId, receipt);
         this.lastWork = performance.now();
       },
     };
@@ -217,6 +223,8 @@ export class SessionHostServer {
       pending = true;
       this.enqueue(() => {
         try {
+          if (this.closing) return;
+          this.options.journal.escalateExpiredLateOperations(Date.now());
           const now = performance.now();
           if (this.canRetire() && (this.isRetired() || now - this.lastWork >= this.idleTimeoutMs)) {
             this.startClose();
@@ -452,7 +460,7 @@ export class SessionHostServer {
     return {
       version: 1, instanceId: this.options.instanceId, ref: this.ref, releaseDir: this.options.releaseDir,
       hostNonce: challenge.hostNonce, hostMac: handshakeMac(this.options.secret, 'host', challenge),
-      capabilities: { ...this.options.runner.capabilities as object, ...hostCapabilities }, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
+      capabilities: { ...this.options.runner.capabilities as object, ...(this.options.capabilities ?? hostCapabilities) }, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
     };
   }
 
@@ -468,7 +476,7 @@ export class SessionHostServer {
     const lastSeq = p.lastSeq === null ? null : counter(p.lastSeq, 'lastSeq');
     const lastInstanceId = p.lastInstanceId === undefined ? challenge.instanceId : string(p.lastInstanceId, 'lastInstanceId');
     this.assertAttachIdentity(challenge, expectedRef);
-    const enabledCapabilities = negotiateHostCapabilities(hostCapabilities, parseHostCapabilities(p.capabilities));
+    const enabledCapabilities = negotiateHostCapabilities(this.options.capabilities ?? hostCapabilities, parseHostCapabilities(p.capabilities));
     return { challenge, expectedRef, lastSeq, lastInstanceId, enabledCapabilities };
   }
 
@@ -504,7 +512,7 @@ export class SessionHostServer {
     this.controlGeneration = controlGeneration;
     const previous = this.lease;
     const lease: Lease = {
-      token: randomUUID(), peer, lastPing: performance.now(), deliveredSeq: replay ? lastSeq : 0,
+      token: randomUUID(), capabilities: enabledCapabilities, peer, lastPing: performance.now(), deliveredSeq: replay ? lastSeq : 0,
       ...(snapshot ? { snapshot } : {}),
     };
     this.lease = lease;
@@ -537,7 +545,7 @@ export class SessionHostServer {
     const lease = this.requireLease(peer, p);
     switch (method) {
       case 'command':
-        this.reply(peer, id, await this.command(p));
+        this.reply(peer, id, await this.command(p, lease));
         break;
       case 'query':
         this.reply(peer, id, await this.query(p));
@@ -604,7 +612,7 @@ export class SessionHostServer {
     return { result };
   }
 
-  private async command(p: Fields): Promise<StoredOperation> {
+  private async command(p: Fields, lease: Lease): Promise<StoredOperation> {
     this.validateCommandScope(p);
     const operationId = string(p.operationId, 'operationId');
     const kind = string(p.kind, 'kind');
@@ -615,16 +623,39 @@ export class SessionHostServer {
     const digest = hex(p.digest, 'digest');
     if (commandDigest(kind, p.args, attachment) !== digest) throw new HostError('invalid_request', 'command digest mismatch');
     const journal = this.options.journal;
+    const late = kind === 'input' && lease.capabilities.late_result ? {
+      operationId, kind, businessDigest: businessCommandDigest(kind, p.args, attachment), wireDigest: digest,
+      instanceId: this.options.instanceId, targetTurnId: optionalString(object(p.args).turnId, 'turnId'),
+      subscriptionId: optionalString(p.subscriptionId, 'subscriptionId'),
+      rpcDeadlineMs: counter(p.rpcDeadlineMs, 'rpcDeadlineMs', 1),
+    } : undefined;
     const previous = journal.getOperation(operationId);
+    const recorded = late && journal.getLateOperation(operationId);
+    if (recorded) {
+      if (recorded.kind !== kind || recorded.businessDigest !== late.businessDigest || recorded.targetTurnId !== late.targetTurnId ||
+          recorded.instanceId !== late.instanceId || recorded.subscriptionId !== late.subscriptionId) {
+        throw new HostError('invalid_request', 'operation ID business intent mismatch');
+      }
+      if (!previous) throw new Error('missing v1 operation projection');
+      return previous;
+    }
     if (previous) {
       if (previous.digest !== digest) throw new HostError('invalid_request', 'operation ID digest mismatch');
       return previous;
     }
     const command = { operationId, kind, args: p.args, attachment };
     this.options.runner.validateCommand?.(command);
-    const prepared = journal.prepareOperation(operationId, digest, kind);
-    if (!prepared.created) return prepared.operation;
-    journal.markOperationSubmitted(operationId);
+    if (late) {
+      const subscriptionId = lease.capabilities.subscription_epoch
+        ? (this.state.data as { subscriptionId?: string } | null)?.subscriptionId : undefined;
+      if (late.subscriptionId !== (subscriptionId ?? null)) throw new HostError('fenced', 'input subscription changed');
+      journal.prepareLateOperation(late);
+      journal.markLateOperationSubmitted(operationId);
+    } else {
+      const prepared = journal.prepareOperation(operationId, digest, kind);
+      if (!prepared.created) return prepared.operation;
+      journal.markOperationSubmitted(operationId);
+    }
     this.commandInFlight = true;
     this.lastWork = performance.now();
     try {
@@ -632,10 +663,13 @@ export class SessionHostServer {
       if (Buffer.byteLength(json(receipt)) > MAX_PAYLOAD_BYTES - 64 * 1024) {
         throw new HostError('invalid_request', 'provider receipt too large');
       }
-      journal.markOperationTerminal(operationId, receipt);
+      if (late) journal.reconcileLateOperation({ ...late, state: receipt && typeof receipt === 'object' &&
+        'providerRejection' in receipt ? 'rejected' : 'confirmed', v1Receipt: receipt, evidence: receipt });
+      else journal.markOperationTerminal(operationId, receipt);
       return { state: 'terminal', digest, receipt };
     } catch (error) {
-      journal.markOperationUnknown(operationId, { code: 'outcome_unknown', message: 'provider submission requires reconciliation' });
+      if (late) journal.markLateOperationWaiting(operationId);
+      else journal.markOperationUnknown(operationId, { code: 'outcome_unknown', message: 'provider submission requires reconciliation' });
       this.report(error);
       throw new HostError('outcome_unknown');
     } finally {
