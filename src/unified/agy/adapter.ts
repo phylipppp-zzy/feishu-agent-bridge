@@ -9,6 +9,7 @@ import type {
 } from '../adapter.js';
 import type { ContextUsageInfo } from '../context-usage.js';
 import { readAgyContextUsage } from '../context-usage.js';
+import { isSubagentActiveStatus } from '../turn-progress-card.js';
 import {
   readAgySummaryHierarchy,
   readSafeTranscriptTail,
@@ -401,10 +402,7 @@ export class AgyAdapter implements PlatformPort {
       const activeChildren = hierarchy.activeDescendantsByRoot.get(id)?.length ?? 0;
       const activeDelegates = readDelegatedSessionActivity(id, project, {
         ...(dbPath === undefined ? {} : { summariesDbPath: dbPath }), nowMs: now,
-      }).some(item => {
-        const status = item.status.trim().toLowerCase();
-        return !status || ['queued', 'busy'].includes(status) || status.includes('running');
-      });
+      }).some(item => isSubagentActiveStatus(item.status));
       if (activeChildren > 0 || activeDelegates) this.hostedDelegated.add(id);
       else this.hostedDelegated.delete(id);
     } catch {
@@ -1444,10 +1442,7 @@ export class AgyAdapter implements PlatformPort {
           ...(dbPath !== undefined ? { summariesDbPath: dbPath } : {}),
           nowMs: now,
         });
-        const hasActiveDelegated = delegated.some(item => {
-          const s = item.status.trim().toLowerCase();
-          return !s || s === 'running' || s === 'queued' || s === 'busy' || s.includes('running');
-        });
+        const hasActiveDelegated = delegated.some(item => isSubagentActiveStatus(item.status));
         if (hasActiveDelegated) continue;
       }
 

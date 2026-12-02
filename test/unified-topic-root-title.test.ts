@@ -124,7 +124,7 @@ for (const rejectedWith of ['response', 'axios error'] as const) {
           subtitle: { tag: 'plain_text', content: '/tmp · 空闲' },
           text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: 'Codex' }, color: 'turquoise' }],
         },
-        body: { elements: [{ tag: 'markdown', content: '**旧话题的真实标题**\nCodex · `/tmp` · 空闲\n控制方：⚪ 未接管（发消息自动接入） · 会话 `s`' }] },
+        body: { elements: [{ tag: 'markdown', content: '**旧话题的真实标题**\nCodex · `/tmp` · 空闲\n控制方：⚪ 未接管（发消息自动接入）' }] },
       });
       assert.ok(requests.every(request => request.path.message_id === 'legacy-root'));
 

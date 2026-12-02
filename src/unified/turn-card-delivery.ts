@@ -493,7 +493,8 @@ export class TurnCardDelivery {
     const terminal = isTerminalTurn(status);
     const start = timing?.startedMs ?? timestampMs(input.turn?.startedAt) ?? prior?.startedAtMs ?? null;
     const end = timing?.endedMs ?? timestampMs(input.turn?.endedAt) ?? prior?.endedAtMs ?? null;
-    const duration = terminal && start !== null && end !== null && end >= start ? end - start : null;
+    const duration = start === null ? null : !terminal ? Math.max(0, Date.now() - start)
+      : end !== null && end >= start ? end - start : null;
     let files: Artifact[] = [];
     if (message && terminal) {
       try { files = await this.service.findRegisteredReplyFiles?.(sessionId, message.blocks) ?? []; }
@@ -692,7 +693,8 @@ export class TurnCardDelivery {
       await this.deliveryState(old.delivery) === 'sent') return 'ready';
     const card = turnProcessCard(state);
     const signature = payloadDigest(card);
-    const contentSignature = payloadDigest([status, card]);
+    // A duration-only change must never turn a heartbeat into a Feishu PATCH.
+    const contentSignature = payloadDigest([status, terminal ? card : { ...card, footer: state.startedAtMs }]);
     const heartbeat = () => {
       const start = state.startedAtMs;
       if (!terminal && sessionConnected && start !== null) {
@@ -700,7 +702,7 @@ export class TurnCardDelivery {
       }
     };
     if (!terminal && !pending && old?.status === status && staleDeliveries.length === 0 &&
-      (old.signature === signature || (!terminal && old.status === 'running' && old.content_signature === contentSignature))) {
+      (old.signature === signature || old.content_signature === contentSignature)) {
       if (old.dirty || !old.content_signature) this.saveView(key, { ...old, dirty: 0, content_signature: contentSignature });
       heartbeat();
       return 'ready';

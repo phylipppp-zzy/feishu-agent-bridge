@@ -29,7 +29,7 @@ import { AgyQuotaClient, type AgyQuotaSnapshot } from './agy-quota.js';
 import { AgyAcpTransport } from './agy-transport.js';
 import { agyFileFingerprint } from './agy/catalog-summaries.js';
 import { resolveAgySummariesDbPaths } from './agy/catalog-types.js';
-import { defaultAgyConversationsDir, readAgyNativeStepActivity, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
+import { createCachedAgyHolderReader, defaultAgyConversationsDir, readAgyNativeStepActivity, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
 import { AgyCliWaitingDetector } from './agy/cli-waiting-detector.js';
 import { readDelegatedSessionActivity } from './agy/delegated-status.js';
 import { readReadonlyAgyLiveTurn } from './agy/readonly-live-turn.js';
@@ -271,14 +271,10 @@ export class UnifiedRuntime {
         const allowedProjectRoots = options.allowedProjectRoots ?? config.allowedProjectRoots ?? [];
         const agyConfig = config.agy;
         const agyConversationsDir = agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir);
-        let agyHoldersCache: { at: number; map: Map<string, AgySessionHolder[]> } | null = null;
+        const getCachedAgyHolders = createCachedAgyHolderReader(() => scanAgySessionHolders(agyConversationsDir));
         const readAgySessionHolder = (session: Session): AgySessionHolder | null => {
           if (session.native.provider !== 'agy') return null;
-          const now = Date.now();
-          if (!agyHoldersCache || now - agyHoldersCache.at > 1500) {
-            agyHoldersCache = { at: now, map: scanAgySessionHolders(agyConversationsDir) };
-          }
-          const holders = agyHoldersCache.map.get(session.native.nativeSessionId) ?? [];
+          const holders = getCachedAgyHolders().get(session.native.nativeSessionId) ?? [];
           return holders.find(h => h.kind === 'external_cli') ?? holders[0] ?? null;
         };
         if (options.runtimeObservationShadow !== false) {
@@ -301,13 +297,14 @@ export class UnifiedRuntime {
           readAgyStatus: () => collectAgyStatusSnapshot({
             ...(agyConfig?.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
             ...(agyConfig?.brainDir !== undefined ? { brainDir: agyConfig.brainDir } : {}),
-            conversationsDir: agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir),
+            conversationsDir: agyConversationsDir, scanHolders: getCachedAgyHolders,
           }),
           ...(agyConfig && agyConfig.enabled !== false ? {
             readActiveSubagents: (session: Session) => {
               if (session.native.provider !== 'agy') return undefined;
               return readDelegatedSessionActivity(session.native.nativeSessionId, session.project, {
                 ...(agyConfig.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
+                conversationsDir: agyConversationsDir,
               });
             },
             readReadonlyLiveTurn: (session: Session) => {
@@ -315,7 +312,7 @@ export class UnifiedRuntime {
               return readReadonlyAgyLiveTurn(session.native.nativeSessionId, session.project, {
                 ...(agyConfig.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
                 ...(agyConfig.brainDir !== undefined ? { brainDir: agyConfig.brainDir } : {}),
-                conversationsDir: agyConfig.conversationsDir ?? defaultAgyConversationsDir(agyConfig.brainDir),
+                conversationsDir: agyConversationsDir, scanHolders: getCachedAgyHolders,
               });
             },
           } : {}),
