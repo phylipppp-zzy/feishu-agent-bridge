@@ -969,13 +969,13 @@ export class UnifiedCore implements UnifiedService {
         current = target;
       };
       if (isHostedContinuity(port) && port.probe && port.attachHosted) {
-        const unfinished = this.store.hasUnfinishedSessionWork(id);
+        const unfinished = this.store.hasColdRestoreWork(id);
+        const prior = this.store.getHostedCursor(id);
         this.pendingHostedVerification.add(id);
         this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
         const probe = await port.probe(current.native);
         if (probe.status !== 'alive' && this.reconcileHostedRetirement(current, port)) return 'skipped';
         if (probe.status === 'alive') {
-          const prior = this.store.getHostedCursor(id);
           const verified = await this.commitHostedAttachment(current, port, async () =>
             await stillAuthorized() && this.authorize(identity, this.store.getSession(id), 'attachSession'), probe);
           current = this.store.getSession(id);
@@ -990,7 +990,17 @@ export class UnifiedCore implements UnifiedService {
         this.survivedHostedRestore.delete(id);
         if (this.closed || !await stillAuthorized() || !this.authorize(identity, this.store.getSession(id), 'attachSession') ||
             this.store.isDetached(id) || this.store.recoveryQuarantined(id) || (this.canDiscover && !this.canDiscover(current))) return skip();
-        const coldRestore = restartResumeCandidate || unfinished || this.store.hasUnfinishedSessionWork(id) || (!skipIdleColdRestore && probe.status !== 'alive');
+        const coldRestore = restartResumeCandidate || unfinished || this.store.hasColdRestoreWork(id) ||
+          (!skipIdleColdRestore && probe.status !== 'alive') ||
+          this.store.unsettledHostedOperationIds(id).some(operationId => {
+            const command = this.store.getHostedCommand(operationId);
+            const instanceId = command?.originInstanceId ?? probe.instanceId ?? prior?.instanceId;
+            return !!instanceId && (
+              !!port.readHostedReceipt?.(current.native, instanceId, operationId) ||
+              (!!command && !!port.readHostedLateOperation?.(current.native, instanceId, operationId)) ||
+              (!port.readHostedReceipt && !!port.readHostedInputReceipt?.(current.native, instanceId, operationId))
+            );
+          });
         if (coldRestore && canColdRestore && !canColdRestore()) {
           this.pendingHostedVerification.add(id);
           return 'deferred';

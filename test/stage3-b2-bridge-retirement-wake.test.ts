@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -314,5 +316,163 @@ else {
       const snapshot = attached.snapshot?.state.data as HostedLiveSnapshot;
       assert.equal(snapshot.session?.control.reason, 'provider host exited');
     } finally { await replacement.close?.(); }
+  });
+
+  function seedUnknownApproval(runtime: UnifiedRuntime, id: string) {
+    const session = runtime.store.getSession(id);
+    const operationId = 'old-approval';
+    const context = { identity, operationId, idempotencyKey: operationId, targetId: id,
+      expectedRevision: session.revision, controlGeneration: session.control.generation };
+    // A legacy outbox receipt can outlive the original request and its turn.
+    runtime.store.registerOperation(context, 'resolveInteraction', {
+      context, interactionId: 'expired-approval', toolInputDigest: 'digest',
+      expectedConnectionGeneration: runtime.store.connectionGeneration(id),
+      answer: { kind: 'approval', decision: 'allow', scope: 'this_request' },
+    });
+    using db = new DatabaseSync(runtime.config.coreDb);
+    db.prepare("UPDATE outbox SET state='in_flight' WHERE operation_id=?").run(operationId);
+    return runtime.store.markResponseDeliveryUnknown(operationId);
+  }
+
+  async function seedExitedHostJournal(root: string, operationId: string) {
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const exited = once(child, 'exit');
+    const pid = child.pid;
+    const stamp = pid === undefined ? null : processStamp(pid);
+    child.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+    assert.ok(pid !== undefined && stamp);
+    assert.equal(isStampedProcessAlive({ pid, ...stamp }), false);
+    const instanceId = randomUUID();
+    const registry = new SessionHostRegistry(root);
+    try {
+      assert.equal(registry.reserveKeyForRef(tuple), key);
+      registry.upsertInstance(key, { ...stamp, pid, unit: null, releaseDir: root, protocolVersion: 1, provider,
+        sessionId: nativeSessionId, hostId, serviceId, instanceId, startedAt: new Date().toISOString(),
+        keyId: sha256(Buffer.from(nonce(), 'hex')) }, 'closed');
+    } finally { registry.close(); }
+    const journal = new SessionHostJournal(root, key);
+    try {
+      journal.prepareOperation(operationId, 'a'.repeat(64), 'respond');
+      journal.markOperationSubmitted(operationId);
+      journal.markOperationUnknown(operationId, { code: 'outcome_unknown' });
+    } finally { journal.close(); }
+    return instanceId;
+  }
+
+  for (const evidence of ['none', 'running', 'restart_interrupted', 'stopped', 'completed', 'journal'] as const) {
+    test(`historical approval unknown with ${evidence} recovery evidence`, async t => {
+      const f = fixture(t);
+      let runtime = f.start();
+      const passive = (await adapter(f.root).read(ref)).session;
+      const session: Session = { ...passive, status: 'idle', control: {
+        ...passive.control, owner: serviceId, input: 'available', generation: 1,
+      } };
+      const id = session.sessionId;
+      runtime.store.attachSession({ identity, operationId: 'legacy-attach', idempotencyKey: 'legacy-attach',
+        targetId: id, expectedRevision: 0, controlGeneration: 0 }, session, { mode: 'interactive' }, 1);
+      runtime.channel.importMigrationBinding('legacy-binding', { destination, sessionId: id, bindingId: 'legacy', owner: identity });
+      {
+        using db = new DatabaseSync(runtime.config.channelDb);
+        db.prepare("UPDATE channel_bindings SET access_mode='interactive' WHERE destination=?").run(destination);
+      }
+      const approval = seedUnknownApproval(runtime, id);
+      let exitedInstance: string | undefined;
+      if (evidence === 'journal') {
+        exitedInstance = await seedExitedHostJournal(f.root, approval.operationId);
+      } else if (evidence !== 'none') {
+        const now = new Date().toISOString();
+        const turn = { turnId: 'old-turn', sessionId: id, inputId: null,
+          startedAt: now, endedAt: null, model: null, outputIds: [] };
+        const status = evidence === 'restart_interrupted' ? 'failed' : evidence === 'completed' ? 'completed' : 'running';
+        runtime.store.putTurn({ ...turn, status, endedAt: status === 'running' ? null : now });
+        if (evidence === 'stopped') {
+          const op = await f.send(runtime, 'user-stop', { action: 'legacy_stop' }) as { operationId: string };
+          assert.ok(op.operationId);
+          assert.equal(runtime.store.claimOutbox(op.operationId), true);
+          runtime.store.markDeliveryUnknown(op.operationId);
+          runtime.store.putTurn({ ...turn, status: 'interrupted', endedAt: now });
+        }
+        if (evidence !== 'running') runtime.channel.recordRestartResumeCandidate(id, destination, identity, Date.now(), {
+          reason: 'restart_interrupted', turnId: turn.turnId, connectionGeneration: 1,
+        });
+      }
+      await f.stop(runtime);
+
+      const expectColdLoad = evidence === 'running' || evidence === 'restart_interrupted' || evidence === 'journal';
+      const expectPrompt = evidence === 'restart_interrupted';
+      let recoveredInstance: string | undefined;
+      for (let boot = 0; boot < 2; boot++) {
+        const port = f.makePort();
+        const attaches = t.mock.fn(port.attachHosted!);
+        runtime = f.start(new Proxy(port, { get(target, method) {
+          return method === 'attachHosted' ? attaches : Reflect.get(target, method);
+        } }));
+        const probe = await port.probe!(ref);
+        assert.equal(probe.status,
+          boot > 0 && expectColdLoad ? 'alive' : evidence === 'journal' ? 'dead' : 'absent');
+        if (boot === 0 && exitedInstance) {
+          assert.equal(probe.instanceId, exitedInstance);
+          assert.equal(port.readHostedReceipt!(ref, exitedInstance, approval.operationId)?.state, 'unknown');
+        }
+        await runtime.restoreBindings();
+        const hostError = join(f.root, 'host-error.log');
+        assert.equal(existsSync(hostError), false, existsSync(hostError) ? readFileSync(hostError, 'utf8') : undefined);
+        assert.equal(attaches.mock.callCount() > 0, expectColdLoad, 'startup attach');
+        if (expectColdLoad) {
+          assert.equal(runtime.core.isPendingHostedVerification(id), false);
+          const live = await port.probe!(ref);
+          assert.equal(live.status, 'alive');
+          if (boot === 0) {
+            assert.ok(live.instanceId);
+            assert.notEqual(live.instanceId, exitedInstance);
+            recoveredInstance = live.instanceId;
+          } else {
+            assert.equal(live.instanceId, recoveredInstance);
+            assert.equal(runtime.core.didHostedSessionSurvive(id), true);
+          }
+        }
+        runtime.setProviderReady(provider, true);
+        runtime.setProviderReady(provider, false);
+        runtime.setProviderReady(provider, true);
+        const reconnect = await runtime.restoreProviderAfterReconnect(provider);
+        assert.deepEqual(reconnect, { restored: expectColdLoad ? [id] : [], failed: [] });
+        await runtime.core.dispatchPending();
+        assert.deepEqual(runtime.store.getOperation(approval.operationId), approval);
+        assert.equal(runtime.store.getOutbox(approval.operationId).state, 'unknown');
+        assert.equal(runtime.store.hasUnfinishedSessionWork(id), true);
+        assert.equal(runtime.store.hasInteractiveIntent(id), true);
+        assert.equal(runtime.channel.accessMode(destination), 'interactive');
+        assert.equal(runtime.store.recoveryQuarantined(id), false);
+        if (expectColdLoad) {
+          const lines = f.lines();
+          assert.deepEqual(lines.slice(0, 2), ['launch', 'load']);
+          const prompts = lines.slice(2);
+          assert.equal(prompts.length, expectPrompt ? 1 : 0);
+          if (expectPrompt) assert.match(prompts[0]!, /^input:.*重启恢复/);
+        } else {
+          assert.equal(attaches.mock.callCount(), 0, 'startup and reconnect must leave the host absent');
+          assert.equal(existsSync(join(f.root, 'native.log')), false);
+        }
+        await f.stop(runtime);
+      }
+    });
+  }
+
+  test('a live idle host transfers its lease without reloading native control', async t => {
+    const f = fixture(t);
+    let runtime = f.start();
+    const id = await f.seed(runtime);
+    const previous = f.instance();
+    const owner = runtime.store.getSession(id).control.owner;
+    await f.stop(runtime);
+    runtime = f.start();
+    await runtime.restoreBindings();
+    assert.equal(runtime.core.didHostedSessionSurvive(id), true);
+    assert.equal(runtime.store.getHostedCursor(id)?.instanceId, previous.instanceId);
+    assert.equal(runtime.store.getSession(id).control.owner, owner);
+    assert.equal(runtime.store.hasInteractiveIntent(id), true);
+    assert.equal(runtime.store.recoveryQuarantined(id), false);
+    assert.deepEqual(f.lines(), ['launch', 'load']);
   });
 }
