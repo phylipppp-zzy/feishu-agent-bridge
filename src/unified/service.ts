@@ -130,6 +130,8 @@ export class UnifiedCore implements UnifiedService {
   onAcceptedObservation?: (observation:PlatformObservation)=>void;
   private readonly unsubscribe: Array<() => void> = [];
   private readonly pendingHostedVerification = new Set<string>();
+  private readonly retiredHostedSessions = new Set<string>();
+  private readonly hostedWakes = new Map<string, { source: Session; ready: Promise<number> }>();
   private readonly survivedHostedRestore = new Set<string>();
   private dispatchStopped = false;
   onHostedVerificationRequired?: (sessionId: string) => void;
@@ -138,6 +140,36 @@ export class UnifiedCore implements UnifiedService {
     try { this.onHostedRuntimeEvent?.(event); } catch { /* Passive observation must not affect continuity. */ }
   }
   isPendingHostedVerification(id: string): boolean { return this.pendingHostedVerification.has(id); }
+  isHostedRetired(id: string): boolean { return this.retiredHostedSessions.has(id); }
+  reconcileHostedRetirements(): void {
+    for (const id of this.store.pendingHostedRetirementExits()) {
+      const session = this.store.getSession(id);
+      const port = this.providers.get(session.native.provider);
+      if (port) this.reconcileHostedRetirement(session, port);
+    }
+  }
+  private reconcileHostedRetirement(session: Session, port: PlatformPort): boolean {
+    const id = session.sessionId;
+    const cursor = this.store.getHostedCursor(id);
+    if (!cursor || !isHostedContinuity(port) || !port.readHostedRetirement) return false;
+    let evidence;
+    try {
+      evidence = port.readHostedRetirement(session.native, cursor.instanceId);
+    } catch {
+      this.observationFailure = 'hosted retirement evidence could not be verified; replay required';
+      return false;
+    }
+    if (!evidence || !this.store.recordHostedRetirement(id, evidence)) return false;
+    const alreadyRetired = this.retiredHostedSessions.has(id);
+    this.retiredHostedSessions.add(id);
+    this.pendingHostedVerification.delete(id);
+    this.survivedHostedRestore.delete(id);
+    if (!alreadyRetired) {
+      this.onRecoveryReconciled?.(id);
+      this.publishHostedRuntimeEvent({ source: 'reset', sessionId: id });
+    }
+    return true;
+  }
   didHostedSessionSurvive(id: string): boolean { return this.survivedHostedRestore.has(id); }
   isHostedProvider(provider: Provider): boolean {
     const port = this.providers.get(provider);
@@ -176,6 +208,14 @@ export class UnifiedCore implements UnifiedService {
       if (isHostedContinuity(port) || reconnects || port.requiresControlRecovery) for (const current of store.listSessions()) {
         if (current.native.provider !== port.provider) continue;
         if (isHostedContinuity(port)) {
+          const retirement = store.getHostedRetirement(current.sessionId);
+          const cursor = store.getHostedCursor(current.sessionId);
+          if (retirement && (!cursor || cursor.instanceId === retirement.instanceId)) {
+            this.retiredHostedSessions.add(current.sessionId);
+            continue;
+          }
+          if (retirement) store.clearHostedRetirement(current.sessionId, retirement.retireId);
+          if (cursor && this.reconcileHostedRetirement(current, port)) continue;
           const offset = store.getHostedGenerationOffset(current.sessionId);
           if (offset) port.setHostedGenerationOffset?.(current.native, offset);
           if (store.hasHostedCursor(current.sessionId) || store.hasInteractiveIntent(current.sessionId) || current.control.input === 'available') {
@@ -193,7 +233,8 @@ export class UnifiedCore implements UnifiedService {
         port.setHostedDisconnectHandler(ref => {
           if (this.closed || this.dispatchStopped) return;
           const session = this.store.findSession(ref);
-          if (session) this.fenceHostedSession(session.sessionId);
+          if (!session) return;
+          if (!this.reconcileHostedRetirement(session, port)) this.fenceHostedSession(session.sessionId);
         });
         this.unsubscribe.push(() => port.setHostedDisconnectHandler?.(undefined));
       }
@@ -239,11 +280,11 @@ export class UnifiedCore implements UnifiedService {
   }
   close(): void { this.closed=true;for (const off of this.unsubscribe) off(); }
   private port(session: Session): PlatformPort { return this.providers.get(session.native.provider) ?? fail('temporarily_unavailable', 'provider unavailable'); }
-  private check(context: WriteContext, action: string): Session {
+  private check(context: WriteContext, action: string, allowRetired = false): Session {
     if (this.closed) return fail('temporarily_unavailable', 'core closed');
     const session = this.store.getSession(context.targetId);
     if (!this.authorize(context.identity, session, action)) return fail('unauthorized');
-    if (this.hostedWritesFenced(session, action)) return fail('temporarily_unavailable', 'hosted continuity verification pending');
+    if ((!allowRetired || !this.isHostedRetired(session.sessionId)) && this.hostedWritesFenced(session, action)) return fail('temporarily_unavailable', 'hosted continuity verification pending');
     if(this.unavailableProviders.has(session.native.provider) && ['attachSession','submitInput','resolveInteraction','interruptTurn','requestControl','releaseControl','updateSessionSettings','archiveSession'].includes(action)) return fail('temporarily_unavailable','provider unavailable');
     if (this.store.recoveryQuarantined(session.sessionId)) return fail('control_conflict',recoveryAttachRequired);
     return session;
@@ -458,21 +499,23 @@ export class UnifiedCore implements UnifiedService {
     const ref = {provider,hostId,serviceId,nativeSessionId};
     const port = this.providers.get(provider) ?? fail('temporarily_unavailable');
     let existingAttachment=this.store.findSession(ref);
+    let retirement = existingAttachment && this.store.getHostedRetirement(existingAttachment.sessionId);
     const quarantine=existingAttachment && this.store.getRecoveryQuarantine(existingAttachment.sessionId);
     if (quarantine && (request.payload.mode!=='interactive' || !allowQuarantineRecovery || request.context.operationId.startsWith('restore:'))) return fail('control_conflict',recoveryAttachRequired);
-    if (!quarantine && request.payload.mode === 'interactive' && existingAttachment &&
+    if (!retirement && !quarantine && request.payload.mode === 'interactive' && existingAttachment &&
         this.store.hasInteractiveIntent(existingAttachment.sessionId) && this.hostedWritesFenced(existingAttachment)) {
       const outcome = await this.restoreInteractiveInSerial(existingAttachment.sessionId, request.context.identity,
         async () => !stillAuthorized || await stillAuthorized());
       if (outcome === 'restored') return this.store.reuseAttachedSession(request.context, this.store.getSession(existingAttachment.sessionId), request.payload);
       existingAttachment = this.store.getSession(existingAttachment.sessionId);
+      retirement = this.store.getHostedRetirement(existingAttachment.sessionId);
       if (this.pendingHostedVerification.has(existingAttachment.sessionId)) return fail('temporarily_unavailable', 'hosted continuity verification pending');
     }
-    if(!quarantine && existingAttachment && !this.store.isDetached(existingAttachment.sessionId) && ((request.payload.mode==='read_only' && existingAttachment.control.reason!=='discovered session is not attached') || (request.payload.mode==='interactive' && existingAttachment.control.input==='available' && existingAttachment.status!=='read_only'))) {
+    if(!quarantine && existingAttachment && !this.store.isDetached(existingAttachment.sessionId) && ((request.payload.mode==='read_only' && existingAttachment.control.reason!=='discovered session is not attached') || (!retirement && request.payload.mode==='interactive' && existingAttachment.control.input==='available' && existingAttachment.status!=='read_only'))) {
       if ((this.canDiscover && !this.canDiscover(existingAttachment)) || !this.authorize(request.context.identity,existingAttachment,'attachSession')) return fail('unauthorized');
       return this.store.reuseAttachedSession(request.context,existingAttachment,request.payload);
     }
-    let observed = await port.read(ref);
+    let observed = retirement && isHostedContinuity(port) ? await readHostedLocal(port, ref) : await port.read(ref);
     if (payloadDigest(observed.session.native) !== payloadDigest(ref)) return fail('invalid_request','provider returned wrong native session');
     const existing = this.store.findSession(ref); if (existing && existing.project !== observed.session.project) return fail('unauthorized','session project changed'); const candidate: Session = {...observed.session, sessionId:existing?.sessionId ?? sessionIdFor(ref), native:ref};
     if ((this.canDiscover && !this.canDiscover(candidate)) || !this.authorize(request.context.identity,candidate,'attachSession')) return fail('unauthorized');
@@ -503,6 +546,11 @@ export class UnifiedCore implements UnifiedService {
       if (openHostedLink) {
         if (!port.attachHosted) return fail('temporarily_unavailable', 'hosted continuity unavailable');
         if (existing) {
+          if (this.store.getHostedRetirement(existing.sessionId)?.state === 'confirmed' &&
+              (!this.reconcileHostedRetirement(existing, port) ||
+                this.store.getHostedRetirement(existing.sessionId)?.state !== 'cold')) {
+            return fail('temporarily_unavailable', 'retired host is still exiting');
+          }
           this.store.abandonHostedSession(existing.sessionId);
           this.publishHostedRuntimeEvent({ source: 'reset', sessionId: existing.sessionId });
           port.setHostedGenerationOffset?.(ref, null);
@@ -861,6 +909,11 @@ export class UnifiedCore implements UnifiedService {
         return fail('temporarily_unavailable', 'hosted session disconnected during barrier acknowledgement');
       }
       if (recoveryGeneration !== undefined) this.store.clearHostedRecoveryQuarantine(id, recoveryGeneration);
+      const retirement = this.store.getHostedRetirement(id);
+      if (retirement && retirement.instanceId !== attachment.instanceId) {
+        this.store.clearHostedRetirement(id, retirement.retireId);
+        this.retiredHostedSessions.delete(id);
+      }
       this.pendingHostedVerification.delete(id);
       this.preResumeRecoveryFailures.delete(id);
       if (this.onHostedRuntimeEvent) this.publishHostedRuntimeEvent({
@@ -872,6 +925,13 @@ export class UnifiedCore implements UnifiedService {
       this.publishObservations(accepted);
       return true;
     } catch (error) {
+      if (this.reconcileHostedRetirement(this.store.getSession(id), port)) throw error;
+      const retirement = this.store.getHostedRetirement(id);
+      const cursor = this.store.getHostedCursor(id);
+      if (retirement && cursor && cursor.instanceId !== retirement.instanceId) {
+        this.store.clearHostedRetirement(id, retirement.retireId);
+        this.retiredHostedSessions.delete(id);
+      }
       const release = resumedAttachment?.releaseOnRevocation;
       let released = false;
       if (release) {
@@ -890,6 +950,7 @@ export class UnifiedCore implements UnifiedService {
     const resumeAttempt: ResumeAttempt = { started: false };
     const skip = () => { this.recoverSkippedHostedSession(id); return 'skipped' as const; };
     try {
+      if (this.isHostedRetired(id)) return 'skipped';
       if (!this.store.hasInteractiveIntent(id) || this.store.isDetached(id) || this.store.recoveryQuarantined(id) || !await stillAuthorized()) return skip();
       let current=this.store.getSession(id);
       if (!this.authorize(identity,current,'attachSession') || (this.canDiscover && !this.canDiscover(current))) return skip();
@@ -905,6 +966,7 @@ export class UnifiedCore implements UnifiedService {
         this.pendingHostedVerification.add(id);
         this.publishHostedRuntimeEvent({ source: 'disconnect', sessionId: id });
         const probe = await port.probe(current.native);
+        if (probe.status !== 'alive' && this.reconcileHostedRetirement(current, port)) return 'skipped';
         if (probe.status === 'alive') {
           const prior = this.store.getHostedCursor(id);
           const verified = await this.commitHostedAttachment(current, port, async () =>
@@ -954,6 +1016,7 @@ export class UnifiedCore implements UnifiedService {
       this.preResumeRecoveryFailures.delete(id);
       return 'restored';
     } catch(error) {
+      if (this.isHostedRetired(id)) return 'skipped';
       if (resumeAttempt.started && !this.store.recoveryQuarantined(id)) {
         this.preResumeRecoveryFailures.delete(id);
         const current=this.store.getSession(id), connection=this.store.connectionGeneration(id);
@@ -988,20 +1051,73 @@ export class UnifiedCore implements UnifiedService {
   }
 
   async cancelQueuedInput(request: {context: WriteContext; payload:{inputId:string}}) { this.check(request.context,'cancelQueuedInput'); return this.store.cancelQueuedInput(request.context,request.payload.inputId); }
-  async requestControl(request: {context:WriteContext; payload:{owner:string; strategy:'wait'|'interrupt'}}) { const s = this.check(request.context,'requestControl'); if (request.payload.strategy !== 'wait' || s.capabilities.handoff.status !== 'available') return fail('unsupported'); return this.store.registerOperation(request.context,'requestControl',request.payload); }
+  async requestControl({ context, payload }: {context:WriteContext; payload:{owner:string; strategy:'wait'|'interrupt'}}) {
+    const action = 'requestControl';
+    const session = this.check(context, action, true);
+    if (payload.strategy !== 'wait' || session.capabilities.handoff.status !== 'available') return fail('unsupported');
+    const prior = this.store.findIdempotent(context, action, payload);
+    if (prior) return prior;
+    if (!this.isHostedRetired(session.sessionId)) return this.store.registerOperation(context, action, payload);
+    const current = await this.wakeHostedSession(session, context, action);
+    return this.store.recordWokenControl(context, payload, current);
+  }
   async releaseControl(request: {context:WriteContext; payload:{owner:string}}) { const s = this.check(request.context,'releaseControl'); if (s.control.owner !== request.payload.owner) return fail('control_conflict'); if (s.capabilities.handoff.status !== 'available') return fail('unsupported'); return this.store.registerOperation(request.context,'releaseControl',request.payload); }
   async submitInput(request: SubmitInput): Promise<Operation> {
     const valid = validateSubmitInput(request); if (!valid.ok) throw new StoreError(valid.error);
-    const s = this.check(request.context, 'submitInput');
+    let s = this.check(request.context, 'submitInput', true);
     if(request.mode==='steer' && s.native.provider!=='codex')return fail('unsupported','steer is available only for Codex');
     if (!this.inputScopeCurrent(request,s.sessionId)) return fail('control_conflict','binding changed');
     const prior = this.store.findIdempotent(request.context, 'submitInput', request); if (prior) return prior;
+    for (const block of request.blocks) if (block.type === 'artifact' && !this.store.stagedArtifact(s.sessionId,block.artifactId,block.contentVersion)) return fail('invalid_request','artifact is not staged for this session');
+    let execution = request.context;
+    if (this.isHostedRetired(s.sessionId)) {
+      if (request.mode === 'steer') return fail('interaction_expired', 'hosted subscription retired');
+      s = await this.wakeHostedSession(s, request.context, 'submitInput', request.channelScope);
+      execution = { ...execution, expectedRevision: s.revision, controlGeneration: s.control.generation };
+    }
     const capability = request.mode === 'new' ? 'send' : request.mode;
     if (this.present(s).capabilities[capability].status !== 'available') return fail('unsupported', `${capability} unavailable`);
     if (s.control.input !== 'available') return fail('control_conflict');
-    for (const block of request.blocks) if (block.type === 'artifact' && !this.store.stagedArtifact(s.sessionId,block.artifactId,block.contentVersion)) return fail('invalid_request','artifact is not staged for this session');
     if(request.mode==='steer') return this.store.registerSteer(request);
-    return this.store.registerOperation(request.context, 'submitInput', request);
+    return this.store.registerOperation(request.context, 'submitInput', request, execution);
+  }
+  private async wakeHostedSession(session: Session, context: WriteContext, action: string,
+    scope = context.channelScope): Promise<Session> {
+    const id = session.sessionId;
+    let flight = this.hostedWakes.get(id);
+    // While ACK is pending, both the cold view and the committed snapshot may be visible.
+    const admission = flight?.source.revision === context.expectedRevision ? flight.source : session;
+    if (admission.revision !== context.expectedRevision) return fail('stale_revision');
+    if (admission.control.generation !== context.controlGeneration) return fail('control_conflict');
+    const authorized = () => {
+      const current = this.store.getSession(id);
+      return !this.closed && !this.dispatchStopped && !this.store.isDetached(id) && !this.store.recoveryQuarantined(id) &&
+        !this.unavailableProviders.has(current.native.provider) && (action === 'requestControl' || this.store.hasInteractiveIntent(id)) &&
+        this.authorize(context.identity, current, action) && this.channelScopeCurrent(scope, id);
+    };
+    if (!authorized()) return fail('unauthorized', 'wake authorization changed');
+    if (!flight) {
+      const ready = this.serial(id, async () => {
+        if (!authorized()) return fail('unauthorized', 'wake authorization changed');
+        const current = this.store.getSession(id);
+        if (this.isHostedRetired(id)) {
+          const token = `wake:${randomUUID()}`;
+          await this.attachSessionInSerial({
+            context: { ...context, operationId: token, idempotencyKey: token,
+              expectedRevision: current.revision, controlGeneration: current.control.generation },
+            payload: { ...current.native, mode: 'interactive' },
+          }, { allowQuarantineRecovery: false, stillAuthorized: authorized });
+        }
+        return this.store.getSession(id).control.generation;
+      }).finally(() => this.hostedWakes.delete(id));
+      flight = { source: session, ready };
+      this.hostedWakes.set(id, flight);
+    }
+    const generation = await flight.ready;
+    const current = this.check(context, action);
+    if (!authorized()) return fail('unauthorized', 'wake authorization changed');
+    if (this.isHostedRetired(id) || current.control.generation !== generation) return fail('control_conflict', 'woken subscription changed');
+    return current;
   }
   async resumeFirstPrompt(id: string, authorized: boolean): Promise<Operation | null> {
     const op = this.store.getOperation(id);
@@ -1034,7 +1150,11 @@ export class UnifiedCore implements UnifiedService {
     if(turns.length!==1)return fail('busy','one running turn is required');
     return {turnId:turns[0]!.turnId,connectionGeneration:this.store.activeBusinessEpoch(sessionId),controlGeneration:session.control.generation};
   }
-  async resolveInteraction(request: ResolveInteraction) { this.check(request.context, 'resolveInteraction'); return this.store.resolveInteraction(request); }
+  async resolveInteraction(request: ResolveInteraction) {
+    this.check(request.context, 'resolveInteraction', true);
+    if (this.isHostedRetired(request.context.targetId)) return fail('interaction_expired', 'hosted subscription retired');
+    return this.store.resolveInteraction(request);
+  }
   async inspectTurnResidual(sessionId:string,turnId:string) {const s=this.store.getSession(sessionId);const turn=this.store.listTurns(sessionId).find(t=>t.turnId===turnId);if(!turn || turn.status!=='interrupted') return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'轮次尚未确认中断'};const port=this.port(s);if(!port.inspectTurnResidual) return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'此provider未提供可信残留查询'};try {const result=await port.inspectTurnResidual(s.native,turnId); if(!['running','none','unknown'].includes(result.status) || typeof result.complete!=='boolean' || (result.count!==null && (!Number.isSafeInteger(result.count) || result.count<0)) || (result.observedAt!==null && !Number.isFinite(Date.parse(result.observedAt)))) throw Error('invalid residual result'); if(result.status==='unknown' || result.count===null || !result.observedAt) return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'查询失败或连接归属不完整'}; if(!result.complete) return result.status==='running' && result.count>0 ? {...result,reason:'至少有已登记任务仍在运行；查询不完整，其他外部作业或后代未确认'} : {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'查询失败或连接归属不完整'}; if((result.status==='none' && result.count!==0) || (result.status==='running' && result.count===0)) throw Error('invalid residual count');return {...result,reason:result.status==='running'?'目标轮次已登记任务仍在运行；未知外部作业或后代未确认':'未发现目标轮次已登记残留；未知外部作业或后代未确认'};} catch {return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'残留查询不可用'};} }
   private checkStopScope(context: WriteContext): Session {
     const valid = validateWriteContext(context);
@@ -1077,8 +1197,24 @@ export class UnifiedCore implements UnifiedService {
   async setNotificationSubscription(request: { context: WriteContext; payload: { enabled: boolean; eventTypes: string[] } }) { this.check(request.context, 'setNotificationSubscription'); if (typeof request.payload.enabled !== 'boolean' || !Array.isArray(request.payload.eventTypes) || !request.payload.eventTypes.every(x => typeof x === 'string' && !!x)) return fail('invalid_request'); return this.store.setNotificationPreference(request.context, request.payload); }
   async detachSession(request: {context:WriteContext; payload:Record<string,never>}): Promise<Operation> { const s = this.check(request.context,'detachSession'); if (!this.mayDetach(s)) return fail('busy','other bindings not confirmed absent'); return this.store.detachTracking(request.context); }
   async stageInputArtifact(request: {context:WriteContext; payload:{name:string; mediaType:string; size:number; contentDigest:string; content:Uint8Array}}): Promise<Operation> { this.check(request.context,'stageInputArtifact'); return this.store.stageArtifact(request.context,request.payload); }
-  async updateSessionSettings(request: {context:WriteContext; payload:{model:string|null; preferences:Record<string,string>}}): Promise<Operation> { const s = this.check(request.context,'updateSessionSettings'); if (s.capabilities.config.status !== 'available') return fail('unsupported'); return this.store.registerOperation(request.context,'updateSessionSettings',request.payload); }
-  async archiveSession(request: {context:WriteContext; payload:{archived:boolean}}): Promise<Operation> { const s = this.check(request.context,'archiveSession'); if (!this.port(s).archive) return fail('unsupported'); return this.store.registerOperation(request.context,'archiveSession',request.payload); }
+  async updateSessionSettings({ context, payload }: {context:WriteContext; payload:{model:string|null; preferences:Record<string,string>}}): Promise<Operation> {
+    const session = this.check(context, 'updateSessionSettings', true);
+    if (session.capabilities.config.status !== 'available') return fail('unsupported');
+    return this.registerHostedWrite(session, context, 'updateSessionSettings', payload);
+  }
+  async archiveSession({ context, payload }: {context:WriteContext; payload:{archived:boolean}}): Promise<Operation> {
+    const session = this.check(context, 'archiveSession', true);
+    if (!this.port(session).archive) return fail('unsupported');
+    return this.registerHostedWrite(session, context, 'archiveSession', payload);
+  }
+  private async registerHostedWrite(session: Session, context: WriteContext, action: string, payload: unknown): Promise<Operation> {
+    const prior = this.store.findIdempotent(context, action, payload);
+    if (prior) return prior;
+    if (!this.isHostedRetired(session.sessionId)) return this.store.registerOperation(context, action, payload);
+    const current = await this.wakeHostedSession(session, context, action);
+    return this.store.registerOperation(context, action, payload, { ...context,
+      expectedRevision: current.revision, controlGeneration: current.control.generation });
+  }
   async listProjectFiles(sessionId:string,directory:string,showHidden:boolean) { const s=this.store.getSession(sessionId), p=this.port(s); if(!p.listProjectFiles) return fail('unsupported'); return p.listProjectFiles(s.native,directory,showHidden); }
   async selectProjectFiles(sessionId:string,args:string) { const s=this.store.getSession(sessionId), p=this.port(s); if(!p.selectProjectFiles) return fail('unsupported'); return (await p.selectProjectFiles(s.native,args)).map(a=>({...a,sessionId})); }
   async findRegisteredReplyFiles(id: string, blocks: readonly import('./contracts.js').ContentBlock[]) {
@@ -1112,11 +1248,12 @@ export class UnifiedCore implements UnifiedService {
     if (this.closed || this.dispatchStopped) return this.store.getOperation(id);
     const pending = this.store.getOutbox(id);
     if (pending.state !== 'pending') return this.store.getOperation(id);
-    if (pending.kind !== 'createSession' && this.hostedWritesFenced(this.store.getSession(pending.context.targetId), pending.kind)) return this.store.getOperation(id);
+    if (pending.kind !== 'createSession' && (this.isHostedRetired(pending.context.targetId) ||
+        this.hostedWritesFenced(this.store.getSession(pending.context.targetId), pending.kind))) return this.store.getOperation(id);
     if (pending.kind === 'resolveInteraction') return this.dispatchResponse(id, pending, pending.payload as ResolveInteraction);
     return this.serial(pending.context.targetId, async () => {
       if (this.closed || this.dispatchStopped || (pending.kind !== 'createSession' &&
-          this.hostedWritesFenced(this.store.getSession(pending.context.targetId), pending.kind))) return this.store.getOperation(id);
+          (this.isHostedRetired(pending.context.targetId) || this.hostedWritesFenced(this.store.getSession(pending.context.targetId), pending.kind)))) return this.store.getOperation(id);
       const owner = randomUUID(); const generation = this.store.acquireDispatchLease(pending.context.targetId, owner, Date.now(), 30000); if (generation === null) return fail('busy', 'another dispatcher owns this session');
       try {
       if (pending.kind === 'createSession') {
@@ -1150,7 +1287,7 @@ export class UnifiedCore implements UnifiedService {
       if (out.state !== 'pending') return this.store.getOperation(id);
       const session = this.check(out.context, out.kind);
       if ((out.kind === 'submitInput' && !this.inputScopeCurrent(out.payload as SubmitInput,session.sessionId)) ||
-          (out.kind === 'interruptTurn' && !this.channelScopeCurrent(out.context.channelScope,session.sessionId))) return this.store.reconcileOperation(id,'failed',contractError('control_conflict','binding changed'));
+          !this.channelScopeCurrent(out.context.channelScope,session.sessionId)) return this.store.reconcileOperation(id,'failed',contractError('control_conflict','binding changed'));
       const earlier = out.kind === 'submitInput' ? this.store.pendingOutbox(session.sessionId, 'submitInput')[0] : id;
       if (earlier !== id) return fail('busy', 'earlier input awaits dispatch');
       if (out.kind === 'submitInput') { const barrier=this.store.settingsBarrier(session.sessionId); if(barrier) return fail(barrier === 'unknown' ? 'outcome_unknown' : 'busy','settings must be reconciled before input'); }
@@ -1188,7 +1325,7 @@ export class UnifiedCore implements UnifiedService {
           if (current.control.generation !== out.context.controlGeneration || (out.kind !== 'requestControl' && current.control.input !== 'available')) return fail('control_conflict');
           if (!steer && this.store.connectionGeneration(session.sessionId) !== out.connectionGeneration) return fail('interaction_expired');
           if ((out.kind === 'submitInput' && !this.inputScopeCurrent(out.payload as SubmitInput,session.sessionId)) ||
-              (out.kind === 'interruptTurn' && !this.channelScopeCurrent(out.context.channelScope,session.sessionId))) return fail('control_conflict','binding changed');
+              !this.channelScopeCurrent(out.context.channelScope,session.sessionId)) return fail('control_conflict','binding changed');
           if (out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue' && (!['idle','failed','interrupted'].includes(current.status) || this.store.listTurns(session.sessionId).some(t=>t.status==='running'||t.status==='queued') || this.store.hasOpenInteraction(session.sessionId) || this.store.hasUnsettledInput(session.sessionId,batchIds))) return fail('busy','session no longer ready for queued input');
           if (interrupt && !interruptTargetCurrent()) return fail('busy','turn is no longer running');
           guarded = true;

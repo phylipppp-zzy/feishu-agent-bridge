@@ -289,6 +289,7 @@ export class UnifiedRuntime {
           ...(allowedProjectRoots[0] ? { defaultCreateProject: allowedProjectRoots[0] } : {}),
           allowedProjectRoots, enabledProviders: providers.map(port => port.provider),
           ...(config.autoTakeControlOnInput ? { autoTakeControlOnInput: true } : {}),
+          isHostedRetired: id => this.core.isHostedRetired(id),
           canReconcileReleasedReadonly: session => this.canReconcileReleasedReadonly(session),
           readAgySessionHolder,
           reconcileStaleRunningBeforeInput: session => this.reconcileStaleRunningBeforeInput(session),
@@ -1004,7 +1005,7 @@ export class UnifiedRuntime {
       try { return this.store.getSession(sessionId).native.provider === provider; } catch { return false; }
     };
     for (const binding of this.channel.bindingsForRestore()) {
-      if (binding.accessMode !== 'interactive' || !matchesProvider(binding.sessionId)) continue;
+      if (binding.accessMode !== 'interactive' || this.core.isHostedRetired(binding.sessionId) || !matchesProvider(binding.sessionId)) continue;
       candidates.push({
         sessionId: binding.sessionId,
         owner: binding.owner,
@@ -1023,7 +1024,7 @@ export class UnifiedRuntime {
       const ownerIdentity: Identity = { source: 'feishu', subject: this.config.ownerOpenId };
       for (const binding of this._taskChannel.listActiveBindings()) {
         for (const target of this._taskChannel.listTargets(binding.taskId)) {
-          if (target.accessMode !== 'interactive' || !matchesProvider(target.sessionId)) continue;
+          if (target.accessMode !== 'interactive' || this.core.isHostedRetired(target.sessionId) || !matchesProvider(target.sessionId)) continue;
           const taskId = binding.taskId;
           const sessionId = target.sessionId;
           candidates.push({
@@ -1332,6 +1333,7 @@ export class UnifiedRuntime {
       if (Date.now() >= this.nextHostedRecoveryAt) {
         const now = Date.now();
         this.nextHostedRecoveryAt = now + 1_000;
+        this.core.reconcileHostedRetirements();
         const providers = new Set<Provider>();
         for (const candidate of this.collectInteractiveRestoreCandidates()) {
           if (!this.core.isPendingHostedVerification(candidate.sessionId)) continue;

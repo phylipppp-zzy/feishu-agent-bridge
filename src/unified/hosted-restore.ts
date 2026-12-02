@@ -17,7 +17,8 @@ export function offsetHostedSessionSnapshot(snapshot: SessionSnapshot, offset: H
   return createHostedV1Translator(offset).sessionSnapshot(snapshot);
 }
 
-export function isHostedContinuity(port: PlatformPort): port is HostedContinuityPort {
+type HostedBridgePort = HostedContinuityPort & Pick<Partial<HostedPlatformPort>, 'readHostedRetirement'>;
+export function isHostedContinuity(port: PlatformPort): port is HostedBridgePort {
   return (port as HostedContinuityPort).hostedContinuity === true || port instanceof HostedPlatformPort;
 }
 
@@ -26,7 +27,7 @@ export function readHostedLocal(port: HostedContinuityPort, ref: NativeSessionRe
 }
 
 /** Stage 2 closes all links owned by a port. Give each session its own lease owner. */
-export function createHostedBridgePort(options: HostedPlatformPortOptions): HostedContinuityPort {
+export function createHostedBridgePort(options: HostedPlatformPortOptions): HostedBridgePort {
   const { local, clientId = randomUUID() } = options;
   const leases = new Map<string, HostedPlatformPort>();
   const creating = new Map<string, HostedPlatformPort>();
@@ -77,6 +78,7 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
   const hosted = {
     hostedContinuity: true,
     probe: probePort.probe.bind(probePort),
+    readHostedRetirement: probePort.readHostedRetirement.bind(probePort),
     attachHosted: (ref, cursor) => lease(ref).attachHosted(ref, cursor),
     commitAck: (ref, seq) => {
       const port = leases.get(keyFor(ref));
@@ -138,7 +140,7 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
         await local.close?.(options);
       })();
     },
-  } satisfies Partial<HostedContinuityPort>;
+  } satisfies Partial<HostedBridgePort>;
   const commands = new Set<PropertyKey>(['resume', 'input', 'interrupt', 'respond', 'updateSettings', 'control', 'archive']);
   const linkedReads = new Set<PropertyKey>(['inspectTurnResidual', 'listModels', 'getContextUsage', 'listArtifacts', 'readArtifact']);
   return new Proxy(local, { get(target, key) {

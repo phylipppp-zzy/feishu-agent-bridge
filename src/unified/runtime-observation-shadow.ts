@@ -60,7 +60,8 @@ export interface RuntimeObservationShadowOptions {
 }
 
 type SweepDeps = {
-  store: Pick<UnifiedStore, 'listSessions' | 'listTurns' | 'latestMessageRole' | 'getHostedCursor' | 'isDetached'>;
+  store: Pick<UnifiedStore, 'listSessions' | 'listTurns' | 'latestMessageRole' | 'getHostedCursor' | 'isDetached'> &
+    Partial<Pick<UnifiedStore, 'getHostedRetirement'>>;
 };
 const skippedHolders = { status: 'unsupported_provider', externalCliSessionIds: new Set<string>() } as const;
 
@@ -233,7 +234,9 @@ export class RuntimeObservationShadow {
     const turns = deps.store.listTurns(sessionId);
     const running = turns.filter(turn => turn.status === 'running').map(turn => turn.turnId).sort();
     const queued = turns.filter(turn => turn.status === 'queued').map(turn => turn.turnId).sort();
-    const hosted = this.hosted.get(sessionId);
+    const evidence = this.hosted.get(sessionId);
+    // A durable retirement invalidates even a previously continuous live baseline.
+    const hosted = evidence && !deps.store.getHostedRetirement?.(sessionId) ? evidence : undefined;
     const cursor = hosted && deps.store.getHostedCursor(sessionId);
     const observed = hosted?.baseline && hosted.hostAlive && cursor?.instanceId === hosted.instanceId &&
       cursor.lastSeq === hosted.seq && !deps.store.isDetached(sessionId);
