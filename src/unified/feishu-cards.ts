@@ -1,5 +1,5 @@
 import type { QuestionForm } from './feishu-question-forms.js';
-import { questionDeclineAction, type Interaction, type Operation, type Provider, type Session } from './contracts.js';
+import { interactionRequestRef, questionDeclineAction, type Interaction, type Operation, type Provider, type Session } from './contracts.js';
 import { compactCardField, formatApprovalAction, formatInlineCode, formatResumeCommand, sessionStatusLabel, sessionStatusTemplate, shortenHomePath } from './card-formatters.js';
 import { escapeCardMarkdown } from './feishu-card-wire.js';
 
@@ -142,7 +142,7 @@ export function interactionCard(
   readOnly = false,
   operation?: Operation | null,
 ): ChannelCard {
-  const base = { action: 'answer', interactionId: i.interactionId, revision: i.revision, connectionGeneration: i.connectionGeneration };
+  const base = { action: 'answer', interactionId: i.interactionId, revision: i.revision, connectionGeneration: i.connectionGeneration, requestRef: interactionRequestRef(i) };
   const status = interactionStatusText(i,operation);
   const awaiting = !status && i.status === 'awaiting_answer';
   const readonlyNote = '此话题为只读。请在原终端答复。';

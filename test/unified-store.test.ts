@@ -1,12 +1,23 @@
-import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import type { DispatchGuard, HostedContinuityPort } from '../src/unified/adapter.js';
 import { UnifiedStore, StoreError, recoveryReleaseConfirmed } from '../src/unified/store.js';
-import { answerDigest, type Capabilities, type Interaction, type ResolveInteraction, type Session, type Turn } from '../src/unified/contracts.js';
+import { answerDigest, type Capabilities, type Interaction, type Provider, type ResolveInteraction, type Session, type SubmitInput, type Turn } from '../src/unified/contracts.js';
+import { interactionCard } from '../src/unified/feishu-cards.js';
+import { parseFeishuAction } from '../src/unified/feishu-codec.js';
+import { decodeQuestionForm, questionForm, renderQuestionForm } from '../src/unified/feishu-question-forms.js';
+import { executePendingSubmit } from '../src/unified/hubs/pending-submit.js';
+import { DEFAULT_PENDING_ROOT_KEY } from '../src/unified/hubs/pending-types.js';
+import { UnifiedCore } from '../src/unified/service.js';
+import type { HostedLiveSnapshot } from '../src/unified/session-host/hosted-port.js';
+import { idleRunnerState } from '../src/unified/session-host/server.js';
+import { turnProgressCard } from '../src/unified/turn-progress-card.js';
 
 const caps = Object.fromEntries(['view','send','queue','steer','answer','approve','interrupt','handoff','files','config'].map(k => [k, {status:'available'}])) as Capabilities;
 const session: Session = { sessionId:'s', native:{provider:'codex',hostId:'h',serviceId:'svc',nativeSessionId:'native'}, project:'p', title:'t', status:'idle', revision:0, capabilities:caps, control:{serviceId:'svc',owner:'x',input:'available',generation:1,operationId:null,reason:null} };
@@ -220,9 +231,15 @@ if (process.env.STORE_WORKER === '1') {
           assert.equal(store.getInteraction('i').status,disconnected ? 'expired' : 'resolved');
           assert.deepEqual(store.interactionHealthCounts(),{pending:0,unknown:submitted ? 0 : 1});
           assert.equal(store.claimOutbox('a'),false);
-          const confirmed = store.recordNativeResult('i',1,'42',nativeAcceptance('a'),true,evidence('a'));
-          assert.equal(confirmed.status,'resolved');
-          assert.equal(store.getOperation('a').status,'completed');
+          const confirm = () => store.recordNativeResult('i',1,'42',nativeAcceptance('a'),true,evidence('a'));
+          if (disconnected) {
+            code(confirm, 'interaction_expired');
+            assert.equal(store.getInteraction('i').status, 'expired');
+            assert.equal(store.getOperation('a').status, submitted ? 'accepted' : 'unknown');
+          } else {
+            assert.equal(confirm().status, 'resolved');
+            assert.equal(store.getOperation('a').status, 'completed');
+          }
         } finally { store.close(); rmSync(dir,{recursive:true,force:true}); }
       }
     }
@@ -416,4 +433,331 @@ if (process.env.STORE_WORKER === '1') {
       } finally { raw.close(); }
     } finally { store.close(); rmSync(dir,{recursive:true,force:true}); }
   });
+
+  // --- Stage 3 A3: consumer cutover ---
+  {
+    const identity = { source: 'feishu', subject: 'owner' };
+    const id = 's';
+    const turn: Turn = { sessionId: id, turnId: 'turn', status: 'running', inputId: null,
+      startedAt: null, endedAt: null, model: null, outputIds: [] };
+    const question: Interaction = { kind: 'question', interactionId: 'q', sessionId: id, turnId: turn.turnId,
+      nativeRequestId: 'native-q', revision: 1, connectionGeneration: 7, status: 'awaiting_answer', expiresAt: null,
+      toolInputDigest: null, nativeResult: null, prompt: 'Continue?', choices: ['yes'], multiple: false, allowFreeText: false };
+    const answer = { kind: 'question' as const, values: ['yes'] };
+    const errCode = (expected: string) => (error: unknown) => error instanceof StoreError && error.detail.code === expected;
+
+    const fixture = (t: TestContext, provider: Provider = 'codex') => {
+      const dir = mkdtempSync(join(tmpdir(), 'a3-'));
+      const path = join(dir, 'core.sqlite');
+      const store = new UnifiedStore(path);
+      const db = new DatabaseSync(path);
+      const native = { provider, hostId: 'local', serviceId: 'owner', nativeSessionId: id };
+      const available = { status: 'available' } as const;
+      const s: Session = { sessionId: id, native, project: '/project', title: 'A3', status: 'idle', revision: 1,
+        capabilities: { view: available, send: available, queue: available, answer: available, approve: available,
+          steer: provider === 'codex' ? available : { status: 'unsupported', reason: 'ACP' },
+          interrupt: available, handoff: available, files: available, config: available },
+        control: { serviceId: 'owner', owner: 'owner', input: 'available', generation: 7, reason: null, operationId: null } };
+      const host = { instance: 'host', barrier: 1, legacy: false, writes: [] as string[], beforeInput: () => {} };
+      const live: HostedLiveSnapshot = { session: s, turns: [], activeTurnId: null, interactions: [], messages: [],
+        toolProgress: [], connectionGeneration: 7, controlGeneration: 7, subscriptionId: 'sub', hasResidual: false, residualUnknown: false };
+      store.attachSession({ targetId: id, operationId: 'seed', idempotencyKey: 'seed', identity, expectedRevision: 0,
+        controlGeneration: 0 }, s, { mode: 'interactive' }, 7, live);
+      const context = (operationId: string, expectedRevision = store.getSession(id).revision) => ({
+        targetId: id, operationId, idempotencyKey: operationId, identity, expectedRevision,
+        controlGeneration: store.getSession(id).control.generation,
+      });
+      const acknowledge = (guard: DispatchGuard, nativeReference: string | null = null) => {
+        guard.assertCurrent();
+        return { status: 'submitted' as const, nativeReference };
+      };
+      const port: Partial<HostedContinuityPort> = {
+        provider, hostedContinuity: true, onObservation: () => () => {},
+        probe: async () => ({ status: 'alive', instanceId: host.instance, releaseDir: '/release' }),
+        hostedInstanceId: () => host.instance,
+        attachHosted: async (_ref, cursor) => ({
+          instanceId: host.instance, releaseDir: '/release', barrierSeq: host.barrier, replayedEvents: [],
+          connectionGeneration: live.connectionGeneration!, controlGeneration: live.controlGeneration,
+          negotiatedCapabilities: host.legacy ? {} : { subscription_epoch: true },
+          ...(live.subscriptionId === undefined ? {} : { subscriptionId: live.subscriptionId }),
+          ...(cursor && (host.legacy || cursor.seq === host.barrier) ? { mode: 'replay' as const } : {
+            mode: 'snapshot' as const, snapshot: { snapshotId: 'snapshot', barrierSeq: host.barrier,
+              ref: [provider, native.hostId, native.serviceId, id], events: [], state: { ...idleRunnerState, data: live } },
+          }),
+        }),
+        commitAck: async () => {},
+        read: async () => ({ ...live, session: s, connectionGeneration: live.connectionGeneration! }),
+        input: async (_ref, mode, _blocks, guard, turnId) => {
+          host.beforeInput();
+          const receipt = acknowledge(guard, turnId ?? null);
+          host.writes.push(mode);
+          return receipt;
+        },
+        respond: async (_ref, _interaction, value, guard) => {
+          assert.deepEqual(value, answer);
+          return acknowledge(guard);
+        },
+        updateSettings: async (_ref, _settings, guard) => {
+          const receipt = acknowledge(guard);
+          host.writes.push('settings');
+          return { ...receipt, settingsApplied: true };
+        },
+      };
+      const core = new UnifiedCore(store, [port as HostedContinuityPort], () => true, () => true, () => true);
+      t.after(() => { core.close(); db.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+      const restore = async () => assert.equal(await core.restoreInteractiveWithOutcome(id, identity, async () => true), 'restored');
+      const replace = async (sameHost = false) => {
+        if (!sameHost) host.instance = 'replacement';
+        host.barrier++;
+        live.subscriptionId = 'new-sub';
+        await restore();
+        assert.equal(store.getActiveHostedSubscriptionEpoch(id)?.epoch, 8);
+      };
+      const insert = (item: Interaction = question) => store.insertInteraction(item);
+      const response = (operationId: string, item = question) => ({
+        context: context(operationId, item.revision), interactionId: item.interactionId,
+        expectedConnectionGeneration: item.connectionGeneration, toolInputDigest: null,
+        answer: { ...answer, values: [...answer.values] },
+      });
+      return { core, store, db, host, live, native, restore, replace, insert, response, context };
+    };
+
+    for (const legacy of [true, false]) test(`Stage 3 A3: button and form callbacks with ${legacy ? 'legacy generation' : 'request ref'}`, async t => {
+      const f = fixture(t);
+      await f.restore();
+      const previous = { ...question, interactionId: 'previous' };
+      const previousForm = { ...question, interactionId: 'previous-form' };
+      const second = { ...question, interactionId: 'form' };
+      f.live.interactions = [question, second, previous, previousForm];
+      f.insert();
+      f.insert(second);
+      f.insert(previous);
+      f.insert(previousForm);
+      await f.restore();
+      const button = (i: Interaction): Record<string, unknown> => ({ ...interactionCard(i).actions[0]!.value, bindingId: 'binding' });
+      const wire = renderQuestionForm(questionForm(second, 'binding')) as {
+        body: { elements: { elements: { name?: string; behaviors?: { value: Record<string, unknown> }[] }[] }[] };
+      };
+      const formElements = wire.body.elements[0]!.elements;
+      const formValue = (name: string) => formElements.find(el => el.name === name)!.behaviors![0]!.value;
+      const values = [button(question), formValue('submit_question'), formValue('decline_question')];
+      for (const value of values) {
+        assert.equal(value.connectionGeneration, 7);
+        assert.match(String(value.requestRef), /^[a-f0-9]{16}$/);
+        if (legacy) delete value.requestRef;
+        const fields = { q0_choice: '0' };
+        for (const bad of [{ ...value, epoch: 8 }, { ...value, connectionGeneration: undefined }, { ...value, requestRef: 123 }]) {
+          assert.throws(() => parseFeishuAction(bad, fields));
+        }
+        const epochOnly = parseFeishuAction({ ...value, connectionGeneration: undefined, epoch: 7 }, fields);
+        assert.ok(epochOnly.action === 'answer' || epochOnly.action === 'answer_form');
+        assert.equal(epochOnly.connectionGeneration, 7);
+        assert.equal(epochOnly.requestRef, value.requestRef);
+        const invalid = parseFeishuAction({ ...value, requestRef: 'tampered' }, fields);
+        if (invalid.action === 'answer') await assert.rejects(f.core.resolveInteraction({ ...f.response('bad'), answer: invalid.answer }), errCode('interaction_expired'));
+        else if (invalid.action === 'answer_form') assert.throws(() => decodeQuestionForm(invalid, invalid.fields, second, 'binding'), /expired or invalid form/);
+        else assert.fail('unexpected action');
+      }
+
+      const parsedButton = parseFeishuAction(values[0]);
+      const parsedForm = parseFeishuAction(values[1], { q0_choice: '0' });
+      assert.equal(parsedButton.action, 'answer');
+      assert.equal(parsedForm.action, 'answer_form');
+      const form = decodeQuestionForm(parsedForm, parsedForm.fields, second, 'binding');
+      for (const [operationId, parsed] of [['button', parsedButton], ['form', form]] as const) {
+        const req = { ...f.response(operationId), interactionId: parsed.interactionId,
+          expectedConnectionGeneration: parsed.connectionGeneration, answer: parsed.answer };
+        const registered = await f.core.resolveInteraction(req);
+        assert.equal(registered.status, 'received');
+        assert.deepEqual((f.store.getOutbox(operationId).payload as ResolveInteraction).answer, answer);
+        assert.deepEqual(await f.core.resolveInteraction(req), registered);
+        assert.equal((await f.core.dispatch(operationId)).status, 'accepted');
+        const target = f.store.getInteraction(parsed.interactionId);
+        await f.core.observe({
+          type: 'interaction', ref: f.native,
+          interaction: { ...target, status: 'resolved', nativeResult: { status: 'accepted', source: 'native', answer } },
+          responseEvidence: { operationId, interactionId: target.interactionId, nativeRequestId: target.nativeRequestId,
+            connectionGeneration: target.connectionGeneration, answerDigest: answerDigest(answer) },
+        });
+        assert.equal(f.store.getOperation(operationId).status, 'completed');
+        assert.equal(f.store.getInteraction(parsed.interactionId).status, 'resolved');
+      }
+      const oldButton = button(previous);
+      if (legacy) delete oldButton.requestRef;
+      const oldForm = parseFeishuAction({ ...values[1], interactionId: previousForm.interactionId,
+        ...(!legacy ? { requestRef: questionForm(previousForm, 'binding').requestRef } : {}) }, { q0_choice: '0' });
+      assert.equal(oldForm.action, 'answer_form');
+      assert.equal(oldForm.connectionGeneration, 7);
+      assert.doesNotThrow(() => decodeQuestionForm(oldForm, oldForm.fields, previousForm, 'binding'));
+      f.live.interactions = [];
+      await f.replace(true);
+      const old = parseFeishuAction(oldButton);
+      assert.equal(old.action, 'answer');
+      assert.equal(old.connectionGeneration, 7);
+      await assert.rejects(f.core.resolveInteraction({ ...f.response('stale', previous),
+        expectedConnectionGeneration: old.connectionGeneration, answer: old.answer }), errCode('interaction_expired'));
+      assert.throws(() => decodeQuestionForm(oldForm, oldForm.fields, f.store.getInteraction(previousForm.interactionId), 'binding'), /expired or invalid form/);
+    });
+
+    test('Stage 3 A3: Pending Hub forwards request refs through the existing form payload and rejects a tampered ref', async t => {
+      const f = fixture(t);
+      await f.restore();
+      f.insert();
+      const bindingId = createHash('sha256').update(DEFAULT_PENDING_ROOT_KEY).digest('hex').slice(0, 16);
+      const form = questionForm(question, bindingId);
+      const value = { action: 'answer_form', bindingId, entry: 'hub', interactionId: question.interactionId,
+        revision: form.revision, connectionGeneration: form.connectionGeneration, requestRef: form.requestRef };
+      const submit = (requestRef: unknown) => {
+        const action = parseFeishuAction({ ...value, requestRef }, { q0_choice: '0' });
+        assert.equal(action.action, 'answer_form');
+        return executePendingSubmit({
+          rootKey: DEFAULT_PENDING_ROOT_KEY, autoDispatch: false, service: f.core, decisionStore: undefined,
+          now: Date.now, getRef: () => null, getSourceDestination: () => 'source',
+          checkEnvelopeAuth: async () => {}, refresh: async () => ({ sourceUpdated: false, hubUpdated: false }),
+        }, 'hub', { eventId: 'event', destination: 'hub', identity }, {
+          kind: 'question_form', sourceSessionId: id, bindingId, interactionId: action.interactionId,
+          revision: action.revision, connectionGeneration: action.connectionGeneration, fields: action.fields,
+        });
+      };
+      const customBindingId = createHash('sha256').update('pending-hub:custom').digest('hex').slice(0, 16);
+      const customAction = parseFeishuAction({ ...value, entry: undefined, bindingId: customBindingId, requestRef: 'tampered' }, { q0_choice: '0' });
+      assert.equal(customAction.action, 'answer_form');
+      assert.throws(() => decodeQuestionForm({ ...customAction, requestRef: undefined }, customAction.fields, question, customBindingId), /expired or invalid form/);
+      await assert.rejects(submit('tampered'), /expired or invalid form/);
+      const accepted = await submit(form.requestRef);
+      assert.equal(accepted.operation?.status, 'received');
+      assert.equal((await submit(form.requestRef)).operation?.operationId, accepted.operation?.operationId);
+    });
+
+    for (const status of ['expired', 'cancelled'] as const) test(`Stage 3 A3: historical ${status} cannot prove a response`, async t => {
+      const f = fixture(t);
+      await f.restore();
+      f.insert();
+      const req = f.response('response');
+      await f.core.resolveInteraction(req);
+      await f.core.dispatch('response');
+      const pending = f.store.getInteraction(question.interactionId);
+      const unanswered = { ...question, interactionId: 'unanswered-hist' };
+      f.insert(unanswered);
+      await f.replace();
+      f.db.prepare('UPDATE interactions SET value=? WHERE id=?').run(JSON.stringify(pending), pending.interactionId);
+      f.db.prepare('UPDATE interactions SET value=? WHERE id=?').run(JSON.stringify(unanswered), unanswered.interactionId);
+      const nativeResult = { status: 'accepted' as const, source: 'native', answer: req.answer };
+      const resolved = { type: 'interaction' as const, ref: f.native,
+        interaction: { ...question, status: 'resolved' as const, nativeResult }, responseEvidence: {
+          operationId: 'response', interactionId: question.interactionId, nativeRequestId: question.nativeRequestId,
+          connectionGeneration: 7, answerDigest: answerDigest(req.answer),
+        } };
+      await assert.rejects(f.core.observe(resolved), errCode('interaction_expired'));
+      await assert.rejects(f.core.observe({ type: 'interaction', ref: f.native,
+        interaction: { ...question, status, nativeRequestId: 'wrong' } }), errCode('interaction_expired'));
+      await f.core.observe({ type: 'interaction', ref: f.native, interaction: { ...question, status, nativeResult } });
+      await f.core.observe({ type: 'interaction', ref: f.native, interaction: { ...unanswered, status, nativeResult } });
+      const closed = f.store.getInteraction(question.interactionId);
+      assert.equal(closed.status, status);
+      assert.deepEqual(closed.nativeResult, { status: 'unknown', source: 'native' });
+      assert.deepEqual(f.store.getInteraction(unanswered.interactionId).nativeResult, { status: 'unknown', source: 'native' });
+      assert.equal(f.db.prepare('PRAGMA user_version').get()?.user_version, 2);
+      await assert.rejects(f.core.observe(resolved), errCode('interaction_expired'));
+      assert.notEqual(f.store.getOperation('response').status, 'completed');
+    });
+
+    test('Stage 3 A3: host replacement expires a registered steer before dispatch', async t => {
+      const f = fixture(t);
+      await f.restore();
+      f.store.putTurn(turn);
+      const cap = await f.core.captureSteer(identity, id);
+      const req = (operationId: string): SubmitInput => ({
+        context: f.context(operationId), mode: 'steer', blocks: [{ type: 'text', text: 'redirect' }],
+        requiredTurnId: cap.turnId, expectedConnectionGeneration: cap.connectionGeneration,
+      });
+      await f.core.submitInput(req('registered'));
+      await f.replace();
+      await assert.rejects(f.core.submitInput(req('stale')), errCode('interaction_expired'));
+      assert.equal((await f.core.dispatch('registered')).error?.code, 'interaction_expired');
+      assert.deepEqual(f.host.writes, []);
+    });
+
+    test('Stage 3 A3: steer rechecks the captured turn and business epoch through dispatch', async t => {
+      const f = fixture(t);
+      await f.restore();
+      f.store.putTurn(turn);
+      const cap = await f.core.captureSteer(identity, id);
+      assert.equal(cap.connectionGeneration, 7);
+      const req = (op: string, generation = cap.connectionGeneration): SubmitInput => ({
+        context: f.context(op), mode: 'steer', blocks: [{ type: 'text', text: 'redirect' }],
+        requiredTurnId: cap.turnId, expectedConnectionGeneration: generation,
+      });
+      await f.core.submitInput(req('in-flight'));
+      await f.core.submitInput(req('closed'));
+      f.host.beforeInput = () => {
+        f.db.exec("UPDATE hosted_subscription_epochs SET epoch=8 WHERE epoch=7");
+      };
+      assert.equal((await f.core.dispatch('in-flight')).error?.code, 'interaction_expired');
+      f.host.beforeInput = () => {};
+      assert.equal((await f.core.captureSteer(identity, id)).connectionGeneration, 8);
+      await assert.rejects(f.core.submitInput(req('stale')), errCode('interaction_expired'));
+      assert.equal((await f.core.dispatch('closed')).error?.code, 'interaction_expired');
+      await f.core.submitInput(req('unclaimed', 8));
+      f.db.exec("UPDATE hosted_subscription_epochs SET state='closed' WHERE epoch=8");
+      assert.equal(f.store.claimOutbox('unclaimed'), false);
+      assert.equal(f.store.getOperation('unclaimed').error?.code, 'interaction_expired');
+      await assert.rejects(f.core.captureSteer(identity, id), errCode('control_conflict'));
+      await assert.rejects(f.core.submitInput(req('no-active')), errCode('interaction_expired'));
+      await assert.rejects(f.core.resolveInteraction(f.response('closed-answer')), errCode('interaction_expired'));
+      f.store.setConnectionGeneration(id, 7, 9);
+      assert.equal((await f.core.captureSteer(identity, id)).connectionGeneration, 9);
+      const v1q = { ...question, interactionId: 'v1-q', connectionGeneration: 9 };
+      f.insert(v1q);
+      const v1req = f.response('v1-ans', v1q);
+      assert.equal((await f.core.resolveInteraction(v1req)).status, 'received');
+      assert.equal((await f.core.dispatch('v1-ans')).status, 'accepted');
+      assert.deepEqual(f.host.writes, []);
+    });
+
+    for (const provider of ['agy', 'claude'] as const) test(`Stage 3 A3: ${provider} rejects explicit steer`, async t => {
+      const f = fixture(t, provider);
+      await f.restore();
+      await assert.rejects(f.core.captureSteer(identity, id), errCode('unsupported'));
+    });
+
+    test('Stage 3 A3: turn progress preserves both delegated calls with a reused ID', t => {
+      const { store } = fixture(t);
+      store.putTurn(turn);
+      for (const generation of [7, 8]) {
+        if (generation === 8) store.setConnectionGeneration(id, 7, 8);
+        assert.equal(store.appendObservedEvent({ eventId: `tool-${generation}`, sessionId: id, objectId: 'call',
+          objectRevision: 1, type: 'tool.updated', occurredAt: new Date().toISOString(), receivedAt: new Date().toISOString(), operationId: null,
+          data: { callId: 'call', turnId: turn.turnId, tool: 'invoke_subagent', phase: 'running', summary: `delegate epoch ${generation}` },
+        }, generation), true);
+      }
+      const tools = store.snapshot(id).value.turnProgress!.tools;
+      assert.deepEqual(tools.map(item => item.connectionGeneration), [7, 8]);
+      const card = turnProgressCard({ provider: 'codex', schema: '2.0', turnId: turn.turnId, status: 'running',
+        tools, message: undefined, duration: null, files: [] });
+      assert.match(card.text, /delegate epoch 7/);
+      assert.match(card.text, /delegate epoch 8/);
+    });
+
+    for (const change of ['reload', 'replacement', 'legacy replay'] as const) test(`Stage 3 A3: settings cache across lease rotation and ${change}`, async t => {
+      const f = fixture(t);
+      await f.restore();
+      await f.core.updateSessionSettings({ context: f.context('settings'), payload: { model: 'model', preferences: {} } });
+      assert.equal((await f.core.dispatch('settings')).status, 'completed');
+      const submit = async (op: string) => {
+        await f.core.submitInput({ context: f.context(op), mode: 'new', blocks: [{ type: 'text', text: 'next' }] });
+        assert.equal((await f.core.dispatch(op)).status, 'accepted');
+      };
+      await f.restore();
+      await submit('same');
+      assert.deepEqual(f.host.writes, ['settings', 'new']);
+      if (change === 'legacy replay') {
+        f.host.legacy = true;
+        await f.restore();
+        assert.equal(f.store.connectionGeneration(id), 7);
+      } else await f.replace(change === 'reload');
+      await submit('changed');
+      assert.deepEqual(f.host.writes, ['settings', 'new', 'settings', 'new']);
+    });
+  }
 }

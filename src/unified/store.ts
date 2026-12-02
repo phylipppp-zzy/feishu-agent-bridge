@@ -315,6 +315,16 @@ export class UnifiedStore {
   getActiveHostedSubscriptionEpoch(sessionId: string): HostedSubscriptionEpoch | null {
     return this.hostedSubscriptionEpoch("state='active' ORDER BY epoch DESC LIMIT 1", sessionId);
   }
+  activeBusinessEpoch(sessionId: string): number {
+    return this.getActiveHostedSubscriptionEpoch(sessionId)?.epoch ?? this.connectionGeneration(sessionId);
+  }
+  isBusinessEpochCurrent(sessionId: string, expected: number | undefined): boolean {
+    if (expected === undefined) return false;
+    const active = this.getActiveHostedSubscriptionEpoch(sessionId);
+    if (active) return active.epoch === expected;
+    const maxEpoch = this.maxHostedSubscriptionEpoch(sessionId);
+    return this.connectionGeneration(sessionId) === expected && (maxEpoch === 0 || expected > maxEpoch);
+  }
   findHostedSubscriptionEpoch(sessionId: string, hostInstanceId: string, subscriptionId: string): HostedSubscriptionEpoch | null {
     return this.hostedSubscriptionEpoch('host_instance_id=? AND subscription_id=?', sessionId, hostInstanceId, subscriptionId);
   }
@@ -1238,12 +1248,17 @@ export class UnifiedStore {
       }
     }
   }
-  expireNativeInteraction(id: string, generation: number, requestId: string, status: 'expired' | 'cancelled', nativeResult: NativeResult | null = null): Interaction { return this.transaction(() => {
+  expireNativeInteraction(id: string, generation: number, requestId: string, status: 'expired' | 'cancelled', nativeResult: NativeResult | null = null, allowHistorical = false): Interaction { return this.transaction(() => {
     const current = this.getInteraction(id); const connection = this.connectionGeneration(current.sessionId);
-    if (connection !== generation || current.connectionGeneration !== generation || current.nativeRequestId !== requestId) return fail('interaction_expired');
+    if ((connection !== generation && !(allowHistorical && generation < connection)) ||
+        current.connectionGeneration !== generation || current.nativeRequestId !== requestId) return fail('interaction_expired');
     if (current.status !== 'awaiting_answer' && current.status !== 'answer_pending_delivery') return current;
     const delivery = this.responseDelivery(id);
-    const updated = this.updateInteractionInTransaction(current, status, this.weakNativeResult(nativeResult ?? current.nativeResult, delivery), `interaction.${status}`);
+    const rawResult = nativeResult ?? current.nativeResult;
+    const weakened = rawResult?.status === 'accepted'
+      ? { status: 'unknown' as const, source: rawResult.source }
+      : this.weakNativeResult(rawResult, delivery);
+    const updated = this.updateInteractionInTransaction(current, status, weakened, `interaction.${status}`);
     this.closeResponseDelivery(delivery);
     return updated;
   }); }
@@ -1332,9 +1347,10 @@ export class UnifiedStore {
     const {context,requiredTurnId,expectedConnectionGeneration}=request;
     const existing=this.existing(context,'submitInput',request); if(existing.operation)return existing.operation;
     const session=this.session(context.targetId), turns=this.listTurns(context.targetId).filter(t=>t.status==='running');
+    if (!this.isBusinessEpochCurrent(context.targetId, expectedConnectionGeneration) ||
+        turns.length !== 1 || turns[0]?.turnId !== requiredTurnId) return fail('interaction_expired','captured turn or epoch changed');
     if(session.revision!==context.expectedRevision)return fail('stale_revision');
     if(session.control.generation!==context.controlGeneration || session.control.input!=='available')return fail('control_conflict');
-    if(this.connectionGeneration(context.targetId)!==expectedConnectionGeneration || turns.length!==1 || turns[0]?.turnId!==requiredTurnId)return fail('interaction_expired','captured turn or connection changed');
     const operation:Operation={operationId:context.operationId,idempotencyKey:context.idempotencyKey,targetId:context.targetId,action:'submitInput',payloadDigest:existing.digest,status:'received',revision:0,error:null};
     this.run('INSERT INTO operations(id,idem,digest,value) VALUES(?,?,?,?)',operation.operationId,operation.idempotencyKey,existing.digest,JSON.stringify(operation));
     this.run("INSERT INTO steer_outbox_v1 VALUES(?,?,?,?,?,'pending')",operation.operationId,'submitInput',JSON.stringify(request),JSON.stringify(context),expectedConnectionGeneration!);
@@ -1345,10 +1361,10 @@ export class UnifiedStore {
   resolveInteraction(request: ResolveInteraction, now = Date.now()): Operation { return this.transaction(() => {
     const { context } = request; const existing = this.existing(context, 'resolveInteraction', request); if (existing.operation) return existing.operation;
     const session = this.session(context.targetId);
+    if (!this.isBusinessEpochCurrent(session.sessionId, request.expectedConnectionGeneration) ||
+        this.connectionGeneration(session.sessionId) !== request.expectedConnectionGeneration) return fail('interaction_expired');
     if (session.control.generation !== context.controlGeneration || session.control.input !== 'available' || this.isDetached(session.sessionId) || this.recoveryQuarantined(session.sessionId)) return fail('control_conflict');
     const interaction = this.getInteraction(request.interactionId);
-    const connection = this.row('SELECT connection_generation FROM sessions WHERE id=?', context.targetId);
-    if (!connection || Number(connection.connection_generation) !== request.expectedConnectionGeneration) return fail('interaction_expired');
     const interactionWithMeta = interaction as Interaction & { allowAlways?: boolean; allowedScopes?: readonly string[] };
     const sessionScopePermitted =
       interaction.kind === 'approval' &&
@@ -1363,7 +1379,10 @@ export class UnifiedStore {
     const updated: Interaction = { ...interaction, status: 'answer_pending_delivery', revision: interaction.revision + 1 };
     this.run('UPDATE interactions SET value=? WHERE id=?', JSON.stringify(updated), updated.interactionId);
     this.eventFor(updated.sessionId, updated.interactionId, updated.revision, 'interaction.answer_pending_delivery', context.operationId, updated);
-    return this.receipt(context, 'resolveInteraction', existing.digest, request);
+    // Keep callback metadata in the idempotency digest and persist the native answer shape.
+    const { requestRef, ...answer } = request.answer;
+    return this.receipt(context, 'resolveInteraction', existing.digest,
+      requestRef === undefined ? request : { ...request, answer });
   }); }
   /** A request closure settles delivery only when the adapter can attribute the native result. */
   recordNativeResult(id: string, connectionGeneration: number, nativeRequestId: string, result: NativeResult, terminal = false, evidence?: ResponseEvidence): Interaction { return this.transaction(() => {
@@ -1380,6 +1399,10 @@ export class UnifiedStore {
     return closed;
   }); }
   private confirmResponseInTransaction(current: Interaction, result: NativeResult, evidence: ResponseEvidence): Interaction {
+    if (this.connectionGeneration(current.sessionId) !== current.connectionGeneration ||
+        !this.isBusinessEpochCurrent(current.sessionId, current.connectionGeneration)) {
+      return fail('interaction_expired', 'interaction belongs to a closed epoch');
+    }
     const op = this.getOperation(evidence.operationId), out = this.getOutbox(evidence.operationId);
     const request = out.payload as ResolveInteraction;
     if (op.action !== 'resolveInteraction' || out.kind !== op.action ||
@@ -1417,13 +1440,22 @@ export class UnifiedStore {
     if (!row || row.state !== 'pending' || this.row('SELECT 1 FROM first_prompt_suspensions WHERE operation_id=?',id)) return false;
     const context = parse<WriteContext>(row.context);
     const session = this.row('SELECT control_generation,connection_generation FROM sessions WHERE id=?', context.targetId);
-    let valid = !!session && Number(session.control_generation) === context.controlGeneration && Number(session.connection_generation) === Number(row.connection_generation);
+    const generation = Number(row.connection_generation);
+    const currentGeneration = table === 'steer_outbox_v1'
+      ? !!session && this.isBusinessEpochCurrent(context.targetId, generation)
+      : Number(session?.connection_generation) === generation &&
+        (row.kind !== 'resolveInteraction' || this.isBusinessEpochCurrent(context.targetId, generation));
+    let valid = !!session && Number(session.control_generation) === context.controlGeneration && currentGeneration;
     if (valid && row.kind === 'resolveInteraction') {
       const req = parse<ResolveInteraction>(row.payload); const interaction = this.getInteraction(req.interactionId);
       valid = interaction.sessionId === context.targetId && interaction.connectionGeneration === req.expectedConnectionGeneration && interaction.status === 'answer_pending_delivery' && interaction.nativeResult === null && Number.isFinite(now) && (interaction.expiresAt === null || (Number.isFinite(Date.parse(interaction.expiresAt)) && Date.parse(interaction.expiresAt) > now));
     }
     if(valid && table==='steer_outbox_v1') {const req=parse<import('./contracts.js').SubmitInput>(row.payload),turns=this.listTurns(context.targetId).filter(t=>t.status==='running');valid=req.mode==='steer' && turns.length===1 && turns[0]?.turnId===req.requiredTurnId && Number(row.connection_generation)===req.expectedConnectionGeneration;}
-    if (!valid) { this.cancelPending(id); return false; }
+    if (!valid) {
+      this.cancelPending(id, table === 'steer_outbox_v1' && !currentGeneration
+        ? contractError('interaction_expired', 'captured epoch changed') : undefined);
+      return false;
+    }
     this.run(`UPDATE ${table} SET state='in_flight' WHERE operation_id=?`, id); return true;
   }); }
   /** Atomically claim a queued text input together with immediately following compatible queued text inputs. */
@@ -1492,9 +1524,17 @@ export class UnifiedStore {
     return this.updateOperationInTransaction(op, 'failed', error);
   }
   private invalidateDeliveries(sessionId: string, expireInteractions: boolean, interactionsReconciled = false): void {
-    const rows = this.db.prepare("SELECT operation_id,state FROM outbox WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight') AND operation_id NOT IN (SELECT operation_id FROM first_prompt_suspensions) UNION ALL SELECT operation_id,state FROM steer_outbox_v1 WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight')").all(sessionId,sessionId) as Record<string, unknown>[];
+    const rows = this.db.prepare(`SELECT operation_id,state,0 AS steer FROM outbox
+      WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight')
+        AND operation_id NOT IN (SELECT operation_id FROM first_prompt_suspensions)
+      UNION ALL SELECT operation_id,state,1 AS steer FROM steer_outbox_v1
+      WHERE json_extract(context,'$.targetId')=? AND state IN ('pending','in_flight')`).all(sessionId, sessionId);
     for (const row of rows) {
-      if (row.state === 'pending') this.cancelPending(String(row.operation_id)); else this.markUnknownInTransaction(String(row.operation_id));
+      const id = String(row.operation_id);
+      if (row.state === 'pending') {
+        this.cancelPending(id, expireInteractions && row.steer === 1
+          ? contractError('interaction_expired', 'captured epoch changed') : undefined);
+      } else this.markUnknownInTransaction(id);
     }
     if (interactionsReconciled) return;
     for (const current of this.snapshotInteractions(sessionId)) {

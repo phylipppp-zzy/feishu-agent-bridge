@@ -29,6 +29,14 @@ export type InteractionStatus = 'awaiting_answer' | 'answer_pending_delivery' | 
 export interface InteractionBase { interactionId: string; sessionId: string; turnId: string; nativeRequestId: string; connectionGeneration: number; revision: Revision; status: InteractionStatus; expiresAt: string | null; toolInputDigest: string | null; nativeResult: NativeResult | null }
 export type Interaction = InteractionBase & ({ kind: 'question'; prompt: string; choices: string[]; multiple: boolean; allowFreeText: boolean } | { kind: 'approval'; tool: string; action: string; scope: string; toolInputDigest: string; allowedDecisions?: readonly ('allow' | 'deny')[] } | { kind: 'question_group'; questions: Array<{ id: string; prompt: string; choices: string[]; multiple: boolean | null; allowFreeText: boolean }> });
 export type NativeResult = { status: 'accepted'; source: string; answer: Answer | null; disposition?: 'skipped' } | { status: 'unknown'; source: string } | { status: 'rejected'; reason: string };
+export function interactionRequestRef(
+  interaction: Pick<Interaction, 'sessionId' | 'interactionId' | 'revision' | 'connectionGeneration' | 'nativeRequestId' | 'toolInputDigest'>,
+): string {
+  return payloadDigest([
+    interaction.sessionId, interaction.interactionId, interaction.revision, interaction.connectionGeneration,
+    interaction.nativeRequestId, interaction.toolInputDigest ?? null,
+  ]).slice(0, 16);
+}
 export type Answer = { kind: 'question'; values: string[] } | { kind: 'approval'; decision: 'allow' | 'deny'; scope: string } | { kind: 'question_group'; answers: Record<string, string[]> };
 export const DECLINED_ANSWER_MARKER = '[已跳过/取消]';
 export function questionDeclineAction(answer: Answer | null): 'decline' | 'cancel' | null {
@@ -46,7 +54,7 @@ export interface ResponseEvidence {
   connectionGeneration: number;
   answerDigest: string;
 }
-export interface ResolveInteraction { context: WriteContext; interactionId: string; expectedConnectionGeneration: number; answer: Answer; toolInputDigest: string | null }
+export interface ResolveInteraction { context: WriteContext; interactionId: string; expectedConnectionGeneration: number; answer: Answer & { requestRef?: string }; toolInputDigest: string | null }
 export interface SubmitInput { context: WriteContext; mode: 'new' | 'queue' | 'steer'; blocks: ContentBlock[]; requiredTurnId?: string; expectedConnectionGeneration?: number; channelScope?: ChannelInputScope }
 export function shouldAutoQueueInput(session: Session): boolean {
   return session.capabilities?.queue?.status === 'available' && (
@@ -103,6 +111,9 @@ export function validateResolution(x: ResolveInteraction, current: Interaction, 
   if (!nonempty(x.interactionId) || x.context.targetId !== current.sessionId || x.interactionId !== current.interactionId || !counter(x.expectedConnectionGeneration)) return fail('interaction target mismatch');
   if (x.context.expectedRevision !== current.revision) return { ok: false, error: contractError('stale_revision') };
   if (x.expectedConnectionGeneration !== current.connectionGeneration) return { ok: false, error: contractError('interaction_expired') };
+  if (x.answer?.requestRef !== undefined && x.answer.requestRef !== interactionRequestRef(current)) {
+    return { ok: false, error: contractError('interaction_expired') };
+  }
   if (!Number.isFinite(now) || (current.expiresAt !== null && !Number.isFinite(Date.parse(current.expiresAt)))) return fail('invalid expiry');
   if (current.status !== 'awaiting_answer' || (current.expiresAt !== null && Date.parse(current.expiresAt) <= now)) return { ok: false, error: contractError('interaction_expired') };
   if (!x.answer || x.answer.kind !== current.kind) return fail('answer kind mismatch');

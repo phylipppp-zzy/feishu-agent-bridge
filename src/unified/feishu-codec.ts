@@ -16,6 +16,16 @@ const isProvider = (x: unknown): x is Provider => x === 'codex' || x === 'claude
 const draftToken = (x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9_-]{22}$/.test(x);
 const counter = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 
+function parseInteractionFence(value: Record<string, unknown>) {
+  const { epoch, connectionGeneration, requestRef } = value;
+  const generation = connectionGeneration ?? epoch;
+  if (!counter(generation) || (epoch !== undefined && !counter(epoch)) ||
+      (connectionGeneration !== undefined && !counter(connectionGeneration)) ||
+      (epoch !== undefined && connectionGeneration !== undefined && epoch !== connectionGeneration) ||
+      (requestRef !== undefined && !str(requestRef))) return null;
+  return { connectionGeneration: generation, ...(str(requestRef) ? { requestRef } : {}) };
+}
+
 const PENDING_ENTRIES = new Set<PendingHubEntry>(['hub', 'source', 'pending_hub']);
 const INTERACTION_CATEGORIES = new Set<'question' | 'approval'>(['question', 'approval']);
 const DECISION_CATEGORIES = new Set<'business_decision' | 'execution_auth'>(['business_decision', 'execution_auth']);
@@ -253,30 +263,35 @@ function parseAction(value: unknown): RuntimeTrustedAction {
       };
     }
     case 'answer': {
-      if (!str(value.interactionId) || !counter(value.revision) || !counter(value.connectionGeneration) || !object(value.answer)) break;
+      const fence = parseInteractionFence(value);
+      if (!str(value.interactionId) || !counter(value.revision) || !fence || !object(value.answer)) break;
       const pendingMeta = parsePendingMeta(value);
       const taskScope = parseTaskScope(value, true);
       if (pendingMeta && taskScope) break;
       const scopeExtra = { ...(pendingMeta ?? {}), ...(taskScope ?? {}) };
       const answer = value.answer;
-      if (answer.kind === 'approval' && (answer.decision === 'allow' || answer.decision === 'deny') && str(answer.scope) && str(value.toolInputDigest)) return {action:'answer',interactionId:value.interactionId,revision:value.revision,connectionGeneration:value.connectionGeneration,answer:{kind:'approval',decision:answer.decision,scope:answer.scope},toolInputDigest:value.toolInputDigest,...scopeExtra} as RuntimeTrustedAction;
-      if (answer.kind === 'question' && Array.isArray(answer.values) && answer.values.length && answer.values.every(str) && value.toolInputDigest === null) return {action:'answer',interactionId:value.interactionId,revision:value.revision,connectionGeneration:value.connectionGeneration,answer:{kind:'question',values:answer.values},toolInputDigest:null,...scopeExtra} as RuntimeTrustedAction;
-      if (answer.kind === 'question_group' && object(answer.answers) && Object.values(answer.answers).every(v => Array.isArray(v) && v.length > 0 && v.every(str)) && value.toolInputDigest === null) return {action:'answer',interactionId:value.interactionId,revision:value.revision,connectionGeneration:value.connectionGeneration,answer:{kind:'question_group',answers:answer.answers as Record<string,string[]>},toolInputDigest:null,...scopeExtra} as RuntimeTrustedAction;
+      // Answer is the field shared by the channel, task topic and pending hub resolution paths.
+      const ref = fence.requestRef === undefined ? {} : { requestRef: fence.requestRef };
+      const callback = { action: 'answer' as const, interactionId: value.interactionId, revision: value.revision, ...fence, ...scopeExtra };
+      if (answer.kind === 'approval' && (answer.decision === 'allow' || answer.decision === 'deny') && str(answer.scope) && str(value.toolInputDigest)) return {...callback,answer:{kind:'approval',decision:answer.decision,scope:answer.scope,...ref},toolInputDigest:value.toolInputDigest} as RuntimeTrustedAction;
+      if (answer.kind === 'question' && Array.isArray(answer.values) && answer.values.length && answer.values.every(str) && value.toolInputDigest === null) return {...callback,answer:{kind:'question',values:answer.values,...ref},toolInputDigest:null} as RuntimeTrustedAction;
+      if (answer.kind === 'question_group' && object(answer.answers) && Object.values(answer.answers).every(v => Array.isArray(v) && v.length > 0 && v.every(str)) && value.toolInputDigest === null) return {...callback,answer:{kind:'question_group',answers:answer.answers as Record<string,string[]>,...ref},toolInputDigest:null} as RuntimeTrustedAction;
       break;
     }
   }
   throw new Error('invalid or unsupported card action');
 }
 /** Callback buttons must carry the binding epoch stamped by the channel. */
-export function parseFeishuAction<T extends RuntimeTrustedAction = ChannelAction>(value: unknown, formValues?: unknown): T {
+export function parseFeishuAction<T extends RuntimeTrustedAction = ChannelAction>(value: unknown, formValues?: unknown): T & { requestRef?: string } {
   if (object(value) && (value.action === 'answer_form' || value.action === 'decline_form')) {
+    const fence = parseInteractionFence(value);
     const isDecline = value.action === 'decline_form' || value.decline === true;
     if (value.decline !== undefined && typeof value.decline !== 'boolean') throw new Error('invalid question form callback');
-    if (!isDecline && object(formValues) && Object.hasOwn(formValues, '__decline')) {
+    if (!isDecline && object(formValues) && (Object.hasOwn(formValues, '__decline') || Object.hasOwn(formValues, '__requestRef'))) {
       throw new Error('invalid question form callback');
     }
     const normalizedForm = isDecline ? { __decline: true } : formValues;
-    if (!str(value.interactionId) || !counter(value.revision) || !counter(value.connectionGeneration) || !object(normalizedForm) || JSON.stringify(normalizedForm).length > 100_000) {
+    if (!str(value.interactionId) || !counter(value.revision) || !fence || !object(normalizedForm) || JSON.stringify(normalizedForm).length > 100_000) {
       throw new Error('invalid question form callback');
     }
     const pendingMeta = parsePendingMeta(value);
@@ -284,6 +299,10 @@ export function parseFeishuAction<T extends RuntimeTrustedAction = ChannelAction
     if (pendingMeta && taskScope) throw new Error('invalid question form callback');
     if (value.bindingId !== undefined && !str(value.bindingId)) throw new Error('invalid question form callback');
     if (!pendingMeta?.entry && !taskScope && !str(value.bindingId)) throw new Error('invalid question form callback');
+    // Forward requestRef via a non-enumerable property so PendingHub (including custom rootKey/inHubTopic) verifies it without polluting fields equality/serialization.
+    const fields = fence.requestRef !== undefined
+      ? Object.defineProperty({ ...normalizedForm }, '__requestRef', { value: fence.requestRef, enumerable: false })
+      : normalizedForm;
     return {
       action: 'answer_form',
       ...(str(value.bindingId) ? { bindingId: value.bindingId } : {}),
@@ -292,8 +311,8 @@ export function parseFeishuAction<T extends RuntimeTrustedAction = ChannelAction
       ...(isDecline ? { decline: true } : {}),
       interactionId: value.interactionId,
       revision: value.revision,
-      connectionGeneration: value.connectionGeneration,
-      fields: normalizedForm,
+      ...fence,
+      fields,
     } as T;
   }
   const action = parseAction(value);
