@@ -56,7 +56,7 @@ test('sealed legacy and current journals exchange writes with Stage 3 side table
   db.exec("INSERT INTO operation_late_states VALUES ('legacy', 'waiting_late_result')");
   const current = new SessionHostJournal(root, key);
   t.after(() => current.close());
-  for (const [writer, reader, id] of [[current, legacy, 'current'], [legacy, current, 'legacy']] as const) {
+  for (const [writer, reader, id] of [[current, legacy, 'current'], [legacy, current, 'legacy-unmanaged']] as const) {
     writer.prepareOperation(id, digest, 'prompt');
     reader.markOperationSubmitted(id);
     assert.deepEqual(writer.getOperation(id), { state: 'submitted', digest });
@@ -94,7 +94,7 @@ test('every Stage 3 side table blocks legacy rollback, force and upgrade until s
   db.exec("UPDATE hosted_subscription_epochs SET state='closed'");
   await gate(0, ...rollback);
   // Use a permissive fixture to check the scanner on states the production schema rejects.
-  db.exec('DROP TABLE hosted_subscription_epochs');
+  db.exec('DROP TABLE hosted_subscription_epochs; DROP TABLE hosted_command_states');
   const host = join(hosts, 'host');
   mkdirSync(host);
   using journal = new DatabaseSync(join(host, 'journal.sqlite'));
@@ -107,7 +107,7 @@ test('every Stage 3 side table blocks legacy rollback, force and upgrade until s
   ] as const) {
     database.exec(`CREATE TABLE ${table} (state TEXT)`);
     const insert = database.prepare(`INSERT INTO ${table} VALUES (?)`);
-    for (const state of [...active, null, 'future_state']) {
+    for (const state of [...active, null, '', 'future_state']) {
       insert.run(state);
       for (const flags of [[], rollback, ['--force'], ['--force', ...rollback], ['--seamless']]) await gate(2, ...flags);
       if (table.endsWith('retirements')) await gate(2, ...target, '--seamless');
@@ -148,9 +148,11 @@ test('seamless verifies live instance, capability, ownership and state', { skip:
   const metadata = { ...stamp, ...native, pid: process.pid, protocolVersion: 1 as const, unit: null, releaseDir: capable, sessionId: ref[3], instanceId: 'live', startedAt: new Date().toISOString(), keyId: digest };
   const check = (code: number) => gate(code, '--seamless', ...target, '--session-host-dir', hosts);
   using db = new DatabaseSync(core);
-  db.exec(`CREATE TABLE hosted_command_states (host_key TEXT, instance_id TEXT, state TEXT, session_id TEXT);
-    INSERT INTO hosted_command_states VALUES ('${key}', 'live', 'waiting_late_result', 'session');`);
   db.prepare("INSERT INTO sessions(id,value,revision,control_generation) VALUES ('session',?,0,0)").run(JSON.stringify({ native }));
+  db.prepare(`INSERT INTO hosted_command_states
+    (operation_id,session_id,kind,business_digest,wire_digest,scope_json,host_key,instance_id,origin_epoch,state,
+     rpc_deadline_ms,reconcile_deadline_ms,created_at,updated_at)
+    VALUES ('op','session','input',?,?,'{}',?,'live',1,'waiting_late_result',1,2,'2026-01-01','2026-01-01')`).run(digest, digest, key);
   registry.upsertInstance(key, metadata, 'detached');
   registry.pinRelease('pin', key, capable, 'session-host');
   const publish = (capabilities?: object) => writeFileSync(join(root, key + '.json'), JSON.stringify({ ...metadata, capabilities }), { mode: 0o600 });
@@ -158,16 +160,17 @@ test('seamless verifies live instance, capability, ownership and state', { skip:
   publish({ late_command_reconcile: true });
   await check(0);
   assert.match(await gate(2, '--force', ...target, '--session-host-dir', hosts), /needs reconciliation/);
-  const update = db.prepare('UPDATE hosted_command_states SET state=?, instance_id=?');
-  for (const instance of [null, 'stale']) {
-    update.run('waiting_late_result', instance);
-    assert.match(await check(2), /no matching session host instance/);
-  }
-  for (const state of [null, '', 'future_state', 'unknown_escalated']) {
-    update.run(state, 'live');
-    assert.match(await check(2), /needs reconciliation/);
-  }
-  update.run('reconciled', 'live');
+  db.exec("UPDATE hosted_command_states SET instance_id='stale'");
+  assert.match(await check(2), /no matching session host instance/);
+  db.exec("UPDATE hosted_command_states SET instance_id='live', state='unknown_escalated'");
+  assert.match(await check(2), /needs reconciliation/);
+  db.exec("UPDATE hosted_command_states SET state='reconciled'");
+  await check(0);
+  db.exec(`ALTER TABLE hosted_command_states RENAME TO real_hosted_command_states;
+    CREATE TABLE hosted_command_states AS SELECT host_key, instance_id, state, session_id FROM real_hosted_command_states`);
+  db.exec("UPDATE hosted_command_states SET state='waiting_late_result', instance_id=NULL");
+  assert.match(await check(2), /no matching session host instance/);
+  db.exec("UPDATE hosted_command_states SET state='reconciled'");
   const host = join(hosts, key);
   mkdirSync(host);
   using journal = new DatabaseSync(join(host, 'journal.sqlite'));

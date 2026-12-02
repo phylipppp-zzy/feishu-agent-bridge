@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { counter, errno, HostError, hex, json, openPrivateFile, parseJson, privateDirectory, runtimePaths, string } from './protocol.js';
+import { payloadDigest } from '../contracts.js';
+import { errorDefaults } from '../errors.js';
+import { counter, errno, HostError, hex, json, object, openPrivateFile, optionalString, parseJson, privateDirectory, runtimePaths, string } from './protocol.js';
 import { openHostDatabase, transaction } from './registry.js';
 
 export type OperationState = 'prepared' | 'submitted' | 'terminal' | 'unknown';
@@ -23,6 +25,96 @@ export interface JournalEvent {
 }
 
 const now = () => new Date().toISOString();
+
+export const DEFAULT_RECONCILE_GRACE_MS = 30_000;
+export const settledLateStates = "'confirmed','rejected','reconciled'";
+export const lateStateCheck = `CHECK(state IN ('prepared','submitted','waiting_late_result','unknown_escalated',${settledLateStates}))`;
+export type SettledLateState = 'confirmed' | 'rejected' | 'reconciled';
+export type LateCommandState = SettledLateState | 'prepared' | 'submitted' | 'waiting_late_result' | 'unknown_escalated';
+interface LateAuditEntry { action: 'conflict' | 'audit'; previousState: LateCommandState; state: SettledLateState; evidence: unknown }
+export interface LateCommandIntent {
+  operationId: string;
+  parentOperationId?: string | null;
+  kind: string;
+  businessDigest: string;
+  wireDigest: string;
+  targetTurnId?: string | null;
+  rpcDeadlineMs: number;
+  reconcileDeadlineMs?: number;
+}
+export interface LateCommandRecord extends Required<LateCommandIntent> {
+  state: LateCommandState;
+  evidence: unknown;
+  conflictAudit: LateAuditEntry[] | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface LateOperationIntent extends LateCommandIntent {
+  instanceId: string;
+  subscriptionId?: string | null;
+}
+export interface OperationLateRecord extends LateCommandRecord {
+  instanceId: string;
+  subscriptionId: string | null;
+}
+export type LateResolution = Pick<LateCommandRecord, 'operationId' | 'businessDigest' | 'evidence'> &
+  { targetTurnId?: string | null; state: SettledLateState };
+type OperationLateResolution = LateResolution & Pick<OperationLateRecord, 'instanceId'> &
+  { subscriptionId?: string | null; v1Receipt?: unknown };
+
+export function lateCommandDeadline(rpcDeadlineMs: number, reconcileDeadlineMs = rpcDeadlineMs + DEFAULT_RECONCILE_GRACE_MS): number {
+  counter(rpcDeadlineMs, 'rpcDeadlineMs', 1);
+  return counter(reconcileDeadlineMs, 'reconcileDeadlineMs', rpcDeadlineMs);
+}
+export function validateLateIntent(intent: LateCommandIntent): Required<LateCommandIntent> {
+  object(intent);
+  const rpcDeadlineMs = counter(intent.rpcDeadlineMs, 'rpcDeadlineMs', 1);
+  return {
+    operationId: string(intent.operationId, 'operationId'), kind: string(intent.kind, 'kind'),
+    businessDigest: hex(intent.businessDigest, 'businessDigest'), wireDigest: hex(intent.wireDigest, 'wireDigest'),
+    parentOperationId: optionalString(intent.parentOperationId, 'parentOperationId'),
+    targetTurnId: optionalString(intent.targetTurnId, 'targetTurnId'),
+    rpcDeadlineMs, reconcileDeadlineMs: lateCommandDeadline(rpcDeadlineMs, intent.reconcileDeadlineMs),
+  };
+}
+export function sameLateIntent(record: LateCommandRecord, intent: Required<LateCommandIntent>): boolean {
+  return record.businessDigest === intent.businessDigest && record.kind === intent.kind &&
+    record.parentOperationId === intent.parentOperationId && record.targetTurnId === intent.targetTurnId;
+}
+function evidenceDigest(evidence: unknown): string {
+  try { return payloadDigest(evidence); }
+  catch (error) { throw new HostError('invalid_request', String(error)); }
+}
+
+export const lateCommandColumns = `operation_id AS operationId, parent_operation_id AS parentOperationId,
+  kind, business_digest AS businessDigest, wire_digest AS wireDigest, target_turn_id AS targetTurnId,
+  state, rpc_deadline_ms AS rpcDeadlineMs, reconcile_deadline_ms AS reconcileDeadlineMs,
+  evidence_json, conflict_audit_json, created_at AS createdAt, updated_at AS updatedAt`;
+export function decodeLateCommand<T extends LateCommandRecord>(row: Record<string, unknown>): T {
+  const { evidence_json, conflict_audit_json, ...columns } = row;
+  lateCommandDeadline(counter(columns.rpcDeadlineMs, 'rpcDeadlineMs', 1),
+    counter(columns.reconcileDeadlineMs, 'reconcileDeadlineMs', 1));
+  return { ...columns, evidence: parseJson(String(evidence_json)), conflictAudit: parseJson(String(conflict_audit_json)) } as T;
+}
+
+// Compare canonical evidence so retries with reordered JSON properties are idempotent.
+export function lateResolutionAction(record: LateCommandRecord, resolution: LateResolution) {
+  const { state, evidence } = resolution;
+  if (state !== 'confirmed' && state !== 'rejected' && state !== 'reconciled') return 'invalid';
+  const digest = evidenceDigest(evidence);
+  if (record.state === 'confirmed' || record.state === 'rejected' || record.state === 'reconciled') {
+    if (state === record.state && digest === evidenceDigest(record.evidence)) return 'repeat';
+    return record.conflictAudit?.some(item => item.action === 'conflict' && item.state === state &&
+      evidenceDigest(item.evidence) === digest) ? 'ignore' : 'conflict';
+  }
+  if (record.state === 'unknown_escalated') return state === 'reconciled' ? 'audit' : 'invalid';
+  if (record.state === 'prepared' && state !== 'rejected') return 'invalid';
+  return 'settle';
+}
+
+const lateOperationSelect = `SELECT ${lateCommandColumns}, instance_id AS instanceId,
+  subscription_id AS subscriptionId FROM operation_late_states`;
+const lateUnknown = json({ code: 'outcome_unknown', message: 'provider submission requires reconciliation' });
 
 export const GC_QUERY_KINDS = Object.freeze([
   'read', 'getContextUsage', 'listModels', 'listArtifacts', 'readArtifact', 'inspectTurnResidual',
@@ -181,6 +273,13 @@ export class SessionHostJournal {
           operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL,
           receipt_json TEXT, error_json TEXT, updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS operation_late_states (
+          operation_id TEXT PRIMARY KEY, parent_operation_id TEXT, kind TEXT NOT NULL,
+          business_digest TEXT NOT NULL, wire_digest TEXT NOT NULL, instance_id TEXT NOT NULL,
+          subscription_id TEXT, target_turn_id TEXT, state TEXT NOT NULL ${lateStateCheck},
+          rpc_deadline_ms INTEGER NOT NULL, reconcile_deadline_ms INTEGER NOT NULL,
+          evidence_json TEXT, conflict_audit_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS unacked_events (
           seq INTEGER PRIMARY KEY, instance_id TEXT NOT NULL, payload_json TEXT NOT NULL,
           is_terminal INTEGER NOT NULL CHECK(is_terminal IN (0, 1)), created_at TEXT NOT NULL
@@ -197,6 +296,119 @@ export class SessionHostJournal {
     this.db.close();
   }
 
+  prepareLateOperation(intent: LateOperationIntent): { created: boolean; operation: OperationLateRecord } {
+    return transaction(this.db, () => {
+      const validated = validateLateIntent(intent);
+      const { operationId, kind, businessDigest, wireDigest, rpcDeadlineMs, reconcileDeadlineMs, parentOperationId, targetTurnId } = validated;
+      const instanceId = string(intent.instanceId, 'instanceId');
+      const subscriptionId = optionalString(intent.subscriptionId, 'subscriptionId');
+      const previous = this.getLateOperation(operationId);
+      if (previous) {
+        if (!sameLateIntent(previous, validated)) throw new HostError('invalid_request', 'operation ID business intent mismatch');
+        return { created: false, operation: previous };
+      }
+      if (this.getOperation(operationId)) throw new HostError('invalid_request', 'operation ID already exists in v1 journal');
+      const timestamp = now();
+      this.insertPreparedOperation(operationId, wireDigest, kind, timestamp);
+      this.db.prepare(`INSERT INTO operation_late_states VALUES
+        (?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, NULL, NULL, ?, ?)`)
+        .run(operationId, parentOperationId, kind, businessDigest, wireDigest, instanceId, subscriptionId, targetTurnId,
+          rpcDeadlineMs, reconcileDeadlineMs, timestamp, timestamp);
+      return { created: true, operation: this.getLateOperation(operationId)! };
+    });
+  }
+
+  markLateOperationSubmitted(operationId: string): void {
+    this.advanceLateOperation(operationId, 'prepared', 'submitted',
+      () => this.changeOperation(operationId, 'submitted', null, null, "'prepared'"));
+  }
+  markLateOperationWaiting(operationId: string): void {
+    this.advanceLateOperation(operationId, 'submitted', 'waiting_late_result', () => this.projectLateUnknown(operationId));
+  }
+  private advanceLateOperation(operationId: string, from: LateCommandState, to: LateCommandState, project: () => void): void {
+    transaction(this.db, () => {
+      const state = this.getLateOperation(string(operationId, 'operationId'))?.state;
+      if (state === to) return;
+      if (state !== from) throw new HostError('invalid_request', 'invalid late operation state transition');
+      project();
+      this.db.prepare('UPDATE operation_late_states SET state=?, updated_at=? WHERE operation_id=?').run(to, now(), operationId);
+    });
+  }
+
+  reconcileLateOperation(resolution: OperationLateResolution): OperationLateRecord {
+    object(resolution);
+    return transaction(this.db, () => {
+      const { operationId, businessDigest, instanceId, subscriptionId, targetTurnId, state, evidence, v1Receipt } = resolution;
+      const subscription = optionalString(subscriptionId, 'subscriptionId'), turn = optionalString(targetTurnId, 'targetTurnId');
+      const record = this.getLateOperation(string(operationId, 'operationId'));
+      if (!record || record.businessDigest !== hex(businessDigest, 'businessDigest') || record.instanceId !== string(instanceId, 'instanceId') ||
+          record.subscriptionId !== subscription || record.targetTurnId !== turn) {
+        throw new HostError('invalid_request', 'late operation evidence identity mismatch');
+      }
+      const action = lateResolutionAction(record, resolution);
+      if (action === 'invalid') throw new HostError('invalid_request', 'invalid late operation settlement');
+      if (action === 'repeat' || action === 'ignore') return record;
+      if (action === 'conflict' || action === 'audit') {
+        this.db.prepare(`UPDATE operation_late_states SET updated_at=?, conflict_audit_json=
+          json_insert(coalesce(conflict_audit_json,'[]'),'$[#]',json(?)) WHERE operation_id=?`)
+          .run(now(), json({ action, previousState: record.state, state, evidence }), operationId);
+      }
+      if (action === 'conflict') return this.getLateOperation(operationId)!;
+      if (v1Receipt === undefined) throw new HostError('invalid_request', 'missing v1 receipt');
+      if (state === 'rejected') {
+        const rejection = object(object(v1Receipt).providerRejection);
+        if (typeof rejection.code !== 'string' || !Object.hasOwn(errorDefaults, rejection.code) ||
+            (rejection.message !== undefined && typeof rejection.message !== 'string')) {
+          throw new HostError('invalid_request', 'invalid v1 provider rejection');
+        }
+      }
+      const allowed = record.state === 'prepared' ? "'prepared'" : "'submitted', 'unknown'";
+      this.changeOperation(operationId, 'terminal', json(v1Receipt), null, allowed);
+      if (this.getOperation(operationId)?.state !== 'terminal') throw new Error('missing terminal v1 projection');
+      this.db.prepare('UPDATE operation_late_states SET state=?, evidence_json=?, updated_at=? WHERE operation_id=?')
+        .run(state, json(evidence), now(), operationId);
+      return this.getLateOperation(operationId)!;
+    });
+  }
+
+  private projectLateUnknown(operationId: string): void {
+    const state = this.getOperation(operationId)?.state;
+    if (state === 'unknown') return;
+    if (state !== 'submitted') throw new HostError('invalid_request', 'invalid late operation v1 projection');
+    this.changeOperation(operationId, 'unknown', null, lateUnknown, "'submitted'");
+  }
+
+  private expireLateOperations(nowMs: number): OperationLateRecord[] {
+    const rows = this.db.prepare(`UPDATE operation_late_states SET state='unknown_escalated', updated_at=?
+      WHERE state IN ('submitted','waiting_late_result') AND reconcile_deadline_ms<=? RETURNING operation_id`).all(now(), nowMs);
+    return rows.map(row => {
+      const id = string(row.operation_id, 'operationId');
+      this.projectLateUnknown(id);
+      return this.getLateOperation(id)!;
+    });
+  }
+
+  escalateExpiredLateOperations(nowMs: number): OperationLateRecord[] {
+    return transaction(this.db, () => this.expireLateOperations(counter(nowMs, 'nowMs')));
+  }
+  getLateOperation(operationId: string): OperationLateRecord | undefined {
+    return SessionHostJournal.readLateOperation(this.db, operationId);
+  }
+  listActiveLateOperations(): OperationLateRecord[] {
+    return this.db.prepare(`${lateOperationSelect} WHERE state NOT IN (${settledLateStates}) ORDER BY operation_id`)
+      .all().map(decodeLateCommand<OperationLateRecord>);
+  }
+  private static readLateOperation(db: DatabaseSync, operationId: string): OperationLateRecord | undefined {
+    const row = db.prepare(`${lateOperationSelect} WHERE operation_id=?`).get(operationId);
+    return row && decodeLateCommand<OperationLateRecord>(row);
+  }
+
+  static readLateOperationReadOnly(stateDir: string, key: string, operationId: string): OperationLateRecord | undefined {
+    return this.inspectJournal(stateDir, key, db =>
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operation_late_states'").get()
+        ? this.readLateOperation(db, operationId) : undefined);
+  }
+
   prepareOperation(operationId: string, digest: string, kind: string): { created: boolean; operation: StoredOperation } {
     return transaction(this.db, () => {
       const previous = this.getOperation(operationId);
@@ -204,23 +416,36 @@ export class SessionHostJournal {
         if (previous.digest !== digest) throw new HostError('invalid_request', 'operation ID digest mismatch');
         return { created: false, operation: previous };
       }
-      this.db.prepare("INSERT INTO operations VALUES (?, ?, ?, 'prepared', NULL, NULL, ?)")
-        .run(string(operationId, 'operationId'), hex(digest, 'digest'), string(kind, 'kind'), now());
+      this.insertPreparedOperation(operationId, digest, kind, now());
       return { created: true, operation: { state: 'prepared', digest } };
     });
   }
 
+  private insertPreparedOperation(operationId: string, digest: string, kind: string, timestamp: string): void {
+    this.db.prepare("INSERT INTO operations VALUES (?, ?, ?, 'prepared', NULL, NULL, ?)")
+      .run(string(operationId, 'operationId'), hex(digest, 'digest'), string(kind, 'kind'), timestamp);
+  }
+
   markOperationSubmitted(operationId: string): void {
-    this.changeOperation(operationId, 'submitted', null, null, "'prepared'");
+    this.changeLegacyOperation(operationId, 'submitted', null, "'prepared'");
   }
 
   markOperationTerminal(operationId: string, receipt: unknown): void {
-    const encoded = json(receipt);
-    this.changeOperation(operationId, 'terminal', encoded, null, "'submitted', 'unknown'");
+    this.changeLegacyOperation(operationId, 'terminal', receipt, "'submitted', 'unknown'");
   }
 
   markOperationUnknown(operationId: string, error: unknown): void {
-    this.changeOperation(operationId, 'unknown', null, json(error), "'submitted'");
+    this.changeLegacyOperation(operationId, 'unknown', error, "'submitted'");
+  }
+
+  private changeLegacyOperation(operationId: string, state: OperationState, payload: unknown, allowed: string): void {
+    transaction(this.db, () => {
+      if (this.db.prepare('SELECT 1 FROM operation_late_states WHERE operation_id=?').get(operationId)) {
+        throw new HostError('invalid_request', 'late-managed operation must use late state methods');
+      }
+      this.changeOperation(operationId, state, state === 'terminal' ? json(payload) : null,
+        state === 'unknown' ? json(payload) : null, allowed);
+    });
   }
 
   private changeOperation(operationId: string, state: OperationState, receipt: string | null, error: string | null, allowed: string): void {
@@ -249,12 +474,16 @@ export class SessionHostJournal {
   }
 
   static readOperationReadOnly(stateDir: string, key: string, operationId: string): StoredOperation | undefined {
+    return this.inspectJournal(stateDir, key, db => this.readOperation(db, operationId));
+  }
+
+  private static inspectJournal<T>(stateDir: string, key: string, read: (db: DatabaseSync) => T): T | undefined {
     runtimePaths('/', key);
     const path = join(stateDir, 'session-host', key, 'journal.sqlite');
     try {
       privateDirectory(dirname(path));
       closeSync(openPrivateFile(path, constants.O_RDONLY));
-      return inspectReadOnly(path, db => SessionHostJournal.readOperation(db, operationId), true);
+      return inspectReadOnly(path, read, true);
     } catch (error) { if (errno(error, 'ENOENT') && !fileStat(path)) return undefined; throw error; }
   }
 
@@ -302,8 +531,11 @@ export class SessionHostJournal {
       let seq = 0;
       // Reissue durable, unacked observations in their original order under the new instance cursor.
       for (const event of events) this.insertEvent({ ...event, instanceId, seq: ++seq });
+      const interrupted = this.db.prepare("UPDATE operation_late_states SET state='waiting_late_result', updated_at=? WHERE state='submitted' RETURNING operation_id").all(now());
+      for (const row of interrupted) this.projectLateUnknown(string(row.operation_id, 'operationId'));
       this.db.prepare("UPDATE operations SET state = 'unknown', error_json = ?, updated_at = ? WHERE state = 'submitted'")
         .run(json({ code: 'outcome_unknown', message: 'host exited after submission' }), now());
+      this.expireLateOperations(Date.now());
       this.setState('instanceId', instanceId);
       this.setState('ackedSeq', 0);
       return seq;

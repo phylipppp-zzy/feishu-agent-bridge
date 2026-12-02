@@ -8,6 +8,11 @@ import type { PendingInteractionCandidate, PlatformAcknowledgement, PlatformObse
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import type { HostedGenerationOffset, VerifiedHostedLiveEvidence } from './hosted-restore.js';
 import { reconcilePersistedAgyHistory } from './agy/transcript-reconciliation.js';
+import { counter, hex, object, optionalString, string } from './session-host/protocol.js';
+import {
+  decodeLateCommand, lateCommandColumns, lateResolutionAction, lateStateCheck, sameLateIntent, settledLateStates, validateLateIntent,
+  type LateCommandIntent, type LateCommandRecord, type LateResolution,
+} from './session-host/journal.js';
 
 const isAgyTranscriptMessage = (message: Message): boolean => message.source === 'agy' && /^(?:step|line)-\d+$/.test(message.turnId);
 
@@ -35,6 +40,35 @@ export interface HostedSubscriptionEpoch {
   state: 'active' | 'closed' | 'retired' | 'expired';
   updatedAt: string;
 }
+
+export interface HostedCommandIntent extends LateCommandIntent {
+  sessionId: string;
+  hostKey: string;
+  scope: unknown;
+  originInstanceId: string;
+  originSubscriptionId?: string | null;
+  originEpoch: number;
+}
+export interface HostedCommandRecord extends LateCommandRecord {
+  sessionId: string;
+  hostKey: string;
+  scope: unknown;
+  originInstanceId: string;
+  originSubscriptionId: string | null;
+  originEpoch: number;
+}
+export type HostedCommandResolution = LateResolution & Pick<HostedCommandRecord, 'originInstanceId'> & { originSubscriptionId?: string | null };
+const hostedCommandSelect = `SELECT ${lateCommandColumns}, session_id AS sessionId, host_key AS hostKey, scope_json,
+  instance_id AS originInstanceId, origin_subscription_id AS originSubscriptionId,
+  origin_epoch AS originEpoch FROM hosted_command_states`;
+function decodeHostedCommand({ scope_json, ...row }: Record<string, unknown>): HostedCommandRecord {
+  return { ...decodeLateCommand<HostedCommandRecord>(row), scope: parse(scope_json) };
+}
+function validateHostedCommand<T>(validate: () => T): T {
+  try { return validate(); }
+  catch (error) { return fail('invalid_request', error instanceof Error ? error.message : String(error)); }
+}
+const expirableHostedStates = "('submitted','waiting_late_result')";
 
 function validateHostedEpochKeys(...keys: string[]): void {
   if (keys.some(key => typeof key !== 'string' || !key.trim())) return fail('invalid_request', 'invalid hosted subscription identity');
@@ -103,6 +137,16 @@ export class UnifiedStore {
       );
       CREATE INDEX IF NOT EXISTS idx_hosted_subscription_epochs_active
         ON hosted_subscription_epochs(session_id, state, epoch);
+      CREATE TABLE IF NOT EXISTS hosted_command_states (
+        operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        parent_operation_id TEXT, kind TEXT NOT NULL, business_digest TEXT NOT NULL, wire_digest TEXT NOT NULL,
+        scope_json TEXT NOT NULL, host_key TEXT NOT NULL, instance_id TEXT NOT NULL, origin_subscription_id TEXT, origin_epoch INTEGER NOT NULL,
+        target_turn_id TEXT, state TEXT NOT NULL ${lateStateCheck},
+        rpc_deadline_ms INTEGER NOT NULL, reconcile_deadline_ms INTEGER NOT NULL,
+        evidence_json TEXT, conflict_audit_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hosted_command_states_session_state ON hosted_command_states(session_id, state);
+      CREATE INDEX IF NOT EXISTS idx_hosted_command_states_deadline ON hosted_command_states(state, reconcile_deadline_ms);
       CREATE TABLE IF NOT EXISTS session_settings(session_id TEXT PRIMARY KEY REFERENCES sessions(id), value TEXT NOT NULL, revision INTEGER NOT NULL, operation_id TEXT NOT NULL REFERENCES operations(id));
       CREATE TABLE IF NOT EXISTS migration_receipts(migration_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS operation_turns(operation_id TEXT PRIMARY KEY REFERENCES operations(id), session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL, UNIQUE(session_id,turn_id));
@@ -189,6 +233,115 @@ export class UnifiedStore {
 
   private row(sql: string, ...args: (string | number)[]): Record<string, unknown> | undefined { return this.db.prepare(sql).get(...args) as Record<string, unknown> | undefined; }
   private run(sql: string, ...args: (string | number | null)[]): void { this.db.prepare(sql).run(...args); }
+
+  registerHostedCommand(intent: HostedCommandIntent): { created: boolean; command: HostedCommandRecord } {
+    const validated = validateHostedCommand(() => ({
+      ...validateLateIntent(intent), sessionId: string(intent.sessionId, 'sessionId'), hostKey: string(intent.hostKey, 'hostKey'),
+      scopeDigest: payloadDigest(intent.scope), scopeJson: JSON.stringify(intent.scope),
+      originInstanceId: string(intent.originInstanceId, 'originInstanceId'),
+      subscription: optionalString(intent.originSubscriptionId, 'originSubscriptionId'),
+      originEpoch: counter(intent.originEpoch, 'originEpoch', 1),
+    }));
+    const { operationId, sessionId, hostKey, kind, businessDigest, wireDigest, parentOperationId, targetTurnId,
+      scopeDigest, scopeJson, originInstanceId, subscription, originEpoch, rpcDeadlineMs, reconcileDeadlineMs } = validated;
+    if (!/^[0-9a-f]{32}$/.test(hostKey)) return fail('invalid_request', 'invalid hostKey');
+    return this.transaction(() => {
+      const previous = this.getHostedCommand(operationId);
+      if (previous) {
+        if (!sameLateIntent(previous, validated) || previous.sessionId !== sessionId || previous.hostKey !== hostKey ||
+            validateHostedCommand(() => payloadDigest(previous.scope)) !== scopeDigest) {
+          return fail('idempotency_conflict', 'operation ID business intent mismatch');
+        }
+        return { created: false, command: previous };
+      }
+      if (!this.row('SELECT 1 FROM sessions WHERE id=?', sessionId)) return fail('invalid_request', 'unknown session');
+      const timestamp = new Date().toISOString();
+      this.run(`INSERT INTO hosted_command_states VALUES
+        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, NULL, NULL, ?, ?)`,
+      operationId, sessionId, parentOperationId, kind, businessDigest, wireDigest, scopeJson, hostKey,
+      originInstanceId, subscription, originEpoch, targetTurnId, rpcDeadlineMs, reconcileDeadlineMs, timestamp, timestamp);
+      return { created: true, command: this.getHostedCommand(operationId)! };
+    });
+  }
+
+  markHostedCommandSubmitted(operationId: string): void {
+    this.advanceHostedCommand(operationId, 'prepared', 'submitted');
+  }
+  markHostedCommandWaitingLateResult(operationId: string): void {
+    this.advanceHostedCommand(operationId, 'submitted', 'waiting_late_result');
+  }
+  private advanceHostedCommand(operationId: string, from: string, to: string): void {
+    this.transaction(() => {
+      const state = this.getHostedCommand(operationId)?.state;
+      if (state === to) return;
+      if (state !== from) return fail('invalid_request', 'invalid hosted command state transition');
+      this.run('UPDATE hosted_command_states SET state=?, updated_at=? WHERE operation_id=?', to, new Date().toISOString(), operationId);
+    });
+  }
+
+  settleHostedCommand(resolution: HostedCommandResolution): HostedCommandRecord {
+    const { operationId, businessDigest, originInstanceId, originSubscriptionId, targetTurnId, state, evidence } =
+      validateHostedCommand(() => ({ ...resolution, operationId: string(object(resolution).operationId, 'operationId'),
+        businessDigest: hex(resolution.businessDigest, 'businessDigest'),
+        originInstanceId: string(resolution.originInstanceId, 'originInstanceId'),
+        originSubscriptionId: optionalString(resolution.originSubscriptionId, 'originSubscriptionId'),
+        targetTurnId: optionalString(resolution.targetTurnId, 'targetTurnId') }));
+    return this.transaction(() => {
+      const record = this.getHostedCommand(operationId);
+      if (!record || record.businessDigest !== businessDigest || record.originInstanceId !== originInstanceId ||
+          record.originSubscriptionId !== originSubscriptionId || record.targetTurnId !== targetTurnId) {
+        return fail('invalid_request', 'hosted command evidence identity mismatch');
+      }
+      const action = validateHostedCommand(() => lateResolutionAction(record, resolution));
+      if (action === 'invalid') return fail('invalid_request', 'invalid hosted command settlement');
+      if (action === 'repeat' || action === 'ignore') return record;
+      const timestamp = new Date().toISOString();
+      if (action === 'conflict' || action === 'audit') {
+        this.run(`UPDATE hosted_command_states SET updated_at=?, conflict_audit_json=
+          json_insert(coalesce(conflict_audit_json,'[]'),'$[#]',json(?)) WHERE operation_id=?`,
+        timestamp, JSON.stringify({ action, previousState: record.state, state, evidence }), operationId);
+      }
+      if (action !== 'conflict') {
+        this.run('UPDATE hosted_command_states SET state=?, evidence_json=?, updated_at=? WHERE operation_id=?',
+          state, JSON.stringify(evidence), timestamp, operationId);
+      }
+      return this.getHostedCommand(operationId)!;
+    });
+  }
+  getHostedCommand(operationId: string): HostedCommandRecord | undefined {
+    const row = this.row(`${hostedCommandSelect} WHERE operation_id=?`, validateHostedCommand(() => string(operationId, 'operationId')));
+    return row && decodeHostedCommand(row);
+  }
+  listPendingHostedCommands(sessionId?: string): HostedCommandRecord[] {
+    const id = validateHostedCommand(() => optionalString(sessionId, 'sessionId'));
+    return this.db.prepare(`${hostedCommandSelect} WHERE state NOT IN (${settledLateStates})
+      AND (? IS NULL OR session_id=?) ORDER BY operation_id`)
+      .all(id, id).map(decodeHostedCommand);
+  }
+
+  scanExpiredHostedCommands(nowMs: number,
+    finalReceiptCheck?: (command: HostedCommandRecord) => HostedCommandResolution | undefined,
+  ): HostedCommandRecord[] {
+    validateHostedCommand(() => counter(nowMs, 'nowMs'));
+    if (finalReceiptCheck !== undefined && typeof finalReceiptCheck !== 'function') return fail('invalid_request', 'invalid finalReceiptCheck');
+    const candidates = this.db.prepare(`SELECT operation_id FROM hosted_command_states
+      WHERE state IN ${expirableHostedStates} AND reconcile_deadline_ms<=? ORDER BY reconcile_deadline_ms, operation_id`).all(nowMs);
+    return candidates.flatMap(({ operation_id }) => {
+      const id = String(operation_id), command = this.getHostedCommand(id);
+      if (!command) return [];
+      if (command.state !== 'submitted' && command.state !== 'waiting_late_result') return [command];
+      const receipt = finalReceiptCheck?.(command);
+      if (receipt !== undefined) {
+        if (receipt?.operationId !== id) return fail('invalid_request', 'final receipt operation ID mismatch');
+        return [this.settleHostedCommand(receipt)];
+      }
+      this.run(`UPDATE hosted_command_states SET state='unknown_escalated', updated_at=?
+        WHERE operation_id=? AND state IN ${expirableHostedStates}`, new Date().toISOString(), id);
+      const latest = this.getHostedCommand(id);
+      return latest ? [latest] : [];
+    });
+  }
+
   private session(id: string): Session { const r = this.row('SELECT value FROM sessions WHERE id=?', id); if (!r) return fail('invalid_request', 'unknown session'); return parse<Session>(r.value); }
   getSession(id: string): Session { return this.session(id); }
   findInteraction(id: string): Interaction | null { const row = this.row('SELECT value FROM interactions WHERE id=?', id); return row ? parse<Interaction>(row.value) : null; }
