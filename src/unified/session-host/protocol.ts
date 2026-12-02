@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import type { Socket } from 'node:net';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { payloadDigest } from '../contracts.js';
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME_BYTES = 1_048_576;
@@ -33,6 +34,7 @@ export type Fields = Record<string, unknown>;
 export interface HostCapabilities {
   query?: boolean;
   subscription_epoch?: boolean;
+  late_result?: boolean;
 }
 
 export const hostCapabilities = { query: true, subscription_epoch: true } as const;
@@ -40,7 +42,7 @@ export const hostCapabilities = { query: true, subscription_epoch: true } as con
 export function parseHostCapabilities(value: unknown): HostCapabilities {
   const fields = value === undefined ? {} : object(value);
   const capabilities: HostCapabilities = {};
-  for (const key of ['query', 'subscription_epoch'] as const) {
+  for (const key of ['query', 'subscription_epoch', 'late_result'] as const) {
     if (!(Object.hasOwn(fields, key))) continue;
     const enabled = fields[key];
     if (typeof enabled !== 'boolean') throw new HostError('invalid_request', `invalid capability: ${key}`);
@@ -53,6 +55,7 @@ export function negotiateHostCapabilities(advertised: HostCapabilities, requeste
   return {
     ...(advertised.query && requested.query ? { query: true } : {}),
     ...(advertised.subscription_epoch && requested.subscription_epoch ? { subscription_epoch: true } : {}),
+    ...(advertised.late_result && requested.late_result ? { late_result: true } : {}),
   };
 }
 
@@ -75,6 +78,10 @@ export function counter(value: unknown, field: string, min = 0): number {
     throw new HostError('invalid_request', 'invalid ' + field);
   }
   return value;
+}
+
+export function optionalString(value: unknown, field: string): string | null {
+  return value == null ? null : string(value, field);
 }
 
 export function hex(value: unknown, field: string): string {
@@ -396,6 +403,25 @@ export function decodeChunkedJson(bytes: Uint8Array): unknown {
 
 export function commandDigest(kind: string, args: unknown, attachment: Uint8Array | null = null): string {
   return sha256(json([kind, args, attachment && sha256(attachment)]));
+}
+
+/** Frozen digest contract: omit transport guards and the translated respond generation. */
+export function businessCommandDigest(kind: string, businessPayload: unknown, attachment: Uint8Array | null = null): string {
+  if (businessPayload && typeof businessPayload === 'object' && !Array.isArray(businessPayload)) {
+    const fields = Object.getOwnPropertyDescriptors(businessPayload);
+    delete fields.operationId;
+    delete fields.expectedConnectionGeneration;
+    delete fields.expectedControlGeneration;
+    const interaction = fields.interaction?.value;
+    if (kind === 'respond' && interaction && typeof interaction === 'object' && !Array.isArray(interaction)) {
+      const original = Object.getOwnPropertyDescriptors(interaction);
+      delete original.connectionGeneration;
+      fields.interaction!.value = Object.create(Object.getPrototypeOf(interaction), original);
+    }
+    businessPayload = Object.create(Object.getPrototypeOf(businessPayload), fields);
+  }
+  try { return payloadDigest(['hosted-business-command', kind, businessPayload, attachment && sha256(attachment)]); }
+  catch (error) { throw new HostError('invalid_request', String(error)); }
 }
 
 export interface SnapshotPage {
