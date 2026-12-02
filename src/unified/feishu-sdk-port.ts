@@ -143,12 +143,16 @@ function rejectCode(code: unknown): void {
   if (rejection !== null) throw new FeishuApiRejected(rejection);
 }
 
-async function feishuMessageWrite<T extends FeishuErrorBody>(write: () => Promise<T>): Promise<T> {
+async function feishuMessageWrite<T extends FeishuErrorBody>(write: () => Promise<T>,
+  recover?: (rejection: unknown) => Promise<T> | undefined): Promise<T> {
   try {
     const response = await write();
-    rejectCode(response?.code);
+    if (platformErrorCode(response?.code) !== null) throw response;
     return response;
   } catch (error) {
+    // Schema recovery needs the original Feishu body, including nested msg.
+    const retry = recover?.(error);
+    if (retry) return retry;
     throw normalizeFeishuRejection(error);
   }
 }
@@ -809,18 +813,16 @@ export class FeishuSdkPort implements FeishuPort {
       return this.client.im.message.patch({path:{message_id:messageId},data:{content}});
     };
     const retryGuard = !row && schema === '1.0' ? legacyRootGuard : undefined;
-    try {
-      const response = await patch(schema);
-      if (!retryGuard || !requiresCardSchemaV2(response)) {
-        rejectCode(response?.code);
-        return schema;
-      }
-    } catch (error) {
-      if (!retryGuard || !requiresCardSchemaV2(error)) throw normalizeFeishuRejection(error);
-    }
-    await retryGuard();
-    await feishuMessageWrite(() => patch('2.0'));
-    return '2.0';
+    let writtenSchema = schema;
+    await feishuMessageWrite(() => patch(schema), retryGuard && (error => {
+      if (!requiresCardSchemaV2(error)) return;
+      return (async () => {
+        await retryGuard();
+        writtenSchema = '2.0';
+        return feishuMessageWrite(() => patch('2.0'));
+      })();
+    }));
+    return writtenSchema;
   }
   async sendFile(destination:string,name:string,content:Uint8Array,deliveryId:string,guard?:()=>Promise<void>):Promise<void> {
     return this.queueDelivery(deliveryId, () => this.sendFileNow(destination, name, content, deliveryId, guard));

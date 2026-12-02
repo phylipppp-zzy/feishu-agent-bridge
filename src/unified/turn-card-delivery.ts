@@ -153,6 +153,7 @@ export class TurnCardDelivery {
     turnId?: string;
   }>();
   private closed = false;
+  private readonly processWrites = new Map<string, { settled: Promise<void>; dirty: boolean }>();
   private readonly finalizing = new Set<string>();
   private viewSchemaReady = false;
   constructor(private readonly db: DatabaseSync, private readonly service: UnifiedService,
@@ -305,6 +306,7 @@ export class TurnCardDelivery {
     if (this.timers.get(id)?.at === at) return;
     this.cancel(key);
     const timer = setTimeout(() => {
+      if (this.timers.get(id)?.timer !== timer) return;
       this.timers.delete(id);
       if (!this.closed) this.deps.wake(key[0]);
     }, Math.max(0, at - Date.now()));
@@ -558,6 +560,7 @@ export class TurnCardDelivery {
     const guard = input.guard ?? (() => this.deps.guard(binding));
     let current = this.slot(key);
     let old = this.view(key);
+    if (!terminal && isTerminalTurn(old?.status ?? undefined)) return 'abandoned';
     let cardId = current?.card_id ?? null;
     const firstId = streamId(key);
     const finalId = deliveryId('turn-process-final', key);
@@ -580,6 +583,12 @@ export class TurnCardDelivery {
       const receipt = await this.deliveryState(pending.view.delivery);
       await guard();
       const pendingTerminal = isTerminalTurn(pending.view.status ?? undefined);
+      // A live PATCH rejected by the platform leaves its cooldown on this card.
+      if (terminal && cardId && pending.attempts && pending.retryAfter > Date.now() &&
+        (receipt === undefined || receipt === 'not_sent')) {
+        this.schedule(key, pending.retryAfter);
+        return 'retry_later';
+      }
       if (terminal && (pending.replaced || !pending.view.delivery.startsWith(finalId)) && receipt !== 'unknown' && receipt !== 'sent') {
         // A queued retry under a live or legacy delivery key cannot serve as the archive write.
         this.journal(() => {
@@ -598,7 +607,7 @@ export class TurnCardDelivery {
         if (cardId !== null && !pending.replaced && !pendingTerminal) {
           // Keep the stale receipt linked until a replacement PATCH can run.
           const patchAt = current!.updated_at + PATCH_INTERVAL_MS;
-          if (patchAt > Date.now()) {
+          if (!terminal && patchAt > Date.now()) {
             this.schedule(key, patchAt);
             return 'retry_later';
           }
@@ -722,7 +731,7 @@ export class TurnCardDelivery {
       heartbeat();
       return 'ready';
     }
-    if (!pending && cardId && current && current.updated_at + PATCH_INTERVAL_MS > now) {
+    if (!terminal && !pending && cardId && current && current.updated_at + PATCH_INTERVAL_MS > now) {
       this.saveView(key, { schema, status: old?.status ?? null, title: old?.title ?? '', signature: old?.signature ?? '',
         content_signature: staleDeliveries.length ? '' : old?.content_signature ?? '', delivery: old?.delivery ?? firstId, dirty: 1 });
       this.schedule(key, current.updated_at + PATCH_INTERVAL_MS);
@@ -758,8 +767,28 @@ export class TurnCardDelivery {
   }
 
   async renderStreamMessage(input: TurnView): Promise<boolean> {
-    if (this.replySlot(input.key) || this.hasPendingFinalization(input.key)) return false;
-    return await this.putCard(input) === 'ready';
+    const { key } = input;
+    const id = streamId(key);
+    if (this.closed || this.finalizing.has(id) || this.replySlot(key) || this.hasPendingFinalization(key)) return false;
+    const inFlight = this.processWrites.get(id);
+    if (inFlight) {
+      inFlight.dirty = true;
+      return false;
+    }
+    const result = this.putCard(input);
+    const write = { settled: result.then(() => undefined, () => undefined), dirty: false };
+    this.processWrites.set(id, write);
+    try {
+      return await result === 'ready';
+    } finally {
+      this.processWrites.delete(id);
+      if (write.dirty && !this.closed && !this.finalizing.has(id)) {
+        // Read the latest snapshot on the next wake, using the ordinary window.
+        const slot = this.slot(key);
+        const next = slot?.card_id ? slot.updated_at + PATCH_INTERVAL_MS : this.timers.get(id)?.at ?? Date.now();
+        this.schedule(key, Math.max(next, this.attempt(key)?.retryAfter ?? 0));
+      }
+    }
   }
 
   async needsFinalization(input: TurnView, messages: readonly Message[], events: readonly Event[],
@@ -809,9 +838,13 @@ export class TurnCardDelivery {
   async finalizeTurnCard(input: TurnView): Promise<boolean> {
     const { key, processCardId } = input;
     const id = streamId(key);
-    if (this.finalizing.has(id)) return false;
+    if (this.closed || this.finalizing.has(id)) return false;
     this.finalizing.add(id);
+    this.cancel(key);
     try {
+      const inFlight = this.processWrites.get(id);
+      if (inFlight) await inFlight.settled;
+      if (this.closed) return false;
       const guard = input.guard ?? (() => this.deps.guard([key[0], key[1], key[2]]));
       await guard();
       const old = this.view(key);

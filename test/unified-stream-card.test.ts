@@ -82,9 +82,10 @@ test('multiple message items converge on the separate final reply', async t => {
   x.message('three', 'final', 1, true);
   x.finish();
   await x.sync();
-  assert.equal(x.writes.length, 1, 'archival remains throttled');
+  assert.equal(x.writes.length, 3, 'archival bypasses the normal PATCH window');
   t.mock.timers.tick(PATCH_INTERVAL_MS);
   await x.sync();
+  assert.equal(x.writes.length, 3);
   const [process, archive, reply] = x.writes;
   assert.equal(archive?.id, process?.id);
   assert.match(archive?.card.text ?? '', /过程已归档/);
@@ -108,7 +109,7 @@ test('twenty partials coalesce, restart archives existing progress and sends one
   x.message('m', 'final', 21, true);
   x.finish();
   await x.sync();
-  assert.equal(x.writes.length, 1);
+  assert.deepEqual(x.writes.map(write => write.kind), ['send', 'patch', 'send']);
   t.mock.timers.tick(PATCH_INTERVAL_MS);
   await x.sync();
   await x.sync();
@@ -164,10 +165,8 @@ test('a lost archive PATCH receipt reconciles after restart and the reply is sen
   await x.sync();
   x.message('m', 'final', 2, true);
   x.finish();
-  await x.sync();
-  assert.deepEqual(x.writes.map(write => write.kind), ['send'], 'archive remains throttled');
-  t.mock.timers.tick(PATCH_INTERVAL_MS);
   await assert.rejects(x.sync(), /archive acknowledgement lost/);
+  assert.deepEqual(x.writes.map(write => write.kind), ['send', 'patch']);
   assert.match(archiveDelivery, /^turn-process-final:/);
   x.restart();
   await x.sync();

@@ -6,9 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
 import type { UnifiedService } from '../src/unified/adapter.js';
-import type { Message, Session, Turn } from '../src/unified/contracts.js';
+import type { Interaction, Message, Session, Turn } from '../src/unified/contracts.js';
 import type { ChannelCard } from '../src/unified/feishu-cards.js';
 import { FeishuChannel } from '../src/unified/feishu-channel.js';
+import { FeishuInteractionCards } from '../src/unified/feishu-interaction-cards.js';
 import { FeishuApiRejected, FeishuSdkPort } from '../src/unified/feishu-sdk-port.js';
 import { WatchHub } from '../src/unified/hubs/watch-hub.js';
 import type { WatchEvent } from '../src/unified/hubs/watch-types.js';
@@ -74,7 +75,9 @@ test('running card heartbeats skip elapsed-only writes and preserve the exact fi
   await delivery.renderStreamMessage(input);
   assert.equal(patches[1]!.text, 'updated');
 
-  t.mock.timers.tick(4000);
+  assert.equal(await delivery.renderStreamMessage({
+    ...input, message: { ...message, revision: 3, blocks: [{ type: 'text', text: 'queued draft' }] },
+  }), false);
   await delivery.finalizeTurnCard({
     ...input, turn: { ...turn, status: 'completed', endedAt: new Date(start + 183_000).toISOString() },
   });
@@ -483,3 +486,217 @@ test('alert writes recheck the delivery guard and destination after the queue wa
   await Promise.all([first, guardRejected, routeRejected, last]);
   assert.deepEqual(calls, ['first', 'last']);
 });
+
+for (const rateLimited of [false, true]) {
+  test(`terminal process PATCH waits only for the same card and explicit cooldown (429=${rateLimited})`, { timeout: 3000 }, async t => {
+    const { sdk, message: wire } = sdkFixture(t, '0');
+    const start = Date.parse('2026-11-27T00:00:00Z');
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+    using db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE channel_deliveries (delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL); CREATE TABLE channel_delivery_diagnostics (delivery_id TEXT PRIMARY KEY, kind TEXT, platform_code INTEGER)');
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const patches: Array<{ id: string; title: string }> = [];
+    let sends = 0;
+    wire.create = async () => ({ code: 0, data: { message_id: String(++sends) } });
+    wire.patch = async ({ data, path }) => {
+      patches.push({ id: path.message_id, title: JSON.parse(data.content).header.title.content });
+      if (patches.length === 1) {
+        started.resolve();
+        await release.promise;
+        if (rateLimited) return { code: 230429 };
+      }
+      return { code: 0 };
+    };
+    const wakes: string[] = [];
+    const delivery = new TurnCardDelivery(db, {} as UnifiedService, sdk, {
+      async guard() {}, stamp: (_destination, view) => view, wake: destination => wakes.push(destination),
+    });
+    try {
+      const turn: Turn = { turnId: 't', sessionId: 's', status: 'running', inputId: null, model: null,
+        startedAt: new Date(start).toISOString(), endedAt: null, outputIds: [] };
+      const input: Parameters<TurnCardDelivery['renderStreamMessage']>[0] = {
+        key: ['chat', 's', 'scope', 't'], turn, provider: 'codex', sessionConnected: true,
+        tools: [{ turnId: 't', callId: 'tool', phase: 'running', tool: 'Bash', summary: 'Bash · tests' }],
+      };
+      const draft = (revision: number): Message => ({ messageId: 'm', sessionId: 's', turnId: 't', role: 'assistant',
+        blocks: [{ type: 'text', text: `draft ${revision}` }], sequence: 1, revision, final: false, source: 'codex' });
+      await delivery.renderStreamMessage({ ...input, message: draft(0) });
+      t.mock.timers.tick(2500);
+      const first = delivery.renderStreamMessage({ ...input, message: draft(1) });
+      await started.promise;
+      const merged = Array.from({ length: 99 }, (_, i) => delivery.renderStreamMessage({ ...input, message: draft(i + 2) }));
+      const other = { ...input, key: ['chat', 's', 'scope', 'other'] as typeof input.key };
+      await delivery.renderStreamMessage(other);
+      const terminal = { ...input, turn: { ...turn, status: 'completed' as const, endedAt: new Date().toISOString() } };
+      const finalized = delivery.finalizeTurnCard(terminal);
+      await nextTurn();
+      const beforeRelease = [...patches];
+      const sendsBeforeRelease = sends;
+      release.resolve();
+      const [firstSent, allMerged, finalizedImmediately] = await Promise.all([first, Promise.all(merged), finalized]);
+      assert.equal(beforeRelease.length, 1);
+      assert.equal(sendsBeforeRelease, 2, 'another card made progress while the first PATCH was locked');
+      assert.equal(firstSent, !rateLimited);
+      assert.ok(allMerged.every(sent => !sent));
+      if (rateLimited) {
+        assert.equal(finalizedImmediately, false);
+        t.mock.timers.tick(2999);
+        assert.equal(await delivery.finalizeTurnCard(terminal), false);
+        assert.equal(patches.length, 1);
+        t.mock.timers.tick(1);
+        assert.equal(await delivery.finalizeTurnCard(terminal), true);
+      } else {
+        assert.equal(finalizedImmediately, true);
+      }
+      assert.equal(patches.length, 2);
+      assert.equal(patches[1]!.id, patches[0]!.id);
+      assert.match(patches[1]!.title, /执行过程已完成/);
+      const pastWakes = wakes.length;
+      t.mock.timers.tick(2500);
+      assert.equal(wakes.length, pastWakes);
+      assert.equal(await delivery.renderStreamMessage({ ...input, message: draft(100) }), false);
+      assert.equal(patches.length, 2);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM channel_deliveries WHERE delivery_id LIKE 'turn-update:%' AND state='sent'").get()?.n,
+        rateLimited ? 0 : 1);
+    } finally {
+      release.resolve();
+      delivery.close();
+    }
+  });
+}
+
+test('interaction PATCH cooldown is scoped to the message and view, and expires', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  using db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE channel_interaction_cards (destination TEXT, session_id TEXT, interaction_id TEXT,
+      revision INTEGER, message_id TEXT, binding_scope TEXT);
+    CREATE TABLE channel_interaction_view (destination TEXT, session_id TEXT, interaction_id TEXT, signature TEXT,
+      PRIMARY KEY(destination,session_id,interaction_id));
+    CREATE TABLE channel_deliveries (delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+    INSERT INTO channel_interaction_cards VALUES ('chat','s','a',0,'card-a','scope'), ('chat','s','b',0,'card-b','scope');
+  `);
+  let current: Interaction = {
+    sessionId: 's', turnId: 't', interactionId: 'a', nativeRequestId: 'request', connectionGeneration: 1, revision: 1,
+    status: 'awaiting_answer', expiresAt: null, nativeResult: null, toolInputDigest: 'digest', kind: 'approval',
+    tool: 'Bash', action: 'pwd', scope: 'once',
+  };
+  const attempts: Array<{ messageId: string; id: string; view: ChannelCard }> = [];
+  const waiting = deferred<void>();
+  const release = deferred<void>();
+  let hold = false;
+  const service = { async getInteraction(id: string) { return { ...current, interactionId: id }; } } as UnifiedService;
+  const cards = new FeishuInteractionCards(db, service, {
+    async send() { assert.fail('existing interaction must PATCH'); }, async sendFile() {},
+    async update(_destination, messageId, view, id, guard) {
+      if (hold) {
+        waiting.resolve();
+        await release.promise;
+      }
+      await guard?.();
+      attempts.push({ messageId, id, view });
+      if (view.actions.length) throw new FeishuApiRejected(230429);
+    },
+  }, {
+    async checkBinding() {}, accessMode: () => 'interactive', stamp: (_destination, view) => view,
+    async deliver() { assert.fail('existing interaction must PATCH'); },
+  });
+  const poll = (id = 'a') => cards.render('chat', 's', id, 'scope');
+  await Promise.all(Array.from({ length: 5 }, () => poll()));
+  assert.deepEqual(attempts.map(attempt => attempt.messageId), ['card-a']);
+  assert.equal(db.prepare('SELECT state FROM channel_deliveries WHERE delivery_id=?').get(attempts[0]!.id)?.state, 'unknown');
+  await poll('b');
+  t.mock.timers.tick(29_999);
+  await poll();
+  assert.equal(attempts.length, 2);
+  t.mock.timers.tick(1);
+  await poll();
+  assert.equal(attempts.length, 3);
+  const awaiting = current;
+  // A new signature can proceed even before an interaction revision changes.
+  current = { ...current, action: 'ls' };
+  hold = true;
+  const stalePoll = poll();
+  await waiting.promise;
+  current = { ...awaiting, status: 'answer_pending_delivery', revision: 2 };
+  const userRefresh = poll();
+  hold = false;
+  release.resolve();
+  await Promise.all([stalePoll, userRefresh]);
+  assert.deepEqual(attempts.map(attempt => attempt.messageId), ['card-a', 'card-b', 'card-a', 'card-a']);
+  assert.match(attempts[3]!.view.text, /等待原端确认/);
+  assert.equal(db.prepare('SELECT state FROM channel_deliveries WHERE delivery_id=?').get(attempts[3]!.id)?.state, 'sent');
+});
+
+function legacyRoot() {
+  const sdk = new FeishuSdkPort({ appId: 'app', appSecret: 'fixture' }, ':memory:', new Set(['chat']), 'owner');
+  sdk.importMigrationRoute('legacy', {
+    destination: 'topic:legacy', rootId: 'root', sessionId: 's', chatId: 'chat', owner: 'owner', appId: 'app',
+  });
+  const versions: string[] = [];
+  const transport = {
+    async patch(): Promise<unknown> { return { code: 0 }; },
+    create: () => assert.fail('PATCH failure must never create a card'),
+    reply: () => assert.fail('PATCH failure must never post a reply'),
+  };
+  Object.assign(sdk, { client: { im: { message: {
+    ...transport,
+    patch: ({ data, path }: { data: { content: string }; path: { message_id: string } }) => {
+      assert.equal(path.message_id, 'root');
+      versions.push(JSON.parse(data.content).schema ?? '1.0');
+      return transport.patch();
+    },
+  } } } });
+  const update = (guard?: () => Promise<void>) => sdk.update('topic:legacy', 'root',
+    { title: 'legacy title', text: '', actions: [] }, 'topic-title:legacy', guard);
+  return { sdk, transport, versions, update };
+}
+
+for (const rejection of [
+  { code: 200830 },
+  { response: { data: { code: 230099, msg: 'Invalid card, ext=ErrCode: 200830; schema mismatch' } } },
+]) {
+  test(`legacy PATCH retries the original schema rejection (${JSON.stringify(rejection)})`, async t => {
+    const f = legacyRoot();
+    t.after(() => f.sdk.close());
+    f.transport.patch = async () => {
+      if (f.versions.length > 1) return { code: 0 };
+      if ('response' in rejection) throw [new Error('HTTP 400'), rejection];
+      return rejection;
+    };
+    let checks = 0;
+    await f.update(async () => { checks++; });
+    assert.equal(checks, 2);
+    assert.deepEqual(f.versions, ['1.0', '2.0']);
+    assert.equal(await f.sdk.lookupDelivery('topic-title:legacy'), 'sent');
+    await f.update();
+    assert.deepEqual(f.versions, ['1.0', '2.0', '2.0']);
+  });
+}
+
+test('legacy PATCH preserves ambiguous transport errors and normalizes unrelated 230099 without retry', async t => {
+  const f = legacyRoot();
+  t.after(() => f.sdk.close());
+  const transportError = Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+  f.transport.patch = async () => { throw transportError; };
+  await assert.rejects(f.update(), error => error === transportError);
+  f.transport.patch = async () => ({ code: 230099, msg: 'Invalid card, ext=ErrCode: 200861' });
+  await assert.rejects(f.update(), (error: unknown) => error instanceof FeishuApiRejected && error.platformCode === 230099);
+  assert.deepEqual(f.versions, ['1.0', '1.0']);
+  assert.equal(await f.sdk.lookupDelivery('topic-title:legacy'), 'unknown');
+});
+
+for (const fence of ['unbind', 'close'] as const) {
+  test(`legacy schema retry checks the ${fence} fence after the first PATCH`, async t => {
+    const f = legacyRoot();
+    t.after(() => f.sdk.close());
+    f.transport.patch = async () => {
+      if (fence === 'unbind') assert.equal(f.sdk.rollbackMigrationRoute('legacy'), 'removed');
+      else f.sdk.close();
+      return { code: 200830 };
+    };
+    await assert.rejects(f.update(), fence === 'unbind' ? /destination unauthorized|message route mismatch/ : /SDK port closing/);
+    assert.deepEqual(f.versions, ['1.0']);
+  });
+}
