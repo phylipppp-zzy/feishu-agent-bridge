@@ -1,7 +1,7 @@
 import { createConnection, type Socket } from 'node:net';
 import {
   checkPrivateSocket, chunkPayload, ChunkAssembler, commandDigest, counter, decodeChunkedJson,
-  handshakeMac, hex, HostError, json, MAX_PAYLOAD_BYTES, negotiateHostCapabilities, nonce, object, parseHostCapabilities, parseRef, privateDirectory,
+  handshakeMac, hex, HostError, json, MAX_PAYLOAD_BYTES, negotiateHostCapabilities, nonce, object, optionalString, parseHostCapabilities, parseRef, privateDirectory,
   readSecret, rpcRequest, RpcWire, runtimePaths, sameRef, snapshotDigest, string, verifyMac,
   type Challenge, type Fields, type HostCapabilities, type HostRef, type RpcMessage,
 } from './protocol.js';
@@ -338,13 +338,23 @@ export class SessionHostClient {
     this.close();
   }
 
-  async shutdown(reason: string): Promise<{ outcome: 'closed' } | { outcome: 'busy'; reason: string }> {
+  async shutdown(reason: string, options?: { retireId?: string }) {
+    const { lease, barrierSeq, negotiatedCapabilities } = this.attached();
+    const atSeq = this.currentCursor?.seq ?? barrierSeq;
+    const clean = negotiatedCapabilities.clean_retirement;
     const result = object(await this.request('shutdown', {
-      lease: this.attached().lease, expectedInstanceId: this.hello.instanceId,
-      atSeq: this.currentCursor?.seq ?? this.attached().barrierSeq, reason,
+      lease, expectedInstanceId: this.hello.instanceId, atSeq, reason,
+      ...(clean && options?.retireId !== undefined ? { retireId: string(options.retireId, 'retireId') } : {}),
     }));
-    if (result.outcome === 'closed') return { outcome: 'closed' };
-    if (result.outcome === 'busy') return { outcome: 'busy', reason: string(result.reason, 'reason') };
+    if (result.outcome === 'busy') return { outcome: 'busy' as const, reason: string(result.reason, 'reason') };
+    if (!clean && result.outcome === 'closed') return { outcome: 'closed' as const };
+    if (clean && (result.outcome === 'closed' || result.outcome === 'draining')) {
+      const retireId = string(result.retireId, 'retireId');
+      const finalSeq = counter(result.finalSeq, 'finalSeq');
+      if (finalSeq !== atSeq || (options?.retireId !== undefined && retireId !== options.retireId) ||
+          !Object.hasOwn(result, 'subscriptionId')) throw new HostError('invalid_request', 'invalid retirement barrier');
+      return { outcome: result.outcome, retireId, finalSeq, subscriptionId: optionalString(result.subscriptionId, 'subscriptionId') };
+    }
     throw new HostError('invalid_request', 'invalid shutdown outcome');
   }
 

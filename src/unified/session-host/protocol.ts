@@ -35,6 +35,7 @@ export interface HostCapabilities {
   query?: boolean;
   subscription_epoch?: boolean;
   late_result?: boolean;
+  clean_retirement?: boolean;
 }
 
 export const hostCapabilities = { query: true, subscription_epoch: true } as const;
@@ -42,7 +43,7 @@ export const hostCapabilities = { query: true, subscription_epoch: true } as con
 export function parseHostCapabilities(value: unknown): HostCapabilities {
   const fields = value === undefined ? {} : object(value);
   const capabilities: HostCapabilities = {};
-  for (const key of ['query', 'subscription_epoch', 'late_result'] as const) {
+  for (const key of ['query', 'subscription_epoch', 'late_result', 'clean_retirement'] as const) {
     if (!(Object.hasOwn(fields, key))) continue;
     const enabled = fields[key];
     if (typeof enabled !== 'boolean') throw new HostError('invalid_request', `invalid capability: ${key}`);
@@ -56,6 +57,7 @@ export function negotiateHostCapabilities(advertised: HostCapabilities, requeste
     ...(advertised.query && requested.query ? { query: true } : {}),
     ...(advertised.subscription_epoch && requested.subscription_epoch ? { subscription_epoch: true } : {}),
     ...(advertised.late_result && requested.late_result ? { late_result: true } : {}),
+    ...(advertised.clean_retirement && requested.clean_retirement ? { clean_retirement: true } : {}),
   };
 }
 

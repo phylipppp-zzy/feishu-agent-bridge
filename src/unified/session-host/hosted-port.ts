@@ -805,20 +805,22 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   start(context: RunnerContext): void {
     this.context = context;
     const previous = context.getState();
+    const clean = context.wasCleanRetirement?.() === true;
     const snapshot = previous.data as HostedLiveSnapshot | null;
     if (snapshot && this.ref && (!snapshot.session || sameRef(hostRef(snapshot.session.native), hostRef(this.ref)))) {
       if (snapshot.session) this.session = { ...snapshot.session, status: 'read_only',
-        control: { ...snapshot.session.control, owner: null, input: 'unavailable', reason: 'provider host exited' } };
+        control: { ...snapshot.session.control, owner: null, input: 'unavailable',
+          reason: clean ? 'session host retired cleanly' : 'provider host exited' } };
       this.activeTurnId = null;
       const endedAt = new Date().toISOString();
       for (const turn of snapshot.turns) {
-        this.turns.set(turn.turnId, turn.status === 'running' || turn.status === 'queued'
+        this.turns.set(turn.turnId, !clean && (turn.status === 'running' || turn.status === 'queued')
           ? { ...turn, status: 'failed', endedAt: turn.endedAt ?? endedAt }
           : turn);
       }
       for (const message of snapshot.messages) this.messages.set(message.messageId, message);
       for (const interaction of snapshot.interactions) {
-        this.interactions.set(interaction.interactionId, isPending(interaction) ? {
+        this.interactions.set(interaction.interactionId, !clean && isPending(interaction) ? {
           ...interaction, status: 'expired', revision: interaction.revision + 1,
           nativeResult: { status: 'unknown', source: 'provider_host_exited' },
         } : interaction);
@@ -827,8 +829,8 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
         this.toolProgress.set(json([update.connectionGeneration, update.turnId, update.callId]), update);
       }
       this.connectionGeneration = snapshot.connectionGeneration;
-      this.lostWork = previous.activeTurn || previous.pendingInteraction !== null || previous.pendingWakeup ||
-        previous.pendingSubagent || previous.residual !== 'none';
+      this.lostWork = !clean && (previous.activeTurn || previous.pendingInteraction !== null || previous.pendingWakeup ||
+        previous.pendingSubagent || previous.residual !== 'none');
       this.lostWorkAtMs = this.lostWork ? Date.now() : 0;
       this.lostWorkBarrierSeq = context.getSeq?.() ?? 0;
       this.hasAckedSinceStart = false;

@@ -23,6 +23,19 @@ export interface JournalEvent {
   observation: unknown;
   terminal: boolean;
 }
+export type HostRetirementState = 'draining' | 'barrier_ready' | 'cold' | 'confirmed';
+export interface HostRetirementRecord {
+  retireId: string;
+  instanceId: string;
+  subscriptionId: string | null;
+  finalSeq: number;
+  state: HostRetirementState;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+}
+type RetirementIntent = Pick<HostRetirementRecord, 'retireId' | 'instanceId' | 'finalSeq' | 'reason'>
+  & Partial<Pick<HostRetirementRecord, 'subscriptionId'>>;
 
 const now = () => new Date().toISOString();
 
@@ -261,6 +274,7 @@ export function compact(db: DatabaseSync, path: string, options: CompactOptions)
 export class SessionHostJournal {
   readonly path: string;
   private readonly db: DatabaseSync;
+  private previousInstanceCleanlyRetired = false;
 
   constructor(stateDir: string, key: string) {
     // Apply the same key validation even when opening a journal without the launcher.
@@ -285,6 +299,11 @@ export class SessionHostJournal {
           is_terminal INTEGER NOT NULL CHECK(is_terminal IN (0, 1)), created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS host_state (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS host_retirements (
+          retire_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, subscription_id TEXT,
+          final_seq INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('draining','barrier_ready','cold','confirmed')),
+          reason TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
       `);
     } catch (error) {
       this.db.close();
@@ -539,10 +558,69 @@ export class SessionHostJournal {
       value_json = excluded.value_json, updated_at = excluded.updated_at`).run(key, json(value), now());
   }
 
+  beginRetirement(intent: RetirementIntent): void {
+    const timestamp = now();
+    if (this.db.prepare(`INSERT INTO host_retirements VALUES (?, ?, ?, ?, 'draining', ?, ?, ?)
+      ON CONFLICT(retire_id) DO NOTHING`).run(string(intent.retireId, 'retireId'), string(intent.instanceId, 'instanceId'),
+      optionalString(intent.subscriptionId, 'subscriptionId'), counter(intent.finalSeq, 'finalSeq'),
+      string(intent.reason, 'reason'), timestamp, timestamp).changes !== 1) {
+      throw new HostError('invalid_request', 'retirement ID already exists');
+    }
+  }
+
+  markRetirementBarrierReady(retireId: string, instanceId: string, finalSeq: number): boolean {
+    return this.db.prepare(`UPDATE host_retirements SET state='barrier_ready', updated_at=?
+      WHERE retire_id=? AND instance_id=? AND final_seq=? AND state='draining'`)
+      .run(now(), retireId, instanceId, finalSeq).changes === 1;
+  }
+
+  markRetirementCold(retireId: string, instanceId: string, finalSeq: number): boolean {
+    return this.db.prepare(`UPDATE host_retirements SET state='cold', updated_at=?
+      WHERE retire_id=? AND instance_id=? AND final_seq=? AND state IN ('draining','barrier_ready')`)
+      .run(now(), retireId, instanceId, finalSeq).changes === 1;
+  }
+
+  abortRetirement(retireId: string, instanceId: string): void {
+    this.db.prepare("DELETE FROM host_retirements WHERE retire_id=? AND instance_id=? AND state IN ('draining','barrier_ready')")
+      .run(retireId, instanceId);
+  }
+
+  getLatestRetirement(): HostRetirementRecord | undefined {
+    return SessionHostJournal.readLatestRetirement(this.db);
+  }
+
+  static readLatestRetirementReadOnly(stateDir: string, key: string): HostRetirementRecord | undefined {
+    return this.inspectJournal(stateDir, key, db =>
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_retirements'").get()
+        ? this.readLatestRetirement(db) : undefined);
+  }
+
+  private static readLatestRetirement(db: DatabaseSync): HostRetirementRecord | undefined {
+    const row = db.prepare('SELECT * FROM host_retirements ORDER BY rowid DESC LIMIT 1').get();
+    if (!row) return undefined;
+    const state = row.state;
+    if (state !== 'draining' && state !== 'barrier_ready' && state !== 'cold' && state !== 'confirmed') {
+      throw new Error('invalid host retirement state');
+    }
+    return {
+      retireId: string(row.retire_id, 'retireId'), instanceId: string(row.instance_id, 'instanceId'),
+      subscriptionId: optionalString(row.subscription_id, 'subscriptionId'), finalSeq: counter(row.final_seq, 'finalSeq'),
+      state, reason: string(row.reason, 'reason'), createdAt: string(row.created_at, 'createdAt'),
+      updatedAt: string(row.updated_at, 'updatedAt'),
+    };
+  }
+
+  wasPreviousInstanceCleanlyRetired(): boolean {
+    return this.previousInstanceCleanlyRetired;
+  }
+
   beginInstance(instanceId: string): number {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const previous = this.getState('instanceId');
       if (previous === instanceId) throw new Error('host instance ID must never be reused');
+      const latest = this.getLatestRetirement();
+      const clean = latest !== undefined && latest.instanceId === previous && (latest.state === 'cold' || latest.state === 'confirmed');
+      this.db.prepare("DELETE FROM host_retirements WHERE instance_id<>? AND state IN ('draining','barrier_ready')").run(instanceId);
       const events = this.listUnackedEvents();
       if (events.some(event => event.instanceId !== previous)) throw new Error('mixed journal instances');
       this.db.prepare('DELETE FROM unacked_events').run();
@@ -556,8 +634,10 @@ export class SessionHostJournal {
       this.expireLateOperations(Date.now());
       this.setState('instanceId', instanceId);
       this.setState('ackedSeq', 0);
-      return seq;
+      return { seq, clean };
     });
+    this.previousInstanceCleanlyRetired = result.clean;
+    return result.seq;
   }
 
   recordUnackedEvent(event: JournalEvent, state?: unknown): void {
@@ -596,5 +676,10 @@ export class SessionHostJournal {
 
   hasUnackedTerminal(): boolean {
     return this.db.prepare('SELECT 1 FROM unacked_events WHERE is_terminal = 1 LIMIT 1').get() !== undefined;
+  }
+
+  hasUnackedEvents(instanceId?: string): boolean {
+    return this.db.prepare('SELECT 1 FROM unacked_events WHERE (? IS NULL OR instance_id = ?) LIMIT 1')
+      .get(instanceId ?? null, instanceId ?? null) !== undefined;
   }
 }
