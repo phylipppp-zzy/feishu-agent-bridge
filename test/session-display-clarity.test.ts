@@ -14,7 +14,7 @@ import { UnifiedStore } from '../src/unified/store.js';
 import { TOPIC_TITLE_SCHEMA, syncTopicRootTitle, topicRootCard } from '../src/unified/topic-title-sync.js';
 import { createCachedAgyHolderReader, readAgyNativeStepActivity, scanAgySessionHolders } from '../src/unified/agy/process-guard.js';
 import { readDelegatedSessionActivity } from '../src/unified/agy/delegated-status.js';
-import { hostCapabilities } from '../src/unified/session-host/protocol.js';
+import { stage3HostCapabilities } from '../src/unified/session-host/protocol.js';
 import { TurnCardDelivery } from '../src/unified/turn-card-delivery.js';
 import { turnProcessCard } from '../src/unified/turn-progress-card.js';
 
@@ -344,9 +344,12 @@ test('AGY polling reuses unchanged SQLite reads and a 3-second holder snapshot',
   assert.equal(getCachedAgyHolders().get('child')?.[0]?.kind, 'external_cli');
 });
 
-test('deployment advertises the subscription epoch capability from the host protocol', () => {
+test('deployment advertises the Stage 3 capabilities from the host protocol', () => {
   const deployScript = readFileSync('scripts/deploy-production.py', 'utf8');
-  assert.equal(/^CURRENT_STAGE3_CAPABILITIES = \('subscription_epoch',\)$/m.test(deployScript), hostCapabilities.subscription_epoch);
+  const declaration = deployScript.match(/^CURRENT_STAGE3_CAPABILITIES = \(([^)]*)\)$/m);
+  assert.ok(declaration);
+  assert.deepEqual(Array.from(declaration[1]!.matchAll(/'([^']+)'/g), match => match[1]),
+    Object.keys(stage3HostCapabilities).filter(key => key !== 'query'));
 });
 
 test('stale running AGY session reconciles before Feishu input and dispatches immediately as mode=new', async () => {

@@ -29,8 +29,8 @@ RUNTIME_DIR = Path(f'/run/user/{os.getuid()}/fsh')
 DEPS_ROOT = RELEASES_ROOT.parent / 'deps'
 HOST_ENTRY = 'dist/src/unified/session-host/host-main.js'
 HOST_PROTOCOL = 1
-CURRENT_STAGE3_CAPABILITIES = ('subscription_epoch',)
-STAGE3_CAPABILITIES = ('subscription_epoch', 'late_command_reconcile', 'clean_retirement')
+CURRENT_STAGE3_CAPABILITIES = ('subscription_epoch', 'clean_retirement', 'late_result')
+STAGE3_CAPABILITIES = (*CURRENT_STAGE3_CAPABILITIES, 'late_command_reconcile')
 DEV_GUARD = Path('/home/zhangzy/.codex/skills/sapphire-dev-workflow/scripts/dev_guard.py')
 
 
@@ -159,7 +159,7 @@ def core_or_journal_snapshot(path: Path):
 
 
 def scan_stage3_records(core_db: Path, session_host_dir: Path | None = None):
-    epoch, late, retirement = STAGE3_CAPABILITIES
+    epoch, retirement, late = CURRENT_STAGE3_CAPABILITIES
     commands, retirements = "'confirmed','rejected','reconciled'", "'cold','confirmed'"
     core_tables = (('hosted_subscription_epochs', epoch, 'subscription_epoch', "'closed','retired','expired'"),
                    ('hosted_command_states', late, 'late_command', commands),
@@ -742,6 +742,8 @@ def target_stage3_capabilities(release: Path | None) -> frozenset[str]:
 
 def stage3_work_blocked(args, test_override=False):
     target_caps = target_stage3_capabilities(args.target_release)
+    if 'late_command_reconcile' in target_caps:
+        target_caps |= {'late_result'}
     if not args.check_active_only:
         target_caps = target_caps.intersection(CURRENT_STAGE3_CAPABILITIES)
     with ExitStack() as stack:
@@ -753,7 +755,7 @@ def stage3_work_blocked(args, test_override=False):
                     raise RuntimeError(f'target release lacks {capability}')
                 if kind in ('retirement', 'host_retirement'):
                     raise RuntimeError('retirement must be closed or reconciled')
-                if capability != 'late_command_reconcile':
+                if capability != 'late_result':
                     continue
                 if not args.seamless or state not in ('submitted', 'waiting_late_result', 'unsettled', 'pending', 'in_flight'):
                     raise RuntimeError('late command needs reconciliation or a verified seamless handoff')
@@ -781,8 +783,13 @@ def stage3_work_blocked(args, test_override=False):
                     if not isinstance(native, dict) or tuple(native.get(k) for k in fields) != ref:
                         raise RuntimeError('core session native reference differs from host')
                 metadata = verify_host(db, host, args.runtime_dir, test_override, boot_id, None)
-                if metadata is None or metadata.get('capabilities', {}).get('late_command_reconcile') is not True:
-                    raise RuntimeError('live session host lacks late_command_reconcile')
+                # The v1 runtime metadata has a fixed shape in sealed old readers.
+                # Verify the running host against its own immutable release manifest.
+                live_caps = target_stage3_capabilities(Path(host['release_dir']))
+                if metadata is None or ('late_result' not in live_caps and not (
+                        'late_command_reconcile' in live_caps
+                        and metadata.get('capabilities', {}).get('late_command_reconcile') is True)):
+                    raise RuntimeError('live session host lacks late_result (late_command_reconcile)')
             except (OSError, sqlite3.Error, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 print(f'Deploy blocked by Stage 3 {kind} in {path} ({table}, state={state}): {exc}', file=sys.stderr)
                 return True
