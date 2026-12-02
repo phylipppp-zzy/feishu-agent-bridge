@@ -27,6 +27,7 @@
     "uninstall:claude-hooks": "node scripts/uninstall-claude-hooks.mjs",
     "test": "npm run build && NODE_OPTIONS= node --no-warnings --test dist/test/*.test.js",
     "test:fast": "NODE_OPTIONS= node --no-warnings --test dist/test/*.test.js",
+    "test:compat": "npm run build && node scripts/test-compat.mjs",
     "test:journey": "NODE_OPTIONS= FEISHU_PATCH_INTERVAL_MS=60 FEISHU_REJECTION_RETRY_MS=400 node --no-warnings --import tsx scripts/e2e-user-journey.mjs"
   },
   "dependencies": {
