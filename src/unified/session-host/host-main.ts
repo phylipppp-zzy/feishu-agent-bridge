@@ -10,7 +10,7 @@ import { SessionHostJournal } from './journal.js';
 import { acquireFileLock, clearStaleHost, processStamp, sessionHostUnit } from './launcher.js';
 import {
   counter, errno, HostError, json, nonce, object, parseJson, privateDirectory, readPrivateFile,
-  runtimePaths, sha256, string, writePrivateAtomic, type Fields, type HostMetadata,
+  runtimePaths, sha256, stage3HostCapabilities, string, writePrivateAtomic, type Fields, type HostMetadata,
 } from './protocol.js';
 import { hostPinId, SessionHostRegistry, type InstanceState } from './registry.js';
 import { SessionHostServer, type RunnerCommand, type RunnerContext, type SessionHostRunner } from './server.js';
@@ -105,7 +105,7 @@ export async function runSessionHost(
         let published = false;
         const server = new SessionHostServer({
           runtimeDir: options.runtimeDir, key: options.key, ref: reserved.ref, instanceId: metadata.instanceId,
-          releaseDir, secret: keyBytes, journal, runner, ...tuning,
+          releaseDir, secret: keyBytes, journal, runner, capabilities: stage3HostCapabilities, ...tuning,
           bindNativeSession: nativeId => {
             const ref = registry.bindCreateToNativeSession(options.key, nativeId);
             metadata.sessionId = nativeId;

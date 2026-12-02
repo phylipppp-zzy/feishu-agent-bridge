@@ -39,6 +39,7 @@ export interface HostCapabilities {
 }
 
 export const hostCapabilities = { query: true, subscription_epoch: true } as const;
+export const stage3HostCapabilities = { ...hostCapabilities, clean_retirement: true, late_result: true } as const;
 
 export function parseHostCapabilities(value: unknown): HostCapabilities {
   const fields = value === undefined ? {} : object(value);

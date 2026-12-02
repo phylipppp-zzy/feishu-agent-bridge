@@ -342,7 +342,7 @@ sys.exit(scope['main'](sys.argv[3:]))
     const generation = JSON.parse(readFileSync(join(release, 'generation.json'), 'utf8'));
     const sha = createHash('sha256').update(readFileSync(packageLock)).digest('hex').slice(0, 16);
     assert.equal(generation.sessionHostProtocolVersion, 1);
-    assert.deepEqual(generation.stage3Capabilities, ['subscription_epoch']);
+    assert.deepEqual(generation.stage3Capabilities, ['subscription_epoch', 'clean_retirement', 'late_result']);
     assert.equal(generation.depsSha256, sha);
     assert.equal(generation.depsDir, join(root, 'deps', sha));
     assert.equal(readlinkSync(join(release, 'node_modules')), join(generation.depsDir, 'node_modules'));

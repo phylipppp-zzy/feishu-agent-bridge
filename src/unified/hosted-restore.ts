@@ -3,7 +3,7 @@ import type { HostedContinuityPort, PlatformAcknowledgement, PlatformObservation
 import { messageEvidenceDigest, payloadDigest, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
 import { contractError } from './errors.js';
 import { createHostedV1Translator, HostedPlatformPort, type HostedGenerationOffset, localHostedRead, readHostedJournalKey, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
-import { sameRef } from './session-host/protocol.js';
+import { sameRef, stage3HostCapabilities } from './session-host/protocol.js';
 import { SessionHostJournal } from './session-host/journal.js';
 
 const tuple = (ref: NativeSessionRef) => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId] as const;
@@ -37,7 +37,8 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
   let onSessionDisconnected: ((ref: NativeSessionRef) => void) | undefined;
   let closing: Promise<void> | undefined;
   const childOptions = {
-    ...options, clientId, generationOffset: (ref: NativeSessionRef) => offsets.get(keyFor(ref)),
+    capabilities: stage3HostCapabilities, ...options, clientId,
+    generationOffset: (ref: NativeSessionRef) => offsets.get(keyFor(ref)),
     local: new Proxy(local, {
       get(target, key) {
         if (key === 'close') return undefined;
