@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { UnifiedService } from './adapter.js';
 import { compactCardField } from './card-formatters.js';
-import type { Operation, Session } from './contracts.js';
+import type { ChannelInputScope, Operation, Session } from './contracts.js';
 import type { Authorize, FeishuPort, TrustedEnvelope } from './feishu-channel.js';
 import type { ChannelCard } from './feishu-cards.js';
 import { stripCardMentions } from './feishu-card-wire.js';
@@ -94,6 +94,17 @@ export function inputConfirmationCard(mode: 'queue' | 'steer', text: string): Ch
   return mode === 'steer'
     ? {title:'已发送引导',template:'blue',format:'plain',text:`已向当前运行中的轮次追加引导：${preview}`,actions:[]}
     : {title:'已加入排队',template:'blue',format:'plain',text:preview,actions:[{label:'查看排队',value:{action:'panel'}}]};
+}
+
+export async function addQueuedInputActions(service: UnifiedService, card: ChannelCard, operation: Operation,
+  session: Session, channelScope: ChannelInputScope): Promise<ChannelCard> {
+  const inputId = operation.operationId;
+  card.actions.unshift({label:'撤回排队',value:{action:'cancel',inputId,revision:session.revision,
+    controlGeneration:session.control.generation}});
+  const target = await service.captureQueuedInterrupt?.(session.sessionId,inputId,channelScope);
+  if (target) card.actions.push({label:'中断本轮，随后发送队列',value:{action:'interrupt_queue',
+    sessionId:session.sessionId,channelScope,...target}});
+  return card;
 }
 
 export async function patchOperationCard(db: DatabaseSync, port: FeishuPort, envelope: TrustedEnvelope,

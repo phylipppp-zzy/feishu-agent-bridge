@@ -173,6 +173,17 @@ function parseAction(value: unknown): RuntimeTrustedAction {
       }
       break;
     case 'attach': if ((value.provider === 'claude' || value.provider === 'codex' || value.provider === 'agy') && str(value.hostId) && str(value.serviceId) && str(value.nativeSessionId) && (value.mode === 'read_only' || value.mode === 'interactive')) return {action:'attach',provider:value.provider,hostId:value.hostId,serviceId:value.serviceId,nativeSessionId:value.nativeSessionId,mode:value.mode}; break;
+    case 'interrupt_queue': {
+      const { sessionId, turnId, inputId, controlGeneration, connectionGeneration, channelScope } = value;
+      if (str(sessionId) && str(turnId) && str(inputId) && counter(controlGeneration) && counter(connectionGeneration) &&
+          object(channelScope) && str(channelScope.destination) && str(channelScope.bindingScope) &&
+          str(channelScope.ownerSource) && str(channelScope.ownerSubject)) {
+        const { destination, bindingScope, ownerSource, ownerSubject } = channelScope;
+        return { action:'interrupt_queue',sessionId,turnId,inputId,controlGeneration,connectionGeneration,
+          channelScope:{destination,bindingScope,ownerSource,ownerSubject} };
+      }
+      break;
+    }
     case 'stop':
       if (str(value.turnId) && counter(value.revision) && counter(value.controlGeneration) &&
           (value.fallbackCurrent === undefined || typeof value.fallbackCurrent === 'boolean') &&

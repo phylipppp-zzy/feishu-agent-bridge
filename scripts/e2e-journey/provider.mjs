@@ -195,8 +195,9 @@ export class JourneyProvider {
 
   async interrupt(ref, turnId, guard) {
     guard.assertCurrent();
+    assert.equal(this.turn(ref, turnId)?.status, 'running');
     this.interrupts.push({ ref, turnId });
-    this.finish(ref, turnId, { status: 'interrupted' });
+    // The caller controls when the native terminal arrives via finish().
     return nativeAck(turnId);
   }
 
