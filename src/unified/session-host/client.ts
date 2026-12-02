@@ -305,7 +305,7 @@ export class SessionHostClient {
     const result = parseReceipt(await this.request('command', {
       lease, operationId, kind, args, ref: this.currentRef, connectionGeneration, controlGeneration,
       digest: commandDigest(kind, args, attachment),
-      ...(kind === 'input' && negotiatedCapabilities.late_result ? { rpcDeadlineMs, subscriptionId: subscriptionId ?? null } : {}),
+      ...((kind === 'input' || kind === 'interrupt') && negotiatedCapabilities.late_result ? { rpcDeadlineMs, subscriptionId: subscriptionId ?? null } : {}),
       ...(attachment === null ? {} : { attachment: chunkPayload(attachment) }),
     }));
     if (result.state === 'absent') throw new HostError('invalid_request', 'command returned no receipt');

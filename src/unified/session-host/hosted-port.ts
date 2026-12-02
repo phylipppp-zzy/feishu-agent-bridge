@@ -192,7 +192,7 @@ type Method = Exclude<keyof PlatformPort, 'provider'>;
 type Result<K extends Method> = Awaited<ReturnType<NonNullable<PlatformPort[K]>>>;
 export interface HostedInputOrigin {
   hostKey: string; originInstanceId: string; originSubscriptionId: string | null;
-  businessDigest: string; wireDigest: string; rpcDeadlineMs: number;
+  businessDigest: string; wireDigest: string; rpcDeadlineMs: number; targetTurnId?: string | null;
 }
 type Link = {
   client: SessionHostClient;
@@ -550,7 +550,7 @@ export class HostedPlatformPort implements PlatformPort {
     operationId = guard?.operationId ?? randomUUID(),
   ): Promise<PlatformAcknowledgement> {
     const tuple = this.verifyRef(ref);
-    guard?.assertCurrent();
+    if (kind !== 'interrupt') guard?.assertCurrent();
     const link = this.connected(tuple);
     if (!link || (link.waitingForCommit && kind !== 'resume' && kind !== 'control')) {
       throw contractError('temporarily_unavailable', 'hosted session is detached or awaiting commit');
@@ -559,11 +559,13 @@ export class HostedPlatformPort implements PlatformPort {
     const nativeGuard = guard && (translator?.guard(guard) ?? guard);
     if (translator && kind === 'respond') args = { ...args, interaction: translator.respondInteraction(args.interaction as Interaction) };
     const wire = { ...args, ...(nativeGuard ? dispatchArgs(nativeGuard) : {}) };
-    const rpcDeadlineMs = kind === 'input' && link.attachment.negotiatedCapabilities?.late_result
+    const targetTurnId = kind === 'interrupt' ? string(args.turnId, 'turnId') : null;
+    if (kind === 'interrupt') guard?.assertCurrent();
+    const rpcDeadlineMs = (kind === 'input' || kind === 'interrupt') && link.attachment.negotiatedCapabilities?.late_result
       ? link.client.commandDeadline() : undefined;
     if (rpcDeadlineMs !== undefined) {
       guard?.recordHostedInput?.({ hostKey: link.client.hostKey, originInstanceId: link.attachment.instanceId,
-        originSubscriptionId: link.attachment.subscriptionId ?? null, rpcDeadlineMs,
+        originSubscriptionId: link.attachment.subscriptionId ?? null, rpcDeadlineMs, targetTurnId,
         businessDigest: businessCommandDigest(kind, wire, attachment), wireDigest: commandDigest(kind, wire, attachment) });
     }
     const receipt = await this.invoke<PlatformAcknowledgement>(link, operationId, kind, wire, attachment, rpcDeadlineMs);
@@ -600,7 +602,7 @@ export class HostedPlatformPort implements PlatformPort {
     const keys = readHostedJournalKeys(stateDir, ref, instanceId, true);
     for (const hostKey of keys) {
       const record = SessionHostJournal.readLateOperationReadOnly(stateDir, hostKey, operationId);
-      if (record?.instanceId === instanceId) return record.kind === 'input'
+      if (record?.instanceId === instanceId) return record.kind === 'input' || record.kind === 'interrupt'
         ? { ...record, hostKey, stored: SessionHostJournal.readOperationReadOnly(stateDir, hostKey, operationId) } : record;
     }
     return undefined;

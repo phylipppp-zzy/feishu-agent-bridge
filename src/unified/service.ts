@@ -678,7 +678,7 @@ export class UnifiedCore implements UnifiedService {
     };
   }
   private hostedInputReceipt(port: PlatformPort, ref: Session['native'], command: HostedCommandRecord) {
-    if (command.parentOperationId || command.kind !== 'input') return;
+    if (command.parentOperationId || !['input', 'interrupt'].includes(command.kind)) return;
     const { originInstanceId, operationId } = command;
     const late = port.readHostedLateOperation?.(ref, originInstanceId, operationId);
     const stored = late?.stored ?? port.readHostedReceipt?.(ref, originInstanceId, operationId);
@@ -695,12 +695,10 @@ export class UnifiedCore implements UnifiedService {
     let hadError = false;
     try {
       this.store.scanExpiredHostedCommands(Date.now(), command => {
-        try {
-          const { native } = this.store.getSession(command.sessionId), port = this.providers.get(native.provider);
-          const evidence = port && this.hostedInputReceipt(port, native, command);
-          if (evidence) this.store.reconcileHostedReceipt(command.sessionId, command.operationId, evidence.receipt, undefined, true);
-        } catch { hadError = true; }
-      }, replaced, 'input');
+        const { native } = this.store.getSession(command.sessionId), port = this.providers.get(native.provider);
+        const evidence = port && this.hostedInputReceipt(port, native, command);
+        if (evidence) this.store.reconcileHostedReceipt(command.sessionId, command.operationId, evidence.receipt, undefined, true, true);
+      }, replaced, ['input', 'interrupt'], () => { hadError = true; });
     } catch { hadError = true; }
     if (hadError) this.observationFailure ??= failure;
     else if (this.observationFailure === failure) this.observationFailure = null;
@@ -842,7 +840,7 @@ export class UnifiedCore implements UnifiedService {
         },
       });
       if (!restored.applied) return fail('stale_revision', 'hosted restore state changed');
-      if (replacingHost) this.scanHostedInputDeadlines({ sessionId: id, instanceId: prior.instanceId });
+      if (replacingHost || coldAttachment) this.scanHostedInputDeadlines(replacingHost ? { sessionId: id, instanceId: prior.instanceId } : undefined);
       if (coldAttachment || replacingHost || !existingEpoch) this.syncedSettings.delete(id);
       if (newOffset) port.setHostedGenerationOffset?.(current.native, newOffset);
       else if (replacingHost) port.setHostedGenerationOffset?.(current.native, null);
@@ -1166,7 +1164,9 @@ export class UnifiedCore implements UnifiedService {
       if (steer && !steerTargetCurrent(steer)) {
         return this.store.reconcileOperation(id, 'failed', contractError('interaction_expired', 'captured turn or epoch changed'));
       }
-      if (out.kind === 'interruptTurn' && !this.store.listTurns(session.sessionId).some(t=>t.turnId === (out.payload as {turnId:string}).turnId && t.status === 'running')) return this.store.reconcileOperation(id,'failed',contractError('busy','turn is no longer running'));
+      const interrupt = out.kind === 'interruptTurn' ? out.payload as { turnId: string } : null;
+      const interruptTargetCurrent = () => this.store.listTurns(session.sessionId).some(t => t.turnId === interrupt?.turnId && t.status === 'running');
+      if (interrupt && !interruptTargetCurrent()) return this.store.reconcileOperation(id,'failed',contractError('busy','turn is no longer running'));
       const queuedBatch = out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue'
         ? this.store.claimQueuedTextBatch(id)
         : { claimed: this.store.claimOutbox(id), mergedIds: [] as string[], mergedText: undefined as string | undefined };
@@ -1190,13 +1190,26 @@ export class UnifiedCore implements UnifiedService {
           if ((out.kind === 'submitInput' && !this.inputScopeCurrent(out.payload as SubmitInput,session.sessionId)) ||
               (out.kind === 'interruptTurn' && !this.channelScopeCurrent(out.context.channelScope,session.sessionId))) return fail('control_conflict','binding changed');
           if (out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue' && (!['idle','failed','interrupted'].includes(current.status) || this.store.listTurns(session.sessionId).some(t=>t.status==='running'||t.status==='queued') || this.store.hasOpenInteraction(session.sessionId) || this.store.hasUnsettledInput(session.sessionId,batchIds))) return fail('busy','session no longer ready for queued input');
-          if (out.kind === 'interruptTurn' && !this.store.listTurns(session.sessionId).some(t=>t.turnId === (out.payload as {turnId:string}).turnId && t.status === 'running')) return fail('busy','turn is no longer running');
+          if (interrupt && !interruptTargetCurrent()) return fail('busy','turn is no longer running');
           guarded = true;
         },
       };
       try {
         const epoch = this.store.activeBusinessEpoch(session.sessionId);
         const port = this.port(session); let receipt: PlatformAcknowledgement | undefined;
+        if (isHostedContinuity(port) && (interrupt || out.kind === 'submitInput')) guard.recordHostedInput = origin => {
+          const fenced = guarded;
+          guarded = false;
+          const active = this.store.getActiveHostedSubscriptionEpoch(session.sessionId);
+          if ((active || origin.originSubscriptionId !== null) && (active?.hostInstanceId !== origin.originInstanceId ||
+              active.subscriptionId !== origin.originSubscriptionId || active.epoch !== out.connectionGeneration)) return fail('control_conflict', 'hosted command origin changed');
+          if (interrupt && origin.targetTurnId !== interrupt.turnId) return fail('invalid_request', 'hosted interrupt target changed');
+          const input = interrupt ? null : out.payload as SubmitInput;
+          this.store.registerHostedInputBatch({ ...origin, operationId: id, kind: interrupt ? 'interrupt' : 'input', sessionId: session.sessionId,
+            scope: (interrupt ? out.context.channelScope : input?.channelScope) ?? null, originEpoch: out.connectionGeneration,
+            targetTurnId: interrupt?.turnId ?? input?.requiredTurnId ?? null }, batchIds);
+          guarded = fenced;
+        };
         if (out.kind === 'submitInput') {
           const input = out.payload as SubmitInput;
           const setting = input.mode === 'steer' ? null : this.store.confirmedSettings(session.sessionId);
@@ -1212,16 +1225,6 @@ export class UnifiedCore implements UnifiedService {
             ? [{ type: 'text', text: queuedBatch.mergedText }]
             : input.blocks.map(block => { if (block.type === 'text') return block; const artifact = this.store.stagedArtifacts(session.sessionId).find(a => a.artifactId === block.artifactId && a.contentVersion === block.contentVersion); const content = this.store.stagedArtifact(session.sessionId,block.artifactId,block.contentVersion); if (!artifact || !content) return fail('invalid_request','staged artifact missing'); return {...block,name:artifact.name,mediaType:artifact.mediaType,content}; });
           const inputGuard = queuedBatch.mergedIds.length ? { ...guard, mergedOperationIds: queuedBatch.mergedIds } : guard;
-          if (isHostedContinuity(port)) inputGuard.recordHostedInput = origin => {
-            const fenced = guarded;
-            guarded = false;
-            const active = this.store.getActiveHostedSubscriptionEpoch(session.sessionId);
-            if ((active || origin.originSubscriptionId !== null) && (active?.hostInstanceId !== origin.originInstanceId ||
-                active.subscriptionId !== origin.originSubscriptionId || active.epoch !== out.connectionGeneration)) return fail('control_conflict', 'hosted input origin changed');
-            this.store.registerHostedInputBatch({ ...origin, operationId: id, kind: 'input', sessionId: session.sessionId,
-              scope: input.channelScope ?? null, originEpoch: out.connectionGeneration, targetTurnId: input.requiredTurnId ?? null }, batchIds);
-            guarded = fenced;
-          };
           receipt = await port.input(session.native, input.mode === 'queue' ? 'new' : input.mode, blocks, inputGuard, input.requiredTurnId);
         }
         else if (out.kind === 'archiveSession') { if (!port.archive) return this.store.reconcileOperation(id,'failed',contractError('unsupported')); await port.archive(session.native,(out.payload as {archived:boolean}).archived,guard); }
@@ -1238,13 +1241,18 @@ export class UnifiedCore implements UnifiedService {
         else if (out.kind === 'requestControl' || out.kind === 'releaseControl') {
           return await this.dispatchControl(port,session,out.kind === 'requestControl',guard,() => guarded,id);
         }
-        else if (out.kind === 'interruptTurn') { await port.interrupt(session.native, (out.payload as { turnId: string }).turnId, guard); }
+        else if (interrupt) receipt = await port.interrupt(session.native, interrupt.turnId, guard);
         else return this.store.reconcileOperation(id, 'failed', contractError('unsupported'));
         // A provider that omits its mandatory fence cannot establish a reliable acknowledgement.
         if (!guarded && this.store.getOutbox(id).state === 'in_flight') return markBatchUnknown();
         // An observation or control change can invalidate an in-flight submission.
         if (this.store.getOutbox(id).state !== 'in_flight' && this.store.getHostedCommand(id)?.state !== 'unknown_escalated') return this.store.getOperation(id);
         const turnId = receipt?.nativeReference ?? null;
+        if (interrupt) {
+          if (receipt?.status !== 'submitted' || turnId !== interrupt.turnId) return markBatchUnknown();
+          this.store.reconcileHostedReceipt(session.sessionId, id, receipt, undefined, true);
+          return this.store.getOperation(id);
+        }
         if (steer && turnId !== steer.requiredTurnId) return markBatchUnknown();
         if (out.kind === 'submitInput' && this.store.getHostedCommand(id) &&
             (receipt?.status !== 'submitted' || typeof turnId !== 'string' || !turnId ||
@@ -1252,12 +1260,13 @@ export class UnifiedCore implements UnifiedService {
         return this.store.finishInputBatch(id, queuedBatch.mergedIds, turnId, !!steer, 'confirmed', receipt ?? null);
       } catch (error) {
         // Terminal evidence may already have settled the interruption.
-        if (out.kind === 'interruptTurn' && this.store.getOutbox(id).state !== 'in_flight') return this.store.getOperation(id);
-        if (out.kind === 'interruptTurn') {
-          const rejected = responsePrewriteError(error);
+        if (interrupt) {
+          if (this.store.getOutbox(id).state === 'done') return this.store.getOperation(id);
           if (isProviderRejection(error)) return failBatch(contractError(error.code, error.message));
-          if (rejected && (['stale_revision', 'unsupported', 'invalid_request', 'busy'].includes(rejected.code) ||
-              (!guarded && rejected.code === 'control_conflict'))) return failBatch(rejected);
+          const rejected = responsePrewriteError(error);
+          if (rejected && ((!guarded && rejected.code !== 'outcome_unknown') ||
+              (!this.store.getHostedCommand(id) && ['stale_revision', 'unsupported', 'invalid_request', 'busy'].includes(rejected.code)))) return failBatch(rejected);
+          return markBatchUnknown();
         }
         if (!guarded && (out.kind === 'requestControl' || out.kind === 'releaseControl')) {
           const rejected = responsePrewriteError(error);
@@ -1267,7 +1276,7 @@ export class UnifiedCore implements UnifiedService {
         if (input && this.store.getHostedCommand(id) && isProviderRejection(error)) return failBatch(contractError(error.code, error.message));
         if (!guarded && error instanceof StoreError && (
             ['busy', 'invalid_request', 'idempotency_conflict'].includes(error.detail.code) ||
-            ((input || (out.kind === 'interruptTurn' && out.context.channelScope)) &&
+            (input &&
               ['control_conflict','interaction_expired','unauthorized'].includes(error.detail.code))
         )) return failBatch(error.detail);
         if (!guarded && error && typeof error === 'object' && 'code' in error) {

@@ -366,34 +366,57 @@ export class UnifiedStore {
   }
   scanExpiredHostedCommands(nowMs: number,
     finalReceiptCheck?: (command: HostedCommandRecord) => HostedCommandResolution | void,
-    replaced?: { sessionId: string; instanceId: string }, kind?: string,
+    replaced?: { sessionId: string; instanceId: string }, kinds?: readonly string[], onError?: () => void,
   ): HostedCommandRecord[] {
     validateHostedCommand(() => counter(nowMs, 'nowMs'));
     if (finalReceiptCheck !== undefined && typeof finalReceiptCheck !== 'function') return fail('invalid_request', 'invalid finalReceiptCheck');
-    const candidates = this.db.prepare(`SELECT operation_id FROM hosted_command_states
-      WHERE state IN ${expirableHostedStates} AND (? IS NULL OR kind=?) AND (reconcile_deadline_ms<=? OR (session_id=? AND instance_id=?))
+    const candidates = this.db.prepare(`SELECT operation_id, kind='interrupt' AND (
+        origin_epoch IS NOT (SELECT connection_generation FROM sessions s WHERE s.id=h.session_id)
+        OR (origin_subscription_id IS NULL AND (
+          EXISTS (SELECT 1 FROM hosted_cursors c WHERE c.session_id=h.session_id AND c.instance_id<>h.instance_id)
+          OR EXISTS (SELECT 1 FROM hosted_subscription_epochs e WHERE e.session_id=h.session_id AND e.epoch>=h.origin_epoch)
+        ))
+        OR (origin_subscription_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM hosted_subscription_epochs e WHERE e.session_id=h.session_id AND e.state='active'
+            AND e.epoch=h.origin_epoch AND e.host_instance_id=h.instance_id AND e.subscription_id=h.origin_subscription_id
+        ))) AS closed_epoch FROM hosted_command_states h
+      WHERE state IN ${expirableHostedStates} AND (${kinds ? `kind IN (${kinds.map(() => '?').join(',')})` : '1'})
+        AND (reconcile_deadline_ms<=? OR (session_id=? AND instance_id=?) OR closed_epoch)
       ORDER BY parent_operation_id IS NOT NULL, reconcile_deadline_ms, operation_id`)
-      .all(kind ?? null, kind ?? null, nowMs, replaced?.sessionId ?? null, replaced?.instanceId ?? null);
-    return candidates.flatMap(({ operation_id }) => this.transaction(() => {
-      const id = String(operation_id), command = this.getHostedCommand(id);
-      if (!command) return [];
-      if (command.state !== 'submitted' && command.state !== 'waiting_late_result') return [command];
-      if (command.state === 'submitted' && !(replaced?.sessionId === command.sessionId && replaced.instanceId === command.originInstanceId) &&
-          this.row('SELECT 1 FROM dispatch_leases WHERE session_id=? AND expires>?', command.sessionId, nowMs)) return [];
-      const receipt = finalReceiptCheck?.(command);
-      if (receipt !== undefined) {
-        if (receipt?.operationId !== id) return fail('invalid_request', 'final receipt operation ID mismatch');
-        return [this.settleHostedCommand(receipt)];
+      .all(...(kinds ?? []), nowMs, replaced?.sessionId ?? null, replaced?.instanceId ?? null);
+    return candidates.flatMap(({ operation_id, closed_epoch }) => {
+      try {
+        return this.transaction(() => {
+          const id = String(operation_id), command = this.getHostedCommand(id);
+          if (!command) return [];
+          if (command.state !== 'submitted' && command.state !== 'waiting_late_result') return [command];
+          if (command.state === 'submitted' && !closed_epoch && !(replaced?.sessionId === command.sessionId && replaced.instanceId === command.originInstanceId) &&
+              this.row('SELECT 1 FROM dispatch_leases WHERE session_id=? AND expires>?', command.sessionId, nowMs)) return [];
+          try {
+            const receipt = this.transaction(() => finalReceiptCheck?.(command));
+            if (receipt !== undefined) {
+              if (receipt?.operationId !== id) return fail('invalid_request', 'final receipt operation ID mismatch');
+              return [this.settleHostedCommand(receipt)];
+            }
+          } catch (error) {
+            if (!onError) throw error;
+            onError();
+          }
+          const group = this.db.prepare(`UPDATE hosted_command_states SET state='unknown_escalated', updated_at=?
+            WHERE (operation_id=? OR parent_operation_id=?) AND kind=? AND state IN ${expirableHostedStates}
+            RETURNING operation_id`).all(new Date().toISOString(), id, id, command.kind);
+          if (command.kind === 'input' || command.kind === 'interrupt') for (const row of group) {
+            const member = String(row.operation_id);
+            if (this.hasOperation(member) && this.getOutbox(member).state === 'in_flight') this.markDeliveryUnknown(member);
+          }
+          return [this.getHostedCommand(id)!];
+        });
+      } catch (error) {
+        if (!onError) throw error;
+        onError();
+        return [];
       }
-      const group = this.db.prepare(`UPDATE hosted_command_states SET state='unknown_escalated', updated_at=?
-        WHERE (operation_id=? OR parent_operation_id=?) AND kind=? AND state IN ${expirableHostedStates}
-        RETURNING operation_id`).all(new Date().toISOString(), id, id, command.kind);
-      if (command.kind === 'input') for (const row of group) {
-        const member = String(row.operation_id);
-        if (this.hasOperation(member) && this.getOutbox(member).state === 'in_flight') this.markDeliveryUnknown(member);
-      }
-      return [this.getHostedCommand(id)!];
-    }));
+    });
   }
 
   private session(id: string): Session { const r = this.row('SELECT value FROM sessions WHERE id=?', id); if (!r) return fail('invalid_request', 'unknown session'); return parse<Session>(r.value); }
@@ -599,6 +622,11 @@ export class UnifiedStore {
         const { id, epoch } = params.subscription;
         this.commitHostedSubscriptionEpochInTransaction(sessionId, params.instanceId, id, epoch);
       } else this.closeHostedSubscriptionEpochsInTransaction(sessionId);
+      for (const { operationId, receipt, verifiedInput } of params.receipts ?? []) {
+        if (receipt && typeof receipt === 'object' && 'providerRejection' in receipt) {
+          this.reconcileHostedReceipt(sessionId, operationId, receipt, snapshot, verifiedInput);
+        }
+      }
       for (const observation of params.replayedEvents) params.applyObservation(observation);
       for (const { operationId, turnId } of params.inputReceipts ?? []) {
         this.reconcileHostedReceipt(sessionId, operationId, { status: 'submitted', nativeReference: turnId }, snapshot);
@@ -644,8 +672,8 @@ export class UnifiedStore {
       UNION ALL SELECT operation_id FROM steer_outbox_v1 WHERE state IN ('in_flight','unknown') AND json_extract(context,'$.targetId')=?`)
       .all(sessionId, sessionId).map(row => String(row.operation_id));
   }
-  reconcileHostedReceipt(sessionId: string, id: string, value: unknown, snapshot?: HostedLiveSnapshot, verifiedInput?: true): void {
-    if (!this.transactionDepth) return this.transaction(() => this.reconcileHostedReceipt(sessionId, id, value, snapshot, verifiedInput));
+  reconcileHostedReceipt(sessionId: string, id: string, value: unknown, snapshot?: HostedLiveSnapshot, verifiedInput?: true, finalOnly = false): void {
+    if (!this.transactionDepth) return this.transaction(() => this.reconcileHostedReceipt(sessionId, id, value, snapshot, verifiedInput, finalOnly));
     if (!value || typeof value !== 'object') return;
     const receipt = value as Partial<PlatformAcknowledgement> & { providerRejection?: { code?: unknown; message?: unknown } };
     const out = this.getOutbox(id), op = this.getOperation(id);
@@ -659,7 +687,7 @@ export class UnifiedStore {
       .map(row => String(row.operation_id)) : [];
     if (receipt.status !== 'submitted' || receipt.providerRejection) {
       const rejection = receipt.providerRejection, code = rejection?.code;
-      if (op.status !== 'accepted' && typeof code === 'string' && code !== 'outcome_unknown' && Object.hasOwn(errorDefaults, code)) {
+      if ((op.status !== 'accepted' || out.kind === 'interruptTurn') && typeof code === 'string' && code !== 'outcome_unknown' && Object.hasOwn(errorDefaults, code)) {
         const error = contractError(code as ErrorCode, typeof rejection?.message === 'string' ? rejection.message : undefined);
         if (command) this.finishInputBatch(id, members, null, false, 'rejected', error);
         else this.reconcileOperation(id, 'failed', error);
@@ -708,7 +736,19 @@ export class UnifiedStore {
       if (interaction?.status !== 'answer_pending_delivery' || interaction.connectionGeneration !== out.connectionGeneration) return;
       restoreClaim();
       this.acceptResponseSubmission(id);
-    } else if (out.kind === 'interruptTurn' || out.kind === 'archiveSession') {
+    } else if (out.kind === 'interruptTurn') {
+      const { turnId } = out.payload as { turnId: string };
+      if (receipt.nativeReference !== turnId || (command && (command.targetTurnId !== turnId ||
+          command.originEpoch !== out.connectionGeneration || !this.interruptOriginCurrent(command)))) return;
+      const row = this.row('SELECT value FROM turns WHERE session_id=? AND id=?', sessionId, turnId);
+      const turn = row && parse<Turn>(row.value);
+      if (turn && isTerminalTurn(turn.status)) this.settleInterruptsInTransaction(turn);
+      else if (!finalOnly && op.status !== 'accepted' && command?.state !== 'unknown_escalated') {
+        restoreClaim();
+        this.acceptSubmission(id, turnId);
+        if (command?.state === 'submitted') this.markHostedCommandWaitingLateResult(id);
+      }
+    } else if (out.kind === 'archiveSession') {
       if (op.status === 'accepted') return;
       restoreClaim();
       this.acceptSubmission(id, receipt.nativeReference ?? null);
@@ -850,13 +890,22 @@ export class UnifiedStore {
     this.run('INSERT INTO outbox(operation_id,kind,payload,context,connection_generation,state) VALUES(?,?,?,?,?,?)',op.operationId,'attachSession',JSON.stringify(payload),JSON.stringify(context),this.connectionGeneration(current.sessionId),'done');
     this.eventFor(current.sessionId,op.operationId,1,'operation.completed',op.operationId,op); return op;
   }); }
-  private settleTurn(turn: Turn): void {
+  private settleTurn(turn: Turn, deferInterrupts = false): void {
     if (!isTerminalTurn(turn.status)) return;
-    this.settleInterruptsInTransaction(turn);
+    if (!deferInterrupts) this.settleInterruptsInTransaction(turn);
     const row = this.row('SELECT operation_id FROM operation_turns WHERE session_id=? AND turn_id=?',turn.sessionId,turn.turnId); if (!row) return;
     const id=String(row.operation_id), op=this.getOperation(id); if (op.status !== 'accepted' && op.status !== 'unknown') return;
     const status = turn.status === 'completed' ? 'completed' : 'failed'; const next: Operation = {...op,status,revision:op.revision+1,error:null,result:{kind:'turn',turnId:turn.turnId,status:turn.status as 'completed'|'failed'|'interrupted'}};
     this.run('UPDATE operations SET value=? WHERE id=?',JSON.stringify(next),id); this.run("UPDATE outbox SET state='done' WHERE operation_id=?",id); this.eventFor(turn.sessionId,id,next.revision,`operation.${status}`,id,next);
+  }
+  private interruptOriginCurrent(command: HostedCommandRecord): boolean {
+    if (command.originSubscriptionId === null) {
+      const cursor = this.getHostedCursor(command.sessionId);
+      return (!cursor || cursor.instanceId === command.originInstanceId) && this.isBusinessEpochCurrent(command.sessionId, command.originEpoch);
+    }
+    const active = this.getActiveHostedSubscriptionEpoch(command.sessionId);
+    return active?.epoch === command.originEpoch && active.hostInstanceId === command.originInstanceId &&
+      active.subscriptionId === command.originSubscriptionId && this.connectionGeneration(command.sessionId) === active.epoch;
   }
   private settleInterruptsInTransaction(turn: Turn): void {
     const rows = this.db.prepare(`SELECT operation_id,state FROM outbox
@@ -866,7 +915,8 @@ export class UnifiedStore {
     const uncertain = turn.status === 'failed' && this.hasUncertainTurnOutcome(turn.sessionId,turn.turnId);
     for (const row of rows) {
       const id = String(row.operation_id);
-      const op = this.getOperation(id);
+      const op = this.getOperation(id), command = this.getHostedCommand(id);
+      if (command && !this.interruptOriginCurrent(command)) continue;
       if (uncertain) {
         if (row.state === 'in_flight') this.markUnknownInTransaction(id);
         if (row.state === 'pending') {
@@ -882,6 +932,7 @@ export class UnifiedStore {
         this.updateOperationInTransaction(op,'failed',contractError('busy','turn is no longer running'));
       }
       this.run("UPDATE outbox SET state='done' WHERE operation_id=?",id);
+      if (command) this.settleHostedCommand({ ...command, state: 'reconciled', evidence: turn });
     }
   }
   private hasUncertainTurnOutcome(sessionId: string, turnId: string): boolean {
@@ -968,7 +1019,7 @@ export class UnifiedStore {
     if (offset) this.setHostedGenerationOffset(current.sessionId, offset);
     return done;
   }); }
-  private putTurnInTransaction(turn: Turn, observedAt?: number): boolean {
+  private putTurnInTransaction(turn: Turn, observedAt?: number, deferInterrupts = false): boolean {
     this.session(turn.sessionId);
     const old = this.row('SELECT value FROM turns WHERE session_id=? AND id=?',turn.sessionId,turn.turnId);
     const prior = old ? parse<Turn>(old.value) : undefined;
@@ -981,14 +1032,14 @@ export class UnifiedStore {
       const recorded = observedAt !== undefined && turn.status === prior.status &&
         this.turnProgress.recordTurn(turn, generation, this.eventWatermark(turn.sessionId) + 1, observedAt, true);
       if (recorded) this.eventFor(prior.sessionId,prior.turnId,0,'turn.updated',null,prior);
-      this.settleTurn(prior);
+      this.settleTurn(prior, deferInterrupts);
       return recorded;
     }
     this.run('INSERT INTO turns(id,session_id,value) VALUES(?,?,?) ON CONFLICT(session_id,id) DO UPDATE SET value=excluded.value',
       next.turnId,next.sessionId,JSON.stringify(next));
     const event = this.eventFor(next.sessionId,next.turnId,0,'turn.updated',null,next);
     this.turnProgress.recordTurn(turn,generation,event.sequence,observedAt);
-    this.settleTurn(next);
+    this.settleTurn(next, deferInterrupts);
     return true;
   }
   putTurn(turn: Turn): void { this.transaction(() => this.putTurnInTransaction(turn)); }
@@ -1347,7 +1398,7 @@ export class UnifiedStore {
         return value ? [value] : [];
       }) };
     }
-    for (const turn of observed.turns ?? []) this.putTurnInTransaction({ ...turn, sessionId });
+    for (const turn of observed.turns ?? []) this.putTurnInTransaction({ ...turn, sessionId }, undefined, mode.kind === 'snapshot');
     let sequence = this.nextMessageSequence(sessionId);
     const incomingIds = new Set(observed.messages.map(message => message.messageId));
     for (const [id, message] of enriched) {
@@ -1823,7 +1874,7 @@ export class UnifiedStore {
   private markUnknownInTransaction(id: string): Operation {
     const out = this.getOutbox(id); if (out.state !== 'in_flight' && out.state !== 'unknown') return fail('invalid_request', 'delivery was not in flight');
     const op = this.getOperation(id); if (op.status !== 'unknown' && !canTransitionOperation(op.status, 'unknown')) return fail('invalid_request', 'invalid operation transition');
-    if (out.kind === 'submitInput' && this.getHostedCommand(id)?.state === 'submitted') this.markHostedCommandWaitingLateResult(id);
+    if ((out.kind === 'submitInput' || out.kind === 'interruptTurn') && this.getHostedCommand(id)?.state === 'submitted') this.markHostedCommandWaitingLateResult(id);
     const next: Operation = op.status === 'unknown' ? op : { ...op, status: 'unknown', revision: op.revision + 1, error: contractError('outcome_unknown') };
     this.run(`UPDATE ${this.outboxTable(id)} SET state='unknown' WHERE operation_id=?`, id); this.run('UPDATE operations SET value=? WHERE id=?', JSON.stringify(next), id); if (next !== op && this.row('SELECT id FROM sessions WHERE id=?',op.targetId)) this.eventFor(op.targetId, id, next.revision, 'operation.unknown', id, next); return next;
   }
