@@ -1,10 +1,10 @@
 import type { HistoryReader } from './history-port.js';
 import { randomUUID } from 'node:crypto';
 import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, readHostedLocal, type HostedGenerationOffset } from './hosted-restore.js';
-import type { AttachOptions, InputScopeValidator, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
+import type { AttachOptions, InputScopeValidator, PlatformAcknowledgement, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
 import { contractError, isProviderRejection, type ContractError } from './errors.js';
-import { recoveryReleaseConfirmed, recoveryReleaseUnknown, responseLeaseKey, StoreError, UnifiedStore, type HistoryRefreshOptions, type HostedSubscriptionEpoch } from './store.js';
+import { recoveryReleaseConfirmed, recoveryReleaseUnknown, responseLeaseKey, StoreError, UnifiedStore, type HistoryRefreshOptions, type HostedSubscriptionEpoch, type HostedCommandRecord } from './store.js';
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import { sameRef } from './session-host/protocol.js';
 import type { HostedRuntimeEvent } from './runtime-observation-shadow.js';
@@ -231,6 +231,11 @@ export class UnifiedCore implements UnifiedService {
       }));
     }
     store.recoverAbandonedInFlight(Date.now(), this.pendingHostedVerification, new Set(providers.filter(isHostedContinuity).map(port => port.provider)));
+    if (providers.some(isHostedContinuity)) {
+      this.scanHostedInputDeadlines();
+      const timer = setInterval(() => this.scanHostedInputDeadlines(), 1_000).unref();
+      this.unsubscribe.push(() => clearInterval(timer));
+    }
   }
   close(): void { this.closed=true;for (const off of this.unsubscribe) off(); }
   private port(session: Session): PlatformPort { return this.providers.get(session.native.provider) ?? fail('temporarily_unavailable', 'provider unavailable'); }
@@ -672,6 +677,35 @@ export class UnifiedCore implements UnifiedService {
       control: Math.max(0, current.control.generation + 1 - control),
     };
   }
+  private hostedInputReceipt(port: PlatformPort, ref: Session['native'], command: HostedCommandRecord) {
+    if (command.parentOperationId || command.kind !== 'input') return;
+    const { originInstanceId, operationId } = command;
+    const late = port.readHostedLateOperation?.(ref, originInstanceId, operationId);
+    const stored = late?.stored ?? port.readHostedReceipt?.(ref, originInstanceId, operationId);
+    if (stored?.state === 'terminal' && late?.operationId === operationId &&
+        late.instanceId === originInstanceId && late.subscriptionId === command.originSubscriptionId &&
+        late.hostKey === command.hostKey && late.kind === command.kind && late.targetTurnId === command.targetTurnId &&
+        late.businessDigest === command.businessDigest && late.wireDigest === command.wireDigest &&
+        stored.digest === late.wireDigest && ['confirmed', 'rejected', 'reconciled'].includes(late.state) &&
+        payloadDigest(stored.receipt) === payloadDigest(late.evidence)) return { operationId, receipt: stored.receipt, verifiedInput: true as const };
+  }
+  private scanHostedInputDeadlines(replaced?: { sessionId: string; instanceId: string }): void {
+    if (this.closed) return;
+    const failure = 'hosted input deadline scan failed';
+    let hadError = false;
+    try {
+      this.store.scanExpiredHostedCommands(Date.now(), command => {
+        try {
+          const { native } = this.store.getSession(command.sessionId), port = this.providers.get(native.provider);
+          const evidence = port && this.hostedInputReceipt(port, native, command);
+          if (evidence) this.store.reconcileHostedReceipt(command.sessionId, command.operationId, evidence.receipt, undefined, true);
+        } catch { hadError = true; }
+      }, replaced, 'input');
+    } catch { hadError = true; }
+    if (hadError) this.observationFailure ??= failure;
+    else if (this.observationFailure === failure) this.observationFailure = null;
+  }
+
   private async commitHostedAttachment(current: Session, port: PlatformPort, authorized: () => Promise<boolean>,
     expectedHost?: { instanceId?: string; releaseDir?: string; nativeActive?: boolean }, coldAttachment = false,
     resumedAttachment?: { offset: HostedGenerationOffset | null; recoveryGeneration?: number | undefined;
@@ -785,6 +819,12 @@ export class UnifiedCore implements UnifiedService {
       const accepted: PlatformObservation[] = [];
       const receipts = !replacingHost && !coldAttachment
         ? this.store.unsettledHostedOperationIds(id).flatMap(operationId => {
+          const command = this.store.getHostedCommand(operationId);
+          if (command) {
+            const evidence = command.originInstanceId === attachment.instanceId &&
+              command.originSubscriptionId === (subId ?? null) && this.hostedInputReceipt(port, current.native, command);
+            return evidence ? [evidence] : [];
+          }
           const stored = port.readHostedReceipt?.(current.native, attachment.instanceId, operationId);
           if (stored?.state === 'terminal') return [{ operationId, receipt: stored.receipt }];
           const turnId = !port.readHostedReceipt && port.readHostedInputReceipt?.(current.native, attachment.instanceId, operationId);
@@ -802,6 +842,7 @@ export class UnifiedCore implements UnifiedService {
         },
       });
       if (!restored.applied) return fail('stale_revision', 'hosted restore state changed');
+      if (replacingHost) this.scanHostedInputDeadlines({ sessionId: id, instanceId: prior.instanceId });
       if (coldAttachment || replacingHost || !existingEpoch) this.syncedSettings.delete(id);
       if (newOffset) port.setHostedGenerationOffset?.(current.native, newOffset);
       else if (replacingHost) port.setHostedGenerationOffset?.(current.native, null);
@@ -1131,20 +1172,10 @@ export class UnifiedCore implements UnifiedService {
         : { claimed: this.store.claimOutbox(id), mergedIds: [] as string[], mergedText: undefined as string | undefined };
       if (!queuedBatch.claimed) return this.store.getOperation(id);
       const batchIds = [id, ...queuedBatch.mergedIds];
-      const markBatchUnknown = (): Operation => {
-        const primary = this.store.markDeliveryUnknown(id);
-        for (const mergedId of queuedBatch.mergedIds) {
-          if (this.store.getOutbox(mergedId).state === 'in_flight') this.store.markDeliveryUnknown(mergedId);
-        }
-        return primary;
-      };
-      const failBatch = (detail: ContractError): Operation => {
-        const primary = this.store.reconcileOperation(id, 'failed', detail);
-        for (const mergedId of queuedBatch.mergedIds) {
-          if (this.store.getOutbox(mergedId).state === 'in_flight') this.store.reconcileOperation(mergedId, 'failed', detail);
-        }
-        return primary;
-      };
+      const markBatchUnknown = (): Operation =>
+        this.store.finishInputBatch(id, queuedBatch.mergedIds, null, false, 'waiting_late_result', null);
+      const failBatch = (detail: ContractError): Operation =>
+        this.store.finishInputBatch(id, queuedBatch.mergedIds, null, false, 'rejected', detail);
       let guarded = false;
       const guard: DispatchGuard = {
         operationId: id, expectedControlGeneration: out.context.controlGeneration, expectedConnectionGeneration: out.connectionGeneration,
@@ -1165,7 +1196,7 @@ export class UnifiedCore implements UnifiedService {
       };
       try {
         const epoch = this.store.activeBusinessEpoch(session.sessionId);
-        const port = this.port(session); let nativeReference: string | null = null;
+        const port = this.port(session); let receipt: PlatformAcknowledgement | undefined;
         if (out.kind === 'submitInput') {
           const input = out.payload as SubmitInput;
           const setting = input.mode === 'steer' ? null : this.store.confirmedSettings(session.sessionId);
@@ -1181,7 +1212,17 @@ export class UnifiedCore implements UnifiedService {
             ? [{ type: 'text', text: queuedBatch.mergedText }]
             : input.blocks.map(block => { if (block.type === 'text') return block; const artifact = this.store.stagedArtifacts(session.sessionId).find(a => a.artifactId === block.artifactId && a.contentVersion === block.contentVersion); const content = this.store.stagedArtifact(session.sessionId,block.artifactId,block.contentVersion); if (!artifact || !content) return fail('invalid_request','staged artifact missing'); return {...block,name:artifact.name,mediaType:artifact.mediaType,content}; });
           const inputGuard = queuedBatch.mergedIds.length ? { ...guard, mergedOperationIds: queuedBatch.mergedIds } : guard;
-          nativeReference = (await port.input(session.native, input.mode === 'queue' ? 'new' : input.mode, blocks, inputGuard, input.requiredTurnId)).nativeReference;
+          if (isHostedContinuity(port)) inputGuard.recordHostedInput = origin => {
+            const fenced = guarded;
+            guarded = false;
+            const active = this.store.getActiveHostedSubscriptionEpoch(session.sessionId);
+            if ((active || origin.originSubscriptionId !== null) && (active?.hostInstanceId !== origin.originInstanceId ||
+                active.subscriptionId !== origin.originSubscriptionId || active.epoch !== out.connectionGeneration)) return fail('control_conflict', 'hosted input origin changed');
+            this.store.registerHostedInputBatch({ ...origin, operationId: id, kind: 'input', sessionId: session.sessionId,
+              scope: input.channelScope ?? null, originEpoch: out.connectionGeneration, targetTurnId: input.requiredTurnId ?? null }, batchIds);
+            guarded = fenced;
+          };
+          receipt = await port.input(session.native, input.mode === 'queue' ? 'new' : input.mode, blocks, inputGuard, input.requiredTurnId);
         }
         else if (out.kind === 'archiveSession') { if (!port.archive) return this.store.reconcileOperation(id,'failed',contractError('unsupported')); await port.archive(session.native,(out.payload as {archived:boolean}).archived,guard); }
         else if (out.kind === 'updateSessionSettings') {
@@ -1202,9 +1243,13 @@ export class UnifiedCore implements UnifiedService {
         // A provider that omits its mandatory fence cannot establish a reliable acknowledgement.
         if (!guarded && this.store.getOutbox(id).state === 'in_flight') return markBatchUnknown();
         // An observation or control change can invalidate an in-flight submission.
-        if (this.store.getOutbox(id).state !== 'in_flight') return this.store.getOperation(id);
-        if(out.kind==='submitInput' && (out.payload as SubmitInput).mode==='steer') {if(nativeReference!==(out.payload as SubmitInput).requiredTurnId)return this.store.markDeliveryUnknown(id);return this.store.completeSteer(id);}
-        return this.store.acceptSubmission(id,nativeReference,queuedBatch.mergedIds);
+        if (this.store.getOutbox(id).state !== 'in_flight' && this.store.getHostedCommand(id)?.state !== 'unknown_escalated') return this.store.getOperation(id);
+        const turnId = receipt?.nativeReference ?? null;
+        if (steer && turnId !== steer.requiredTurnId) return markBatchUnknown();
+        if (out.kind === 'submitInput' && this.store.getHostedCommand(id) &&
+            (receipt?.status !== 'submitted' || typeof turnId !== 'string' || !turnId ||
+             payloadDigest(receipt.mergedOperationIds ?? []) !== payloadDigest(queuedBatch.mergedIds))) return markBatchUnknown();
+        return this.store.finishInputBatch(id, queuedBatch.mergedIds, turnId, !!steer, 'confirmed', receipt ?? null);
       } catch (error) {
         // Terminal evidence may already have settled the interruption.
         if (out.kind === 'interruptTurn' && this.store.getOutbox(id).state !== 'in_flight') return this.store.getOperation(id);
@@ -1219,9 +1264,10 @@ export class UnifiedCore implements UnifiedService {
           if (rejected) return this.store.reconcileOperation(id,'failed',rejected);
         }
         const input = out.kind === 'submitInput' ? out.payload as SubmitInput : null;
+        if (input && this.store.getHostedCommand(id) && isProviderRejection(error)) return failBatch(contractError(error.code, error.message));
         if (!guarded && error instanceof StoreError && (
-            error.detail.code === 'busy' ||
-            ((input?.mode === 'steer' || input?.channelScope || (out.kind === 'interruptTurn' && out.context.channelScope)) &&
+            ['busy', 'invalid_request', 'idempotency_conflict'].includes(error.detail.code) ||
+            ((input || (out.kind === 'interruptTurn' && out.context.channelScope)) &&
               ['control_conflict','interaction_expired','unauthorized'].includes(error.detail.code))
         )) return failBatch(error.detail);
         if (!guarded && error && typeof error === 'object' && 'code' in error) {

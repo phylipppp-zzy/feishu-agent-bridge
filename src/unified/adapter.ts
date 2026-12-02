@@ -85,7 +85,9 @@ export type PlatformObservation =
 /** Core holds the session dispatch lock through provider submission. Provider calls
  * assertCurrent immediately before the SDK/socket write; throw aborts submission.
  * External native clients are outside this lock and still require native arbitration. */
-export interface DispatchGuard { operationId?: string; mergedOperationIds?: readonly string[]; expectedControlGeneration: number; expectedConnectionGeneration: number | null; assertCurrent(): void }
+export interface DispatchGuard {
+  recordHostedInput?(origin: import('./session-host/hosted-port.js').HostedInputOrigin): void;
+  operationId?: string; mergedOperationIds?: readonly string[]; expectedControlGeneration: number; expectedConnectionGeneration: number | null; assertCurrent(): void }
 export type PlatformInputBlock = {type:'text'; text:string} | {type:'artifact'; artifactId:string; contentVersion:string; name:string; mediaType:string; content:Uint8Array};
 export interface PlatformPort {
   readonly provider: Provider;
@@ -96,7 +98,7 @@ export interface PlatformPort {
   detachHosted?(ref: NativeSessionRef): Promise<void>;
   setHostedGenerationOffset?(ref: NativeSessionRef, offset: { connection: number; control: number } | null): void;
   readHostedInputReceipt?(ref: NativeSessionRef, instanceId: string, operationId: string): string | null;
-  readHostedLateOperation?(ref: NativeSessionRef, instanceId: string, operationId: string): import('./session-host/journal.js').OperationLateRecord | undefined;
+  readHostedLateOperation?(ref: NativeSessionRef, instanceId: string, operationId: string): (import('./session-host/journal.js').OperationLateRecord & { hostKey?: string; stored?: import('./session-host/journal.js').StoredOperation | undefined }) | undefined;
   readHostedReceipt?(ref: NativeSessionRef, instanceId: string, operationId: string): import('./session-host/journal.js').StoredOperation | undefined;
   setHostedObservationHandler?(handler: import('./session-host/hosted-port.js').HostedObservationHandler | undefined): void;
   setHostedDisconnectHandler?(handler: ((ref: NativeSessionRef) => void) | undefined): void;

@@ -50,6 +50,7 @@ export interface ClientOptions {
   bridgeEpoch: number;
   expectedRef: HostRef | null;
   cursor?: HostCursor | null;
+  capabilities?: HostCapabilities;
   heartbeatMs?: number | false;
   requestTimeoutMs?: number;
   onEvent?: (event: HostEvent) => void;
@@ -221,7 +222,7 @@ export class SessionHostClient {
     return this.currentCursor && { ...this.currentCursor };
   }
 
-  async attach(requestedCapabilities?: HostCapabilities): Promise<AttachResult> {
+  async attach(requestedCapabilities = this.options.capabilities): Promise<AttachResult> {
     if (this.attachStarted) throw new HostError('unauthorized', 'one attach per connection');
     this.attachStarted = true;
     const { instanceId, clientId, bridgeEpoch } = this.challenge;
@@ -296,11 +297,15 @@ export class SessionHostClient {
     }
   }
 
-  async command(operationId: string, kind: string, args: unknown, attachment: Uint8Array | null = null): Promise<StoredOperation> {
-    const { lease, connectionGeneration, controlGeneration } = this.attached();
+  get hostKey(): string { return this.options.key; }
+  commandDeadline(): number { return Date.now() + this.requestTimeoutMs; }
+  async command(operationId: string, kind: string, args: unknown, attachment: Uint8Array | null = null,
+    rpcDeadlineMs = this.commandDeadline()): Promise<StoredOperation> {
+    const { lease, connectionGeneration, controlGeneration, negotiatedCapabilities, subscriptionId } = this.attached();
     const result = parseReceipt(await this.request('command', {
       lease, operationId, kind, args, ref: this.currentRef, connectionGeneration, controlGeneration,
       digest: commandDigest(kind, args, attachment),
+      ...(kind === 'input' && negotiatedCapabilities.late_result ? { rpcDeadlineMs, subscriptionId: subscriptionId ?? null } : {}),
       ...(attachment === null ? {} : { attachment: chunkPayload(attachment) }),
     }));
     if (result.state === 'absent') throw new HostError('invalid_request', 'command returned no receipt');
