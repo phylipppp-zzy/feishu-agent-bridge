@@ -235,6 +235,7 @@ export class UnifiedRuntime {
   get taskHandoff():TaskHandoffService|undefined { return this._taskHandoff; }
   private readonly startupRestorations = new Map<Provider, Promise<void>>();
   private readonly reconnectRestorations = new Set<Provider>();
+  private readonly hostedRecoveryBackoff = new Map<string, { attempts: number; nextAt: number }>();
   private nextHostedRecoveryAt = 0;
   private agyAuthRetryAt = 0;
   private agyAuthProbeInFlight = false;
@@ -255,10 +256,16 @@ export class UnifiedRuntime {
     try {
       this.store = new UnifiedStore(config.coreDb);
       try { this.core = new UnifiedCore(this.store,providers,(identity,session)=>owner(identity) && (!options.canDiscover || options.canDiscover(session)),(identity)=>owner(identity),()=>false,options.canDiscover,archive,options.canInspectCandidate);
-        this.core.onRecoveryReconciled = sessionId => this.recordRestoredSession(sessionId);
+        this.core.onRecoveryReconciled = sessionId => {
+          this.hostedRecoveryBackoff.delete(sessionId);
+          this.recordRestoredSession(sessionId);
+        };
         this.core.onHostedVerificationRequired = sessionId => {
           this.recoveryFailedSessions.add(sessionId);
-          this.wake();
+          if (!this.hostedRecoveryBackoff.has(sessionId)) {
+            this.hostedRecoveryBackoff.set(sessionId, { attempts: 0, nextAt: 0 });
+            this.wake();
+          }
         };
         this.restartPending=this.store.pendingOutbox();
         const allowedProjectRoots = options.allowedProjectRoots ?? config.allowedProjectRoots ?? [];
@@ -295,6 +302,7 @@ export class UnifiedRuntime {
               return readReadonlyAgyLiveTurn(session.native.nativeSessionId, session.project, {
                 ...(agyConfig.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
                 ...(agyConfig.brainDir !== undefined ? { brainDir: agyConfig.brainDir } : {}),
+                conversationsDir: agyConfig.conversationsDir ?? defaultAgyConversationsDir(agyConfig.brainDir),
               });
             },
           } : {}),
@@ -1127,14 +1135,20 @@ export class UnifiedRuntime {
         },
       });
       if (outcome === 'restored' && coldAttempted) this.agyAuthRetryAt = 0;
-      if (outcome === 'deferred') this.recoveryFailedSessions.add(sessionId);
-      else this.recordRestoredSession(sessionId);
+      if (outcome === 'deferred') {
+        this.recoveryFailedSessions.add(sessionId);
+        this.bumpHostedRecoveryBackoff(sessionId);
+      } else {
+        this.hostedRecoveryBackoff.delete(sessionId);
+        this.recordRestoredSession(sessionId);
+      }
       return { outcome, prior };
     } catch (error) {
       if (coldAttempted && isAgyProviderAuthFailure(error)) {
         this.agyAuthRetryAt = Date.now() + AGY_AUTH_RETRY_MS;
       }
       this.recoveryFailedSessions.add(sessionId);
+      this.bumpHostedRecoveryBackoff(sessionId);
       this.recoveryFailure = sessionRecoveryFailure;
       throw error;
     } finally {
@@ -1173,6 +1187,17 @@ export class UnifiedRuntime {
       }
     }
   }
+  private bumpHostedRecoveryBackoff(sessionId: string, now = Date.now()): void {
+    const schedule = [1_000, 2_000, 5_000, 15_000, 60_000];
+    const prior = this.hostedRecoveryBackoff.get(sessionId);
+    const attempts = (prior?.attempts ?? 0) + 1;
+    const delay = schedule[Math.min(attempts - 1, schedule.length - 1)]!;
+    this.hostedRecoveryBackoff.set(sessionId, { attempts, nextAt: now + delay });
+  }
+  private isHostedRecoveryDue(sessionId: string, now = Date.now()): boolean {
+    const state = this.hostedRecoveryBackoff.get(sessionId);
+    return !state || now >= state.nextAt;
+  }
   isSessionPendingInteractiveRestore(session: Session): boolean {
     if (this.core.isPendingHostedVerification(session.sessionId)) return true;
     if (!this.store.hasInteractiveIntent(session.sessionId)) return false;
@@ -1181,7 +1206,7 @@ export class UnifiedRuntime {
       this.recoveryFailedSessions.has(session.sessionId);
   }
   /** Retry persisted interactive intent (including runtime-disconnected and taskTopic targets) for the provider that just reconnected. */
-  async restoreProviderAfterReconnect(provider:Provider):Promise<{restored:string[];failed:string[]}> {
+  async restoreProviderAfterReconnect(provider:Provider, options?: { respectBackoff?: boolean }):Promise<{restored:string[];failed:string[]}> {
     if (this.reconnectRestorations.has(provider)) return { restored: [], failed: [] };
     this.reconnectRestorations.add(provider);
     try {
@@ -1196,6 +1221,7 @@ export class UnifiedRuntime {
       if(unavailable()) return {restored:restoredIds,failed:failedIds};
       if(handled.has(candidate.sessionId) || !this.store.hasInteractiveIntent(candidate.sessionId) ||
           (!this.recoveryFailedSessions.has(candidate.sessionId) && !this.core.isPendingHostedVerification(candidate.sessionId))) continue;
+      if (options?.respectBackoff && !this.isHostedRecoveryDue(candidate.sessionId)) continue;
       if(!await candidate.checkInitialAuth() || unavailable()) continue;
       handled.add(candidate.sessionId);
       try {
@@ -1278,15 +1304,17 @@ export class UnifiedRuntime {
       await this.restoreBindings().catch(()=>{});
       if (!this.polling || this.closing || this.closed) return;
       if (Date.now() >= this.nextHostedRecoveryAt) {
-        this.nextHostedRecoveryAt = Date.now() + 1_000;
+        const now = Date.now();
+        this.nextHostedRecoveryAt = now + 1_000;
         const providers = new Set<Provider>();
         for (const candidate of this.collectInteractiveRestoreCandidates()) {
           if (!this.core.isPendingHostedVerification(candidate.sessionId)) continue;
+          if (!this.isHostedRecoveryDue(candidate.sessionId, now)) continue;
           const provider = this.store.getSession(candidate.sessionId).native.provider;
-          if (provider !== 'agy' || Date.now() >= this.agyAuthRetryAt) providers.add(provider);
+          if (provider !== 'agy' || now >= this.agyAuthRetryAt) providers.add(provider);
         }
-        if (this.agyAuthRetryAt && Date.now() >= this.agyAuthRetryAt) providers.add('agy');
-        await Promise.allSettled([...providers].map(provider => this.restoreProviderAfterReconnect(provider)));
+        if (this.agyAuthRetryAt && now >= this.agyAuthRetryAt) providers.add('agy');
+        await Promise.allSettled([...providers].map(provider => this.restoreProviderAfterReconnect(provider, { respectBackoff: true })));
       }
       if (!this.polling || this.closing || this.closed) return;
       await this.runBackground().catch(()=>{});

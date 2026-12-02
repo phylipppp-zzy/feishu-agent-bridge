@@ -1,7 +1,12 @@
 import { statSync } from 'node:fs';
 import { deriveAgySessionTitle, readAgySummaries } from './catalog-summaries.js';
 import { DEFAULT_AGY_SUMMARIES_DB_PATH, expandHomePath, type AgySessionStatus } from './catalog-types.js';
-import { defaultAgyConversationsDir, scanAgySessionHolders, type AgySessionHolder } from './process-guard.js';
+import {
+  defaultAgyConversationsDir,
+  readAgyNativeStepActivity,
+  scanAgySessionHolders,
+  type AgySessionHolder,
+} from './process-guard.js';
 
 export interface AgySessionStatusItem {
   sessionId: string;
@@ -54,9 +59,10 @@ export function collectAgyStatusSnapshot(options: {
   } catch (error) {
     snapshot.error = error instanceof Error ? error.message : String(error);
   }
+  const conversationsDir = options.conversationsDir ?? defaultAgyConversationsDir(options.brainDir);
   const holdersById = options.scanHolders
     ? options.scanHolders()
-    : scanAgySessionHolders(options.conversationsDir ?? defaultAgyConversationsDir(options.brainDir), options.procRoot);
+    : scanAgySessionHolders(conversationsDir, options.procRoot);
   snapshot.totalSummaries = summaries.length;
   const summaryIds = new Set<string>();
 
@@ -64,15 +70,30 @@ export function collectAgyStatusSnapshot(options: {
   for (const summary of summaries) {
     const sessionId = summary.conversationId;
     summaryIds.add(sessionId);
+    const holders = holdersById.get(sessionId) ?? [];
+    let status: AgySessionStatus = summary.status;
+    let notFullyIdle = summary.notFullyIdle;
+    if (holders.length > 0 || status === 'unspecified') {
+      const nativeSteps = readAgyNativeStepActivity(sessionId, conversationsDir);
+      if (nativeSteps) {
+        if (holders.length > 0 && nativeSteps.activeStepCount > 0) {
+          status = 'running';
+          notFullyIdle = true;
+        } else if (status === 'unspecified' && nativeSteps.activeStepCount === 0) {
+          status = 'idle';
+          notFullyIdle = false;
+        }
+      }
+    }
     const item: AgySessionStatusItem = {
       sessionId,
       shortId: sessionId.slice(0, 8),
       title: summary.title,
-      status: summary.status,
-      notFullyIdle: summary.notFullyIdle,
+      status,
+      notFullyIdle,
       lastModifiedTime: summary.lastModifiedAt,
       project: summary.project,
-      holders: holdersById.get(sessionId) ?? [],
+      holders,
     };
     if (item.notFullyIdle || item.status === 'running' || item.status === 'busy' || item.status === 'canceling') {
       snapshot.running.push(item);

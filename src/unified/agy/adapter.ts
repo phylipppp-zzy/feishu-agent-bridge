@@ -122,7 +122,8 @@ export class AgyAdapter implements PlatformPort {
   private readonly lockedSessions = new Map<string, SessionLockState>();
   private readonly recentTerminalTools = new Map<string, Set<string>>();
   private readonly turnResiduals = new Map<string, TurnResidualSnapshot>();
-  private readonly hostedWakeups?: Set<string>;
+  private readonly hostedWakeups?: Map<string, number>;
+  private readonly hostedWakeupTtlMs: number;
   private readonly hostedDelegated = new Set<string>();
   private readonly sessionTurns = new Map<string, Map<string, Turn>>();
   private readonly liveMessages = new Map<string, Message[]>();
@@ -167,6 +168,7 @@ export class AgyAdapter implements PlatformPort {
       promptMaxTimeoutMs?: number | null;
       promptIdleTimeoutMs?: number;
       wakeupIdleMs?: number;
+      hostedWakeupTtlMs?: number;
       idleReleaseMs?: number;
       disableIdleSweep?: boolean;
       onHostedStateChange?: () => void;
@@ -185,10 +187,11 @@ export class AgyAdapter implements PlatformPort {
       : resolvePositiveMs(maxTimeout, maxTimeout, 'promptMaxTimeoutMs');
     this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? DEFAULT_PROMPT_IDLE_TIMEOUT_MS;
     this.wakeupIdleMs = options.wakeupIdleMs ?? DEFAULT_WAKEUP_IDLE_MS;
+    this.hostedWakeupTtlMs = resolvePositiveMs(options.hostedWakeupTtlMs, 10 * 60_000, 'hostedWakeupTtlMs');
     this.idleReleaseMs = options.idleReleaseMs ?? DEFAULT_SESSION_IDLE_RELEASE_MS;
     this.detectExternalHolder = options.externalHolderDetector
       ?? createProcExternalAgyHolderDetector(defaultAgyConversationsDir((catalog as { brainDir?: string }).brainDir));
-    if (options.disableIdleSweep) this.hostedWakeups = new Set();
+    if (options.disableIdleSweep) this.hostedWakeups = new Map();
     if (!options.disableIdleSweep && this.idleReleaseMs > 0 && Number.isFinite(this.idleReleaseMs)) {
       const interval = Math.max(1_000, Math.min(60_000, Math.floor(this.idleReleaseMs / 2)));
       this.idleSweepTimer = setInterval(() => {
@@ -377,7 +380,7 @@ export class AgyAdapter implements PlatformPort {
       connectionGeneration: generation || null,
       controlGeneration: this.controlEpoch.get(id) ?? 0,
       pendingWakeup: Boolean(turn?.isWakeup || turn?.wakeupTimer || turn?.awaitingAsyncWakeup ||
-        this.hostedWakeups?.has(id)),
+        this.hasActiveHostedWakeup(id)),
       pendingSubagent: this.hostedDelegated.has(id),
       hasResidual: Boolean(this.hostedDelegated.has(id) || turn?.inProgressToolCalls.size ||
         this.transport.connected && residuals.some(([, state]) => state.generation === generation)),
@@ -407,6 +410,20 @@ export class AgyAdapter implements PlatformPort {
     } catch {
       // Keep the last known blockers when the read-only native index is unavailable.
     }
+    this.pruneExpiredHostedWakeup(id, now);
+  }
+
+  private pruneExpiredHostedWakeup(id: string, now: number = Date.now()): void {
+    const setAt = this.hostedWakeups?.get(id);
+    if (setAt === undefined) return;
+    const turn = this.activeTurns.get(id);
+    if (turn?.isWakeup || turn?.wakeupTimer || turn?.awaitingAsyncWakeup || this.hostedDelegated.has(id)) return;
+    if (now - setAt >= this.hostedWakeupTtlMs) this.hostedWakeups?.delete(id);
+  }
+
+  private hasActiveHostedWakeup(id: string, now: number = Date.now()): boolean {
+    this.pruneExpiredHostedWakeup(id, now);
+    return this.hostedWakeups?.has(id) === true;
   }
 
   private emit(observation: PlatformObservation): void {
@@ -544,7 +561,7 @@ export class AgyAdapter implements PlatformPort {
   }
 
   private recordTurnResidual(sessionId: string, turnState: ActiveTurnState): void {
-    if (turnState.awaitingAsyncWakeup) this.hostedWakeups?.add(sessionId);
+    if (turnState.awaitingAsyncWakeup) this.hostedWakeups?.set(sessionId, Date.now());
     else if (turnState.isWakeup) this.hostedWakeups?.delete(sessionId);
     const key = `${sessionId}:${turnState.turnId}`;
     this.turnResiduals.delete(key);
@@ -1046,6 +1063,7 @@ export class AgyAdapter implements PlatformPort {
       fullToolCalls: new Set(),
       approvalRequestIds: new Map(),
     };
+    this.hostedWakeups?.delete(id);
     this.activeTurns.set(id, turnState);
 
     const userMsg: Message = {
@@ -1151,6 +1169,7 @@ export class AgyAdapter implements PlatformPort {
     guard.assertCurrent();
 
     this.transport.notify('session/cancel', { sessionId: id });
+    this.hostedWakeups?.delete(id);
     activeTurn.cancelRequested = true;
     activeTurn.cancelRequestedAt = new Date().toISOString();
     cancelPendingTurnServerRequests(this.ctx, id, turnId, activeTurn.generation, 'turn_cancelled');
@@ -1374,6 +1393,7 @@ export class AgyAdapter implements PlatformPort {
       await this.transport.request('session/close', { sessionId: id });
       this.lockedSessions.delete(id);
       if (this.active.delete(id)) {
+        this.hostedWakeups?.delete(id);
         this.recentTerminalTools.delete(id);
         this.lastActivityAt.delete(id);
         this.controlEpoch.set(id, (this.controlEpoch.get(id) ?? 0) + 1);
@@ -1513,6 +1533,7 @@ export class AgyAdapter implements PlatformPort {
         this.lockedSessions.delete(id);
       }
       if (this.active.delete(id)) {
+        this.hostedWakeups?.delete(id);
         this.recentTerminalTools.delete(id);
         this.lastActivityAt.delete(id);
         this.controlEpoch.set(id, (this.controlEpoch.get(id) ?? 0) + 1);

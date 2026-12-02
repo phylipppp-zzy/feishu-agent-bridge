@@ -744,13 +744,19 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   private lateResume?: { operationId: string; wireDigest: string; businessDigest: string | undefined;
     persisted: boolean; persistFailed?: boolean; settled: boolean; resolve: (receipt: PlatformAcknowledgement) => void; reject: (error: unknown) => void };
   private lostWork = false;
+  private lostWorkAtMs = 0;
+  private lostWorkBarrierSeq = 0;
+  private hasAckedSinceStart = false;
+  private readonly lostWorkGraceMs: number;
   private lastState?: string;
 
   constructor(protected readonly adapter: PlatformPort, ref?: NativeSessionRef, private readonly lateLoad?: {
     authorize?: (ref: NativeSessionRef, info: LateLoadInfo) => boolean | Promise<boolean>;
     ledger?: { journal: SessionHostJournal; instanceId: string };
+    lostWorkGraceMs?: number;
   }) {
     this.ref = ref ?? null;
+    this.lostWorkGraceMs = lateLoad?.lostWorkGraceMs ?? 60_000;
     this.steer = adapter.provider === 'codex' ? 'available' : 'unsupported';
     if (lateLoad && adapter instanceof AgyAdapter) {
       const current = (ref: NativeSessionRef, info: LateLoadInfo) => !this.stopping && !!this.context && !!this.ref &&
@@ -823,11 +829,39 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       this.connectionGeneration = snapshot.connectionGeneration;
       this.lostWork = previous.activeTurn || previous.pendingInteraction !== null || previous.pendingWakeup ||
         previous.pendingSubagent || previous.residual !== 'none';
+      this.lostWorkAtMs = this.lostWork ? Date.now() : 0;
+      this.lostWorkBarrierSeq = context.getSeq?.() ?? 0;
+      this.hasAckedSinceStart = false;
       if (snapshot.connectionGeneration !== null) this.adapter.seedConnectionGeneration?.(snapshot.connectionGeneration);
       this.adapter.seedControlGeneration?.(this.ref, snapshot.controlGeneration);
     }
     this.unsubscribe = this.adapter.onObservation(observation => this.observe(observation));
     this.refreshState();
+  }
+
+  onAcked(ackedSeq: number): void {
+    this.hasAckedSinceStart = true;
+    this.maybeClearLostWork(Date.now(), ackedSeq);
+  }
+
+  onIdleCheck(nowMs: number, ackedSeq: number): void {
+    this.maybeClearLostWork(nowMs, ackedSeq);
+  }
+
+  private maybeClearLostWork(nowMs: number, ackedSeq: number): void {
+    if (!this.lostWork || !this.ref || !this.context) return;
+    const state = this.inspect(this.ref);
+    const activeTurnId = state.activeTurnId === undefined ? this.activeTurnId : state.activeTurnId;
+    const pending = [...this.interactions.values()].filter(isPending).length + (state.pendingNativeRequests ?? 0);
+    if (activeTurnId !== null || pending > 0 || state.pendingWakeup || state.pendingSubagent ||
+        state.hasResidual || state.residualUnknown) return;
+    const ackedPastBarrier = this.hasAckedSinceStart && ackedSeq >= this.lostWorkBarrierSeq;
+    const detachedPastGrace = this.adapter.hasActiveNativeSession?.(this.ref) === false &&
+      this.lostWorkAtMs > 0 && nowMs - this.lostWorkAtMs >= this.lostWorkGraceMs;
+    if (ackedPastBarrier || detachedPastGrace) {
+      this.lostWork = false;
+      this.refreshState();
+    }
   }
 
   protected abstract inspect(ref: NativeSessionRef): NativeRunnerState;
@@ -873,6 +907,7 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       this.turns.set(observation.turn.turnId, observation.turn);
       if (observation.turn.status === 'running') this.activeTurnId = observation.turn.turnId;
       else if (observation.turn.turnId === this.activeTurnId) this.activeTurnId = null;
+      if (isTerminalTurn(observation.turn.status)) this.lostWork = false;
     }
     const state = this.getRunnerState();
     const terminal = (observation.type === 'turn' && isTerminalTurn(observation.turn.status)) ||
