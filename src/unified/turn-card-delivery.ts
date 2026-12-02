@@ -66,6 +66,7 @@ type SlotMessage = Pick<Message, 'messageId' | 'sequence' | 'revision' | 'final'
 type ReplySignature = {
   digest: string;
   message?: SlotMessage | undefined;
+  files?: string[];
   startedAtMs: number | null;
   endedAtMs: number | null;
   completedAtMs: number;
@@ -126,6 +127,11 @@ const readReplySignature = (slot: ReplySlot | undefined): ReplySignature | undef
 const slotMessage = (message: Message | undefined): SlotMessage | undefined => message && {
   messageId: message.messageId, sequence: message.sequence, revision: message.revision, final: message.final,
 };
+const isStaleReplyMessage = (message: SlotMessage | undefined, prior: SlotMessage): boolean =>
+  !message || message.sequence < prior.sequence || (message.messageId === prior.messageId &&
+    (message.revision < prior.revision || prior.final && !message.final));
+const replyFileVersion = (file: Pick<Artifact, 'artifactId' | 'contentVersion'>): string =>
+  JSON.stringify([file.artifactId, file.contentVersion]);
 
 function apiRejection(error: unknown): { platformCode?: number } | undefined {
   const failure = error as { deliveryKind?: string; platformCode?: number } | null;
@@ -342,6 +348,10 @@ export class TurnCardDelivery {
     return this.db.prepare(`SELECT card_id,delivery_id,signature,updated_at FROM channel_turn_reply_cards
       WHERE destination=? AND session_id=? AND binding_scope=? AND turn_id=?`).get(...key) as ReplySlot | undefined;
   }
+  hasSentReply(key: SlotKey): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM channel_turn_reply_cards r JOIN channel_deliveries d USING(delivery_id)
+      WHERE r.destination=? AND r.session_id=? AND r.binding_scope=? AND r.turn_id=? AND d.state='sent'`).get(...key));
+  }
   private pendingFinalization(key: SlotKey): PendingFinalization | undefined {
     const row = this.db.prepare(`SELECT terminal_input FROM channel_turn_pending_finalization
       WHERE destination=? AND session_id=? AND binding_scope=? AND turn_id=?`).get(...key) as { terminal_input: string } | undefined;
@@ -487,6 +497,13 @@ export class TurnCardDelivery {
     this.confirmCard(key, attempt, cardId);
     return 'ready';
   }
+  private async registeredReplyFiles(sessionId: string, message: Message): Promise<Artifact[]> {
+    try {
+      const files = await this.service.findRegisteredReplyFiles?.(sessionId, message.blocks) ?? [];
+      return files.filter(file => file.sessionId === sessionId);
+    } catch { return []; /* File actions are optional. */ }
+  }
+
   private async cardState(input: TurnView, status: Turn['status'], schema: '1.0' | '2.0', prior?: ReplySignature) {
     const { key, message, tools, toolCounts, provider, timing, sessionConnected, interrupt } = input;
     const [, sessionId, scope] = key;
@@ -495,11 +512,7 @@ export class TurnCardDelivery {
     const end = timing?.endedMs ?? timestampMs(input.turn?.endedAt) ?? prior?.endedAtMs ?? null;
     const duration = start === null ? null : !terminal ? Math.max(0, Date.now() - start)
       : end !== null && end >= start ? end - start : null;
-    let files: Artifact[] = [];
-    if (message && terminal) {
-      try { files = await this.service.findRegisteredReplyFiles?.(sessionId, message.blocks) ?? []; }
-      catch { /* File actions are optional; the persisted reply can still be delivered. */ }
-    }
+    const files = message && terminal ? await this.registeredReplyFiles(sessionId, message) : [];
     let contextUsage = input.contextUsage ?? null;
     if (input.contextUsage === undefined) {
       try { contextUsage = await this.service.getContextUsage?.(sessionId) ?? null; }
@@ -747,6 +760,50 @@ export class TurnCardDelivery {
     return await this.putCard(input) === 'ready';
   }
 
+  async needsFinalization(input: TurnView, messages: readonly Message[], events: readonly Event[],
+    expiredFrom: number | undefined, unseenMessage: boolean, opaque?: boolean): Promise<boolean> {
+    const { key, message, turn, timing } = input;
+    if (this.hasPendingFinalization(key)) return true;
+    const reply = this.replySlot(key);
+    if (!reply || !this.db.prepare("SELECT 1 FROM channel_deliveries WHERE delivery_id=? AND state='sent'")
+      .get(reply.delivery_id)) return true;
+
+    const prior = readReplySignature(reply);
+    if (prior?.message && isStaleReplyMessage(message, prior.message)) return false;
+    const previous = prior?.message;
+    if (message && (prior ? !previous || message.sequence > previous.sequence ||
+      message.messageId !== previous.messageId || message.revision > previous.revision || message.final && !previous.final
+      : unseenMessage)) return true;
+
+    // A duration can arrive after the body. Require evidence for this turn's timing.
+    if (prior && (prior.startedAtMs === null && (timing?.startedMs ?? timestampMs(turn?.startedAt)) != null ||
+      prior.endedAtMs === null && (timing?.endedMs ?? timestampMs(turn?.endedAt)) != null)) {
+      if (expiredFrom !== undefined && (timing?.liveEndSequence ?? -1) > expiredFrom ||
+        events.some(event => event.type === 'turn.updated' &&
+          (event.objectId === key[3] || messages.some(item => item.turnId === event.objectId)))) return true;
+    }
+    if (!message) return false;
+
+    // File events must name a reply in this turn and a version registered for its body.
+    const announced = new Set<string>();
+    const owns = (sessionId: string | undefined) => sessionId === key[1] || opaque && sessionId === undefined;
+    for (const event of events) {
+      if (event.type !== 'artifact.available' || !owns(event.sessionId)) continue;
+      const data = event.data as Partial<Artifact & { turnId: string; messageId: string }> | null | undefined;
+      if (data?.artifactId !== event.objectId || !data?.contentVersion || !messages.some(item =>
+        owns(item.sessionId) && item.messageId === data.messageId && item.turnId === data.turnId)) continue;
+      announced.add(replyFileVersion({ artifactId: event.objectId, contentVersion: data.contentVersion }));
+    }
+    // An expired cursor can lose the event, so compare with the file versions recorded at delivery.
+    const recoverFiles = expiredFrom !== undefined && prior?.files !== undefined;
+    if (!recoverFiles && !announced.size) return false;
+    const files = await this.registeredReplyFiles(key[1], message);
+    return files.some(file => {
+      const version = replyFileVersion(file);
+      return !prior?.files?.includes(version) && (recoverFiles || announced.has(version));
+    });
+  }
+
   async finalizeTurnCard(input: TurnView): Promise<boolean> {
     const { key, processCardId } = input;
     const id = streamId(key);
@@ -848,8 +905,7 @@ export class TurnCardDelivery {
     }
     const prior = readReplySignature(previous);
     const message = slotMessage(input.message);
-    const staleMessage = prior?.message && (!message || message.sequence < prior.message.sequence ||
-      message.messageId === prior.message.messageId && (message.revision < prior.message.revision || prior.message.final && !message.final));
+    const staleMessage = prior?.message && isStaleReplyMessage(message, prior.message);
     if (staleMessage) return receipt === 'sent' ? 'sent' : 'retry_later';
     const state = await this.cardState(input, pending.turn.status, '2.0', prior);
     const card = turnFinalReplyCard(state);
@@ -863,7 +919,7 @@ export class TurnCardDelivery {
     };
     // Keep the evidence used for a later reply refresh with the digest. The Core remains the source of the body.
     const signature = JSON.stringify({
-      digest, message, startedAtMs: state.startedAtMs, endedAtMs: state.endedAtMs,
+      digest, message, files: state.files.map(replyFileVersion).sort(), startedAtMs: state.startedAtMs, endedAtMs: state.endedAtMs,
       completedAtMs: state.completedAtMs, status: state.status, compactInfo: state.compactInfo,
       contextUsage: state.contextUsage, modelBadge: state.modelBadge, toolCounts,
     } satisfies ReplySignature);
@@ -973,7 +1029,9 @@ export class TurnCardDelivery {
     const handled = new Set<string>();
     const [destination, sessionId, scope] = key;
     await this.backfillReadonlyBaseline(key);
-    const turns = new Map(snapshot.turns?.map(turn => [turn.turnId, turn]));
+    const turns = new Map(snapshot.turns?.filter(turn => turn.sessionId === sessionId ||
+      options?.opaque && turn.sessionId === undefined).map(turn => [turn.turnId, turn]));
+    const scopedEvents = events.filter(event => event.sessionId === sessionId || options?.opaque && event.sessionId === undefined);
     const snapshotTurns = new Set(turns.keys());
     const { session } = snapshot;
     const isCliReadonly = options?.isCliReadonly ?? scope.includes('"access_mode":"read_only"');
@@ -988,11 +1046,12 @@ export class TurnCardDelivery {
       entries.push(tool);
       tools.set(tool.turnId, entries);
     }
-    const ids = new Set(messages.map(message => message.turnId || message.messageId));
+    const candidates = new Set(messages.filter(message => message.sessionId === sessionId).map(message => message.turnId || message.messageId));
+    const ids = new Set(candidates);
     const start = options ? options.startEventSeq ?? Infinity : -1;
     const liveTools = new Set(snapshot.turnProgress?.tools.filter(tool => tool.sequence > start).map(tool => tool.turnId));
     const liveTurns = new Set<string>();
-    for (const event of events) {
+    for (const event of scopedEvents) {
       const data = event.data as Partial<Turn & { messageId: string }> | undefined;
       if (event.type === 'turn.updated') {
         ids.add(event.objectId);
@@ -1045,12 +1104,24 @@ export class TurnCardDelivery {
         .all(...key) as { turn_id: string }[];
       for (const slot of recent) ids.add(slot.turn_id);
     }
+    const updatedMessages = new Set(scopedEvents.filter(event => event.type === 'message.updated').map(event => event.objectId));
+    const ownsAssistant = (message: Message) => message.role === 'assistant' && message.sessionId === sessionId;
+    for (const message of snapshot.messages) {
+      if (!ownsAssistant(message) || !updatedMessages.has(message.messageId)) continue;
+      const id = message.turnId || message.messageId;
+      if (!ids.has(id) && this.hasSentReply([...key, id])) ids.add(id);
+    }
     for (const id of options?.skipTurnIds ?? []) ids.delete(id);
     const replies = new Map<string, Message[]>();
+    const sentReplies = new Map<string, boolean>();
     for (const message of snapshot.messages) {
       const id = message.turnId || message.messageId;
-      if (message.role !== 'assistant' || message.sessionId !== sessionId || !ids.has(id) ||
-          !(options?.eligible(message) ?? !this.isBaselinedMessage(key, message.messageId, message.revision))) continue;
+      if (!ownsAssistant(message) || !ids.has(id)) continue;
+      if (!(options?.eligible(message) ?? !this.isBaselinedMessage(key, message.messageId, message.revision))) {
+        const sent = sentReplies.get(id) ?? this.hasSentReply([...key, id]);
+        sentReplies.set(id, sent);
+        if (!sent) continue;
+      }
       const items = replies.get(id) ?? [];
       items.push(message);
       replies.set(id, items);
@@ -1074,19 +1145,24 @@ export class TurnCardDelivery {
       const slot: SlotKey = [...key, id];
       const previous = this.slot(slot);
       const saved = savedFinalizations.get(id);
-      const message = aggregateTurnAssistantMessage(replies.get(id) ?? [], id) ?? saved?.message;
+      const replyMessages = replies.get(id) ?? [];
+      const message = aggregateTurnAssistantMessage(replyMessages, id) ?? saved?.message;
+      const reply = this.replySlot(slot);
       const turn = turns.get(id);
       const calls = tools.get(id) ?? saved?.tools ?? [];
       const progress = timing.get(id);
       const liveProgress = Boolean(turn?.inputId && this.compactBaselines.has(turn.inputId)) || liveTurns.has(id) || liveTools.has(id) || (progress?.liveStartSequence ?? -1) > start || (progress?.liveEndSequence ?? -1) > start;
-      if (options && !options.opaque && !message && !previous && !saved && !this.replySlot(slot) && !liveProgress) continue;
+      if (options && !options.opaque && !message && !previous && !saved && !reply && !liveProgress) continue;
       if (message && previous && message.sequence < previous.latest_sequence && !isTerminalTurn(turn?.status)) continue;
-      if (!message && !previous && !liveProgress && !isTerminalTurn(turn?.status) && turn?.status !== 'running') continue;
+      if (!message && !previous && !reply && !liveProgress && !isTerminalTurn(turn?.status) && turn?.status !== 'running') continue;
       const input = { key: slot, turn, message, timing: timing.get(id), tools: calls, toolCounts: toolCounts.get(id),
         provider: session.native.provider, sessionConnected, isCliReadonly: saved?.isCliReadonly ?? isCliReadonly,
         ...(interrupt ? { interrupt } : {}), ...(activeSubagents?.length ? { activeSubagents } : {}) };
-      if (isTerminalTurn(turn?.status) || !turn && (message?.final || input.timing?.endedMs != null)) {
-        if (await this.finalizeTurnCard(input)) for (const item of replies.get(id) ?? []) handled.add(item.messageId);
+      if (isTerminalTurn(turn?.status) || !turn && (reply || message?.final || input.timing?.endedMs != null)) {
+        const needsFinalization = await this.needsFinalization(input, replyMessages, scopedEvents, expiredFrom, candidates.has(id), options?.opaque);
+        if (!needsFinalization || await this.finalizeTurnCard(input)) {
+          for (const item of replyMessages) handled.add(item.messageId);
+        }
       } else await this.renderStreamMessage(input);
     }
     return handled;

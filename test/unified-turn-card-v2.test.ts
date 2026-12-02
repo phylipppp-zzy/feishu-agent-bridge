@@ -8,17 +8,19 @@ import {
   formatContextStatusLine,
   formatContextUsageBadge,
   resolveModelMaxContextTokens,
+  type ContextUsageInfo,
 } from '../src/unified/context-usage.js';
 import { cardSchema, encodeCard } from '../src/unified/feishu-card-wire.js';
 import { formatThinkingSummary, readToolProgress } from '../src/unified/tool-progress.js';
 import { parseFeishuAction, parseFeishuText } from '../src/unified/feishu-codec.js';
 import { buildSessionPanel, noticePanel } from '../src/unified/feishu-session-panel.js';
 import { buildSessionHelpCard, buildTaskTopicHelpCard } from '../src/unified/help-cards.js';
+import { matchRegisteredReplyFiles } from '../src/unified/reply-artifacts.js';
 import { TurnCardDelivery } from '../src/unified/turn-card-delivery.js';
 import { turnFinalReplyCard, turnProcessCard, turnProgressCard, type TurnCardState } from '../src/unified/turn-progress-card.js';
 import type { FeishuPort } from '../src/unified/feishu-channel.js';
 import type { UnifiedService } from '../src/unified/adapter.js';
-import type { Message, Session, SessionSnapshot, Turn } from '../src/unified/contracts.js';
+import type { Artifact, Event, Message, Session, SessionSnapshot, Turn } from '../src/unified/contracts.js';
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -688,11 +690,12 @@ function dualCardFixture(t: import('node:test').TestContext) {
   const writes: Array<{ kind: 'send' | 'patch'; id: string; delivery: string; card: import('../src/unified/feishu-cards.js').ChannelCard }> = [];
   const wakes: string[] = [];
   const service = {
-    getContextUsage: async () => ({ usedTokens: 850_000, maxTokens: 1_000_000, cacheReadTokens: 91, totalInputTokens: 100 }),
+    getContextUsage: async (): Promise<ContextUsageInfo> =>
+      ({ usedTokens: 850_000, maxTokens: 1_000_000, cacheReadTokens: 91, totalInputTokens: 100 }),
     getConfirmedSettings: async () => ({ preferences: { reasoningEffort: 'high' } }),
-    findRegisteredReplyFiles: async () => ['a', 'b', 'c', 'd'].map(name =>
+    findRegisteredReplyFiles: async (_id: string, _blocks: readonly Message['blocks'][number][]): Promise<Artifact[]> => ['a', 'b', 'c', 'd'].map(name =>
       ({ artifactId: name, name: name + '.txt', contentVersion: '1', sessionId: session.sessionId, mediaType: 'text/plain', size: 1 })),
-  } as unknown as UnifiedService;
+  };
   const port: FeishuPort = {
     async send(_destination, card, delivery) {
       const id = `card-${writes.length + 1}`;
@@ -703,7 +706,7 @@ function dualCardFixture(t: import('node:test').TestContext) {
     async sendText() { assert.fail('final card is the completion notification'); },
     async sendFile() {},
   };
-  const open = () => new TurnCardDelivery(db, service, port, {
+  const open = () => new TurnCardDelivery(db, service as unknown as UnifiedService, port, {
     async guard() {}, stamp: (_dest, card) => card, wake: destination => wakes.push(destination),
   });
   let delivery = open();
@@ -713,7 +716,8 @@ function dualCardFixture(t: import('node:test').TestContext) {
     messageId: 'message', sessionId: session.sessionId, turnId: turn.turnId, source: 'agy', sequence: 1, revision, final,
     role: 'assistant', blocks: [{ type: 'text', text }],
   });
-  const sync = async (current: Turn, draft?: Message, tools: NonNullable<SessionSnapshot['turnProgress']>['tools'] = [], withEvent = true) => {
+  const sync = async (current: Turn, draft?: Message, tools: NonNullable<SessionSnapshot['turnProgress']>['tools'] = [],
+    withEvent = true, extraEvents: Event[] = [], expiredFrom?: number, opaque?: boolean) => {
     const messages = draft ? [draft] : [];
     const snapshot: SessionSnapshot = {
       session, turns: [current], messages, interactions: [], turnProgress: { tools, timing: [] },
@@ -721,9 +725,10 @@ function dualCardFixture(t: import('node:test').TestContext) {
     const event = { schemaVersion: 1 as const, eventId: 'e', sessionId: current.sessionId, objectId: current.turnId,
       objectRevision: 1, sequence: 1, type: 'turn.updated' as const, occurredAt: new Date().toISOString(),
       receivedAt: new Date().toISOString(), operationId: null, cursor: '1', data: current };
-    await delivery.sync(key, snapshot, withEvent ? [event] : [], withEvent ? messages : [], () => true);
+    await delivery.sync(key, snapshot, [...(withEvent ? [event] : []), ...extraEvents],
+      withEvent ? messages : [], () => true, expiredFrom, opaque ? { opaque, eligible: () => true } : undefined);
   };
-  return { db, port, sync, restart, turn, message, writes, wakes, key, start };
+  return { db, port, service, session, sync, restart, turn, message, writes, wakes, key, start };
 }
 
 test('tool turn archives process before delivering the standalone reply and metadata', async t => {
@@ -844,6 +849,62 @@ test('late duration and a higher-revision reply patch the existing reply after r
   assert.match(x.writes[1]!.card.footer!, /⏱ 2分05秒/);
   assert.equal(x.writes[2]!.card.text, 'revised reply');
   for (const { card } of x.writes) assert.match(card.footer!, /🔧 1 步/);
+});
+
+test('only verified late files and newer final text patch a settled turn reply', async t => {
+  const x = dualCardFixture(t);
+  const files: Artifact[] = [];
+  let usedTokens = 1_000;
+  t.mock.method(x.service, 'getContextUsage', async () => ({ usedTokens, maxTokens: 100_000 }));
+  t.mock.method(x.service, 'findRegisteredReplyFiles', async (_id: string, blocks: readonly Message['blocks'][number][]) =>
+    matchRegisteredReplyFiles(x.session.project, blocks, files));
+  const turn = { ...x.turn, status: 'completed' as const };
+  const final = x.message('See report.txt and summary.txt', 1, true);
+  const file = (name: string): Artifact => ({
+    artifactId: name, contentVersion: 'v1', sessionId: turn.sessionId, name, relativePath: name,
+    mediaType: 'text/plain', size: 1,
+  });
+  const available = (artifact: Artifact, sessionId = turn.sessionId, messageId = final.messageId): Event => ({
+    schemaVersion: 1, eventId: artifact.artifactId, sessionId, objectId: artifact.artifactId, objectRevision: 1,
+    sequence: 2, type: 'artifact.available', occurredAt: new Date().toISOString(), receivedAt: new Date().toISOString(),
+    operationId: null, cursor: '2', data: { ...artifact, turnId: turn.turnId, messageId },
+  });
+  await x.sync(turn, final);
+  const cardId = x.writes[0]?.id;
+  x.restart();
+  usedTokens = 85_000;
+  const report = file('report.txt');
+  await x.sync(turn, final, [], false, [available(report)]);
+  assert.equal(x.writes.length, 1, 'unregistered file event cannot authorize a patch');
+
+  files.push(report, file('unrelated.txt'));
+  await x.sync(turn, final, [], false, [available(report, 'other-session')], undefined, true);
+  await x.sync(turn, final, [], false, [available(report, turn.sessionId, 'other-message')]);
+  await x.sync(turn, final, [], false, [available(files[1]!)]);
+  assert.equal(x.writes.length, 1, 'file event must match the session, message and registered reply files');
+  const sessionless = { ...available(report), sessionId: undefined } as unknown as Event;
+  await x.sync(turn, final, [], false, [sessionless]);
+  assert.equal(x.writes.length, 1, 'a regular cursor requires the event session');
+  await x.sync(turn, final, [], false, [sessionless], undefined, true);
+  assert.equal(x.writes[1]?.id, cardId);
+  assert.match(x.writes[1]?.card.actions.find(action => action.value.action === 'artifacts')?.label ?? '', /发送文件/);
+  usedTokens = 95_000;
+  await x.sync(turn, final, [], false, [available(report)]);
+  assert.equal(x.writes.length, 2, 'replayed artifact evidence stays settled');
+
+  files.push(file('summary.txt'));
+  await x.sync(turn, final, [], false, [], 1);
+  assert.match(x.writes[2]?.card.actions.find(action => action.value.action === 'artifacts')?.label ?? '', /\(2\)/);
+  await x.sync(turn, final, [], false, [], 1);
+  assert.equal(x.writes.length, 3);
+
+  const revised = x.message('Edited reply: see report.txt and summary.txt', 2, true);
+  await x.sync(turn, revised);
+  await x.sync(turn, final);
+  await x.sync(turn, revised);
+  assert.deepEqual(x.writes.map(write => [write.kind, write.id]),
+    [['send', cardId], ['patch', cardId], ['patch', cardId], ['patch', cardId]]);
+  assert.equal(x.writes.at(-1)?.card.text, 'Edited reply: see report.txt and summary.txt');
 });
 
 for (const status of ['completed', 'failed', 'interrupted'] as const) {
