@@ -50,6 +50,7 @@ export interface RunnerCommand {
 export interface RunnerContext {
   getState(): RunnerState;
   getSeq?(): number;
+  wasCleanRetirement?(): boolean;
   emit(observation: unknown, options?: { durable?: boolean; terminal?: boolean; state?: RunnerState }): number;
   setState(state: RunnerState): void;
   bindNativeSession(nativeSessionId: string): HostRef;
@@ -82,6 +83,7 @@ export interface SessionHostServerOptions {
   snapshotPageBytes?: number;
   heartbeatMs?: number;
   idleTimeoutMs?: number;
+  retirementBarrierTimeoutMs?: number;
   staleUnknownQueryMs?: number;
   bindNativeSession?: (nativeSessionId: string) => HostRef;
   onState?: (state: InstanceState) => void;
@@ -137,6 +139,7 @@ export class SessionHostServer {
   private readonly snapshotPageBytes: number;
   private readonly heartbeatMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly retirementBarrierTimeoutMs: number;
   private readonly staleUnknownQueryMs: number;
   private seq: number;
   private ref: HostRef | null;
@@ -150,6 +153,10 @@ export class SessionHostServer {
   private commandInFlight = false;
   private retired = false;
   private closing = false;
+  private retirementRetryAt = 0;
+  private pendingRetirement?: {
+    retireId: string; finalSeq: number; subscriptionId: string | null; reason: string; timer?: NodeJS.Timeout;
+  };
   private timer: NodeJS.Timeout | undefined;
   private serial: Promise<void> = Promise.resolve();
   private readonly context: RunnerContext;
@@ -163,6 +170,7 @@ export class SessionHostServer {
     this.snapshotPageBytes = Math.min(MAX_SNAPSHOT_PAGE_BYTES, counter(options.snapshotPageBytes ?? MAX_SNAPSHOT_PAGE_BYTES, 'snapshotPageBytes', 1));
     this.heartbeatMs = counter(options.heartbeatMs ?? 5000, 'heartbeatMs', 1);
     this.idleTimeoutMs = counter(options.idleTimeoutMs ?? 30 * 60 * 1000, 'idleTimeoutMs', 1);
+    this.retirementBarrierTimeoutMs = counter(options.retirementBarrierTimeoutMs ?? 15_000, 'retirementBarrierTimeoutMs', 1);
     this.staleUnknownQueryMs = counter(options.staleUnknownQueryMs ?? 300_000, 'staleUnknownQueryMs');
     const journal = options.journal;
     const previousState = journal.getState('snapshot');
@@ -180,6 +188,7 @@ export class SessionHostServer {
     this.context = {
       getState: () => parseRunnerState(parseJson(json(this.state))),
       getSeq: () => this.seq,
+      wasCleanRetirement: () => journal.wasPreviousInstanceCleanlyRetired(),
       emit: (observation, settings) => this.publish(observation, settings),
       setState: state => this.setState(state),
       bindNativeSession: nativeId => this.bindNativeSession(nativeId),
@@ -235,9 +244,7 @@ export class SessionHostServer {
           this.options.journal.escalateExpiredLateOperations(nowMs);
           this.options.runner.onIdleCheck?.(nowMs, this.options.journal.getAckedSeq());
           const now = performance.now();
-          if (this.canRetire() && (this.isRetired() || now - this.lastWork >= this.idleTimeoutMs)) {
-            this.startClose();
-          }
+          this.retireIfReady(now - this.lastWork >= this.idleTimeoutMs);
         } finally {
           pending = false;
         }
@@ -265,6 +272,7 @@ export class SessionHostServer {
     if (state) this.state = state;
     this.seq = seq;
     this.lastWork = performance.now();
+    this.abortPendingRetirement();
     const record = { seq, ref: this.ref, observation: immutable };
     const bytes = Buffer.byteLength(json(record));
     const entry = { ...record, bytes };
@@ -301,6 +309,8 @@ export class SessionHostServer {
     this.options.journal.setStates({ snapshot: immutable });
     this.state = immutable;
     this.lastWork = performance.now();
+    if (this.pendingRetirement && (this.retirementBlocker() !== null ||
+      this.pendingRetirement.subscriptionId !== this.retirementSubscriptionId())) this.abortPendingRetirement();
   }
 
   private normalizeState(state: RunnerState): RunnerState {
@@ -337,8 +347,76 @@ export class SessionHostServer {
     return this.retired || this.options.isReleaseRetired?.() === true;
   }
 
-  private retireIfReady(): void {
-    if (!this.closing && this.isRetired() && this.canRetire()) this.startClose();
+  private retireIfReady(idle = false): void {
+    if (this.closing || this.pendingRetirement) return;
+    const releaseRetired = this.isRetired();
+    if ((!idle && !releaseRetired) || !this.canRetire()) return;
+    if (!this.options.capabilities?.clean_retirement) {
+      this.startClose();
+      return;
+    }
+    if ((!this.lease?.capabilities.clean_retirement || performance.now() < this.retirementRetryAt) &&
+      !this.retirementBarrierAcked(this.seq)) return;
+    if (this.beginCleanRetirement(releaseRetired ? 'release retired' : 'idle timeout').outcome === 'closed') this.startClose();
+  }
+
+  private retirementSubscriptionId(): string | null {
+    const candidate = this.lease?.capabilities.subscription_epoch
+      ? (this.state.data as { subscriptionId?: unknown } | null)?.subscriptionId : undefined;
+    return typeof candidate === 'string' && candidate.trim() ? candidate : null;
+  }
+
+  private retirementBarrierAcked(finalSeq: number): boolean {
+    return this.options.journal.getAckedSeq() >= finalSeq && !this.options.journal.hasUnackedEvents(this.options.instanceId);
+  }
+
+  private beginCleanRetirement(reason: string, retireId: string = randomUUID()) {
+    const existing = this.pendingRetirement;
+    if (existing) {
+      const { retireId, finalSeq, subscriptionId } = existing;
+      return { outcome: 'draining' as const, retireId, finalSeq, subscriptionId };
+    }
+    const { journal, instanceId } = this.options;
+    const finalSeq = this.seq;
+    const subscriptionId = this.retirementSubscriptionId();
+    journal.beginRetirement({ retireId, instanceId, finalSeq, subscriptionId, reason });
+    this.pendingRetirement = { retireId, finalSeq, subscriptionId, reason };
+    if (this.retirementBarrierAcked(finalSeq)) {
+      this.commitPendingRetirement();
+      return { outcome: 'closed' as const, retireId, finalSeq, subscriptionId };
+    }
+    if (!journal.markRetirementBarrierReady(retireId, instanceId, finalSeq)) {
+      this.abortPendingRetirement();
+      throw new HostError('fenced', 'retirement barrier changed');
+    }
+    const pending = this.pendingRetirement;
+    pending.timer = setTimeout(() => this.enqueue(() => {
+      if (this.closing || this.pendingRetirement !== pending) return;
+      this.retirementRetryAt = performance.now() + this.retirementBarrierTimeoutMs;
+      this.abortPendingRetirement();
+    }), this.retirementBarrierTimeoutMs);
+    pending.timer.unref();
+    return { outcome: 'draining' as const, retireId, finalSeq, subscriptionId };
+  }
+
+  private commitPendingRetirement(): void {
+    const pending = this.pendingRetirement!;
+    if (!this.options.journal.markRetirementCold(pending.retireId, this.options.instanceId, pending.finalSeq)) {
+      this.abortPendingRetirement();
+      throw new HostError('fenced', 'retirement barrier changed');
+    }
+    clearTimeout(pending.timer);
+    delete this.pendingRetirement;
+  }
+
+  private abortPendingRetirement(): void {
+    const pending = this.pendingRetirement;
+    if (!pending) return;
+    this.options.journal.abortRetirement(pending.retireId, this.options.instanceId);
+    clearTimeout(pending.timer);
+    delete this.pendingRetirement;
+    this.lastWork = performance.now();
+    if (!this.closing) this.options.onState?.(this.lease ? 'attached' : 'detached');
   }
 
   private enqueue(action: () => void | Promise<void>): void {
@@ -506,6 +584,7 @@ export class SessionHostServer {
   private attach(peer: Peer, id: RpcId, request: ReturnType<SessionHostServer['validateAttach']>): void {
     const { challenge, expectedRef, lastSeq, lastInstanceId, enabledCapabilities } = request;
     this.assertAttachIdentity(challenge, expectedRef);
+    this.abortPendingRetirement();
     const { bridgeEpoch, clientId } = challenge;
     const barrierSeq = this.seq;
     const firstSeq = this.ring[0]?.seq ?? barrierSeq + 1;
@@ -574,8 +653,17 @@ export class SessionHostServer {
         const ackedSeq = this.options.journal.ackUpTo(this.options.instanceId, seq);
         if (lease.snapshot && seq >= lease.snapshot.pages[0]!.barrierSeq) delete lease.snapshot;
         this.options.runner.onAcked?.(ackedSeq);
+        const pending = this.pendingRetirement;
+        let closed = false;
+        if (pending && ackedSeq >= pending.finalSeq) {
+          if (this.seq === pending.finalSeq && this.canRetire() && this.retirementBarrierAcked(pending.finalSeq)) {
+            this.commitPendingRetirement();
+            closed = true;
+          } else this.abortPendingRetirement();
+        }
         this.reply(peer, id, { ackedSeq });
-        this.retireIfReady();
+        if (closed) this.startClose();
+        else if (!pending) this.retireIfReady();
         break;
       }
       case 'snapshot':
@@ -589,6 +677,18 @@ export class SessionHostServer {
       case 'shutdown': {
         const atSeq = this.validateShutdown(p);
         const reason = this.retirementBlocker() ?? (atSeq === this.seq ? null : 'cursor changed');
+        if (reason === null && lease.capabilities.clean_retirement) {
+          const retireId = p.retireId === undefined ? undefined : string(p.retireId, 'retireId');
+          const pending = this.pendingRetirement;
+          if (pending && retireId !== undefined && retireId !== pending.retireId) {
+            this.reply(peer, id, { outcome: 'busy', reason: 'retirement already pending' });
+            break;
+          }
+          const result = this.beginCleanRetirement(string(p.reason, 'reason'), retireId);
+          this.reply(peer, id, result);
+          if (result.outcome === 'closed') this.startClose();
+          break;
+        }
         this.reply(peer, id, reason === null ? { outcome: 'closed' } : { outcome: 'busy', reason });
         if (reason === null) this.startClose();
         break;
@@ -627,6 +727,7 @@ export class SessionHostServer {
   }
 
   private async command(p: Fields, lease: Lease): Promise<StoredOperation> {
+    if (this.pendingRetirement) throw new HostError('temporarily_unavailable', 'host is draining');
     this.validateCommandScope(p);
     const operationId = string(p.operationId, 'operationId');
     const kind = string(p.kind, 'kind');
@@ -777,7 +878,8 @@ export class SessionHostServer {
     if (this.lease !== lease) return;
     this.lease = undefined;
     if (revoke) this.revoke(lease.peer);
-    if (!this.closing) this.options.onState?.('detached');
+    if (this.pendingRetirement) this.abortPendingRetirement();
+    else if (!this.closing) this.options.onState?.('detached');
   }
 
   private revoke(peer: Peer): void {
@@ -815,6 +917,7 @@ export class SessionHostServer {
   private startClose(): void {
     if (this.closing) return;
     this.closing = true;
+    this.abortPendingRetirement();
     clearInterval(this.timer);
     this.lease = undefined;
     void this.finishClose().then(this.resolveClosed, this.rejectClosed);
