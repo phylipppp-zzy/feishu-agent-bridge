@@ -9,6 +9,12 @@ export interface AttachOptions { allowQuarantineRecovery?: boolean; stillAuthori
 export type InputScopeValidator = (scope:ChannelInputScope, sessionId:string) => boolean;
 export type StopResult = Operation | {status:'completed'; cancelled:number} |
   {status:'rejected'; reason:StopRejection};
+export interface QueuedInterruptTarget {
+  turnId: string;
+  inputId: string;
+  controlGeneration: number;
+  connectionGeneration: number;
+}
 export type { ResponseEvidence } from './contracts.js';
 import type { ContextUsageInfo } from './context-usage.js';
 export type { ContextUsageInfo } from './context-usage.js';
@@ -46,6 +52,8 @@ export interface UnifiedService {
   getResponseOperation?(interactionId: string): Promise<Operation | null>;
   resolveInteraction(request: ResolveInteraction): Promise<Operation>;
   interruptTurn(request: WriteRequest<{ turnId: string }>): Promise<Operation>;
+  captureQueuedInterrupt?(sessionId: string, inputId: string, scope: ChannelInputScope): Promise<QueuedInterruptTarget | null>;
+  interruptQueuedTurn(request: WriteRequest<QueuedInterruptTarget>): Promise<Operation>;
   stopOrCancelQueued(context: WriteContext, assertCurrent?: () => Promise<void>): Promise<StopResult>;
   inspectTurnResidual?(sessionId:string,turnId:string):Promise<TurnResidual>;
   cancelQueuedInput(request: WriteRequest<{ inputId: string }>): Promise<Operation>;

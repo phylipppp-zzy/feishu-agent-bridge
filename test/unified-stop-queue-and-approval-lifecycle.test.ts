@@ -193,7 +193,7 @@ async function fixture(t: TestContext, timeouts: {promptMaxTimeoutMs?:number; pr
     return cards.at(-1)!;
   };
   const counts = () => transport.request('test/counts', {});
-  return { root, corePath, core, store, transport, adapter, channel, runtime, port, cards, sessionId, session, snapshot, start, act, send, click, approval, refresh, counts };
+  return { root, corePath, channelDb, core, store, transport, adapter, channel, runtime, port, cards, sessionId, session, snapshot, start, act, send, click, approval, refresh, counts };
 }
 
 test('/stop cancels queued inputs before ACP cancellation and settles the stop outbox', async t => {
@@ -218,6 +218,291 @@ test('/stop cancels queued inputs before ACP cancellation and settles the stop o
   assert.deepEqual(await f.counts(), { prompts: 1, cancels: 1, responses: [] });
   await f.start();
   assert.deepEqual(await f.counts(), { prompts: 2, cancels: 1, responses: [] });
+});
+
+const interruptQueueLabel = '中断本轮，随后发送队列';
+
+function interruptQueueAction(card: ChannelCard) {
+  const button = card.actions.find(action => action.label === interruptQueueLabel);
+  assert.ok(button, `Missing button ${interruptQueueLabel}`);
+  const action = parseFeishuAction(button.value);
+  assert.ok(action.action === 'interrupt_queue');
+  return action;
+}
+
+test('queued interrupt preserves the original inputs across an AGY ACK and delayed terminal', async t => {
+  const f = await fixture(t);
+  const original = await f.start();
+  await f.transport.request('test/hold-cancel', {});
+  const head = await f.send('First queued') as Operation;
+  const card = f.cards.at(-1)!;
+  const action = interruptQueueAction(card);
+  const tail = await f.send('Second queued') as Operation;
+  assert.ok(!f.cards.at(-1)!.actions.some(item => item.label === interruptQueueLabel));
+  const [stop, replay] = await Promise.all([f.act(action),f.act(action)]) as Operation[];
+  assert.equal(stop!.action,'interruptTurn');
+  assert.equal(replay!.operationId,stop!.operationId);
+  assert.deepEqual(f.store.pendingOutbox(f.sessionId,'interruptTurn'),[stop!.operationId]);
+  assert.equal((await f.core.dispatch(stop!.operationId)).status,'accepted');
+  await f.core.dispatchPending();
+  assert.deepEqual(f.store.queuedInputs(f.sessionId),[{inputId:head.operationId},{inputId:tail.operationId}]);
+  assert.deepEqual(await f.counts(),{prompts:1,cancels:1,responses:[]});
+
+  await f.transport.request('test/finish',{stopReason:'cancelled'});
+  await until(() => f.store.getOperation(stop!.operationId).status === 'completed' ? true : undefined,'interrupt terminal');
+  await f.core.dispatchPending();
+  const next = await until(() => f.store.operationTurn(head.operationId) ?? undefined,'queued turn');
+  assert.notEqual(next.turnId,original.turnId);
+  await f.core.observe({type:'turn',ref:f.session().native,connectionGeneration:f.store.connectionGeneration(f.sessionId),
+    turn:{...original,status:'interrupted',endedAt:new Date().toISOString()}});
+  await f.core.dispatchPending();
+  assert.equal(f.store.getOutbox(tail.operationId).state,'pending');
+  assert.deepEqual(await f.counts(),{prompts:2,cancels:1,responses:[]});
+  assert.equal((await f.act(action) as Operation).operationId,stop!.operationId);
+  await f.transport.request('test/finish',{stopReason:'end_turn'});
+  await until(() => f.store.getOperation(head.operationId).status === 'completed' ? true : undefined,'first queued completion');
+  await f.core.dispatchPending();
+  await f.core.dispatchPending();
+  assert.ok(f.store.operationTurn(tail.operationId));
+  assert.deepEqual(await f.counts(),{prompts:3,cancels:1,responses:[]});
+});
+
+test('compact and staged attachment confirmations can target the current queue head', async t => {
+  const f = await fixture(t);
+  const turn = await f.start();
+  const compact = await f.act({action:'compact'}) as Operation;
+  const compactCard = f.cards.at(-1)!;
+  const compactAction = interruptQueueAction(compactCard);
+  assert.equal(compactAction.inputId,compact.operationId);
+  assert.equal(compactAction.turnId,turn.turnId);
+  assert.throws(() => parseFeishuAction({...compactAction,connectionGeneration:-1}),/invalid/);
+  await f.click(compactCard,'撤回排队');
+
+  const staged = await f.act({action:'attachment',name:'queued.txt',mediaType:'text/plain',
+    content:Buffer.from('attachment'),mode:'new'}) as Operation;
+  const queued = await f.act({action:'finish',operationId:staged.operationId}) as Operation;
+  const attachmentAction = interruptQueueAction(f.cards.at(-1)!);
+  assert.equal(attachmentAction.inputId,queued.operationId);
+  assert.equal(attachmentAction.turnId,turn.turnId);
+  const op = await f.act(attachmentAction) as Operation;
+  assert.equal(op.action,'interruptTurn');
+  assert.deepEqual(f.store.queuedInputs(f.sessionId),[{inputId:queued.operationId}]);
+});
+
+test('only a unique interruptible active turn with a scoped queue head offers the button', async t => {
+  const f = await fixture(t);
+  const idle = await f.send('/queue idle input') as Operation;
+  assert.ok(!f.cards.at(-1)!.actions.some(item => item.label === interruptQueueLabel));
+  await f.click(f.cards.at(-1)!,'撤回排队');
+  assert.equal(f.store.getOutbox(idle.operationId).state,'cancelled');
+
+  const turn = await f.start();
+  const secondTurn = {...turn,turnId:'second-active'};
+  f.store.reconcileTurn(secondTurn);
+  await f.send('Queued with two active turns');
+  assert.ok(!f.cards.at(-1)!.actions.some(item => item.label === interruptQueueLabel));
+  await f.click(f.cards.at(-1)!,'撤回排队');
+  f.store.reconcileTurn({...secondTurn,status:'completed',endedAt:new Date().toISOString()});
+
+  const current = f.session();
+  f.store.updateSession({...current,revision:current.revision+1,
+    capabilities:{...current.capabilities,interrupt:{status:'unsupported',reason:'test capability'}}},current.revision,current.control.generation);
+  await f.send('Queued without interrupt capability');
+  assert.ok(!f.cards.at(-1)!.actions.some(item => item.label === interruptQueueLabel));
+});
+
+test('non-head, withdrawn and different-owner queue callbacks cannot register a native interrupt', async t => {
+  const f = await fixture(t);
+  await f.start();
+  await f.send('Head');
+  const card = f.cards.at(-1)!;
+  const action = interruptQueueAction(card);
+  const tail = await f.send('Tail') as Operation;
+  assert.deepEqual(await f.act({...action,inputId:tail.operationId}),{status:'rejected',reason:'busy'});
+  const other = {source:'feishu',subject:'another-owner'};
+  assert.deepEqual(await f.channel.handle({eventId:'other-owner',destination:'chat',identity:other},action),
+    {status:'rejected',reason:'control_conflict'});
+  await f.click(card,'撤回排队');
+  assert.deepEqual(await f.act(action),{status:'rejected',reason:'busy'});
+  assert.deepEqual(f.store.queuedInputs(f.sessionId),[{inputId:tail.operationId}]);
+  assert.deepEqual(f.store.pendingOutbox(f.sessionId,'interruptTurn'),[]);
+  assert.deepEqual(await f.counts(),{prompts:1,cancels:0,responses:[]});
+});
+
+test('withdrawal after an interrupt claim is fenced at the provider write', async t => {
+  const f = await fixture(t);
+  await f.start();
+  const queued = await f.send('Withdraw during dispatch') as Operation;
+  const card = f.cards.at(-1)!;
+  const stop = await f.act(interruptQueueAction(card)) as Operation;
+  const entered = gate(), resume = gate();
+  const interrupt = f.adapter.interrupt.bind(f.adapter);
+  f.adapter.interrupt = async (...args) => {
+    entered.release();
+    await resume.wait;
+    return interrupt(...args);
+  };
+  const dispatch = f.core.dispatch(stop.operationId);
+  try {
+    await Promise.race([entered.wait,dispatch.then(() => assert.fail('interrupt did not reach the transport boundary'))]);
+    await f.click(card,'撤回排队');
+  } finally { resume.release(); }
+  assert.equal((await dispatch).status,'failed');
+  assert.equal(f.store.getOutbox(queued.operationId).state,'cancelled');
+  assert.deepEqual(await f.counts(),{prompts:1,cancels:0,responses:[]});
+});
+
+for (const registered of [false,true]) {
+  test(`a natural terminal fences a ${registered ? 'registered interrupt' : 'stale queue card'} after the queue starts`, async t => {
+    const f = await fixture(t);
+    const old = await f.start();
+    const head = await f.send('Next turn') as Operation;
+    const action = interruptQueueAction(f.cards.at(-1)!);
+    const stop = registered ? await f.act(action) as Operation : null;
+    await f.transport.request('test/finish',{stopReason:'end_turn'});
+    await until(() => f.session().status === 'idle' ? true : undefined,'natural terminal');
+    assert.equal((await f.core.dispatch(head.operationId)).status,'accepted');
+    if (stop) {
+      assert.equal((await f.core.dispatch(stop.operationId)).status,'failed');
+      assert.equal((await f.act(action) as Operation).operationId,stop.operationId);
+    } else {
+      assert.deepEqual(await f.act(action),{status:'rejected',reason:'busy'});
+    }
+    const next = f.store.operationTurn(head.operationId)!;
+    assert.notEqual(next.turnId,old.turnId);
+    assert.equal((await f.core.getTurn(f.sessionId,next.turnId))?.status,'running');
+    assert.deepEqual(await f.counts(),{prompts:2,cancels:0,responses:[]});
+  });
+}
+
+for (const change of ['binding owner','binding epoch','control generation','connection generation'] as const) {
+  test(`queued interrupt is fenced by a changed ${change}`, async t => {
+    const f = await fixture(t);
+    await f.start();
+    await f.send('Queued with old authorization');
+    const action = interruptQueueAction(f.cards.at(-1)!);
+    const stop = await f.act(action) as Operation;
+    if (change === 'binding owner') {
+      const db = new DatabaseSync(f.channelDb);
+      try { db.prepare("UPDATE channel_bindings SET owner_subject='another-owner' WHERE destination='chat'").run(); }
+      finally { db.close(); }
+    } else if (change === 'binding epoch') {
+      await f.send('/unbind');
+      const bind = await f.act({action:'bind',sessionId:f.sessionId,mode:'interactive'}) as Operation;
+      await f.act({action:'finish',operationId:bind.operationId});
+      await assert.rejects(f.act(action),/binding changed/);
+    } else if (change === 'control generation') {
+      const current = f.session();
+      f.store.updateSession({...current,revision:current.revision+1,
+        control:{...current.control,owner:'new-owner',generation:current.control.generation+1}},
+      current.revision,current.control.generation);
+    } else {
+      const epoch = f.store.connectionGeneration(f.sessionId);
+      f.store.setConnectionGeneration(f.sessionId,epoch,epoch+1);
+    }
+    assert.equal((await f.core.dispatch(stop.operationId)).status,'failed');
+    assert.deepEqual(await f.counts(),{prompts:1,cancels:0,responses:[]});
+  });
+}
+
+for (const checkpoint of ['ACK','lost ACK','queue claim'] as const) {
+  test(`bridge recovery after queued interrupt ${checkpoint} never resends a claimed native write`, async t => {
+    const f = await fixture(t);
+    await f.start();
+    await f.transport.request('test/hold-cancel',{});
+    const head = await f.send('Queued across restart') as Operation;
+    const action = interruptQueueAction(f.cards.at(-1)!);
+    const stop = await f.act(action) as Operation;
+    if (checkpoint === 'lost ACK') {
+      const interrupt = f.adapter.interrupt.bind(f.adapter);
+      t.mock.method(f.adapter,'interrupt',async (...args: Parameters<typeof interrupt>) => {
+        await interrupt(...args);
+        throw new Error('lost interrupt ACK');
+      });
+    }
+    assert.equal((await f.core.dispatch(stop.operationId)).status,checkpoint === 'lost ACK' ? 'unknown' : 'accepted');
+    if (checkpoint === 'queue claim') {
+      await f.transport.request('test/finish',{stopReason:'cancelled'});
+      await until(() => f.store.getOperation(stop.operationId).status === 'completed' ? true : undefined,'first turn end');
+      assert.equal(f.store.claimQueuedTextBatch(head.operationId).claimed,true);
+    }
+
+    f.core.close();
+    const reopened = new UnifiedStore(f.corePath);
+    // The ACP process and its subscription survived. Only the bridge is replaced.
+    Object.defineProperty(f.adapter,'seedConnectionGeneration',{value:undefined});
+    const restarted = new UnifiedCore(reopened,[f.adapter],() => true);
+    const channel = new FeishuChannel(restarted,f.port,async () => true,f.channelDb);
+    try {
+      const replay = await channel.handle({eventId:'after-restart',destination:'chat',identity:{source:'feishu',subject:'owner'}},action) as Operation;
+      assert.equal(replay.operationId,stop.operationId);
+      assert.equal(replay.status,checkpoint === 'queue claim' ? 'completed' : checkpoint === 'ACK' ? 'accepted' : 'unknown');
+      await restarted.dispatchPending();
+      assert.deepEqual(await f.counts(),{prompts:1,cancels:1,responses:[]});
+      if (checkpoint === 'queue claim') {
+        assert.equal(reopened.getOutbox(head.operationId).state,'unknown');
+      } else {
+        assert.equal(reopened.getOutbox(head.operationId).state,'pending');
+        await f.transport.request('test/finish',{stopReason:'cancelled'});
+        await until(() => reopened.getOperation(stop.operationId).status === 'completed' ? true : undefined,'terminal after restart');
+        await restarted.dispatchPending();
+        await restarted.dispatchPending();
+        assert.ok(reopened.operationTurn(head.operationId));
+        assert.deepEqual(await f.counts(),{prompts:2,cancels:1,responses:[]});
+      }
+    } finally {
+      channel.close();
+      restarted.close();
+      reopened.close();
+    }
+  });
+}
+
+test('bridge restart with a fresh native connection keeps the old interrupt unknown and fails the queued write', async t => {
+  const f = await fixture(t);
+  await f.start();
+  await f.transport.request('test/hold-cancel',{});
+  const head = await f.send('Queued under the old control generation') as Operation;
+  const stop = await f.act(interruptQueueAction(f.cards.at(-1)!)) as Operation;
+  assert.equal((await f.core.dispatch(stop.operationId)).status,'accepted');
+
+  f.core.close();
+  const reopened = new UnifiedStore(f.corePath);
+  const freshTransport = new AgyAcpTransport({agyBin:join(f.root,'acp.mjs'),requestTimeoutMs:3000});
+  const freshCatalog = new AgyCatalog({dbPath:join(f.root,'missing.db'),brainDir:f.root,allowedProjectRoots:[f.root]});
+  const fresh = new AgyAdapter(freshTransport,freshCatalog,'test-host','agy-svc');
+  const restarted = new UnifiedCore(reopened,[fresh],() => true);
+  try {
+    await restarted.dispatchPending();
+    assert.equal((await restarted.reconcile(stop.operationId)).status,'unknown');
+    assert.equal(reopened.getOperation(head.operationId).status,'failed');
+    assert.equal(reopened.getOutbox(head.operationId).state,'cancelled');
+    assert.deepEqual(await f.counts(),{prompts:1,cancels:1,responses:[]});
+  } finally {
+    restarted.close();
+    reopened.close();
+    await fresh.close();
+  }
+});
+
+test('an uncertain stream failure leaves a queued interrupt unknown and the original queue pending', async t => {
+  const f = await fixture(t);
+  const turn = await f.start();
+  await f.transport.request('test/hold-cancel',{});
+  const head = await f.send('Wait for a confirmed terminal') as Operation;
+  const stop = await f.act(interruptQueueAction(f.cards.at(-1)!)) as Operation;
+  assert.equal((await f.core.dispatch(stop.operationId)).status,'accepted');
+
+  const ref = f.session().native, now = new Date().toISOString();
+  const connectionGeneration = f.store.connectionGeneration(f.sessionId);
+  await f.core.observe({type:'event',ref,connectionGeneration,event:{schemaVersion:1,eventId:'test-stream-failure',
+    sessionId:f.sessionId,objectId:turn.turnId,objectRevision:0,sequence:1,type:'adapter.stream_failed',
+    occurredAt:now,receivedAt:now,operationId:null,cursor:'test-stream-failure',data:{definiteFailure:false}}});
+  await f.core.observe({type:'turn',ref,connectionGeneration,turn:{...turn,status:'failed',endedAt:now}});
+  await f.core.dispatchPending();
+  assert.equal(f.store.getOperation(stop.operationId).status,'unknown');
+  assert.equal(f.store.getOutbox(head.operationId).state,'pending');
+  assert.deepEqual(await f.counts(),{prompts:1,cancels:1,responses:[]});
 });
 
 test('panel stop follows a finished target to the sole current turn in the same control generation', async t => {

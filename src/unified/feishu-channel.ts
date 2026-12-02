@@ -2,7 +2,7 @@ import { evaluateMessageDelivery, eventSequence, messageEventSequences, parseCur
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { relative, isAbsolute, sep } from 'node:path';
-import type { UnifiedService } from './adapter.js';
+import type { QueuedInterruptTarget, UnifiedService } from './adapter.js';
 import type { Answer, Artifact, ChannelInputScope, Identity, Interaction, Operation, Provider, WriteContext, Session, SessionSnapshot, Message, Turn, Event } from './contracts.js';
 import { payloadDigest, shouldAutoQueueInput } from './contracts.js';
 import { contractError } from './errors.js';
@@ -29,7 +29,7 @@ import type { AgySessionHolder } from './agy/process-guard.js';
 import type { ReadonlyLiveTurnView } from './agy/readonly-live-turn.js';
 import { formatCompactModelBadge, isSubagentActiveStatus, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
 import { buildArtifactTreeCard, buildProjectFilesCard } from './artifact-tree-card.js';
-import { inputConfirmationCard, needsOperationNotice, operationFromReceipt, patchOperationCard, pendingSessionAuthorization, publishOperationFeedback, suppressInputFailure, SUPPRESSED_COMPLETED_ACTIONS } from './feishu-operation-notices.js';
+import { addQueuedInputActions, inputConfirmationCard, needsOperationNotice, operationFromReceipt, patchOperationCard, pendingSessionAuthorization, publishOperationFeedback, suppressInputFailure, SUPPRESSED_COMPLETED_ACTIONS } from './feishu-operation-notices.js';
 import { BindingExpired, ReadAuthorizationRevoked, TOPIC_TITLE_SCHEMA, setCustomTopicTitle, syncTopicRootTitle } from './topic-title-sync.js';
 import { targetBindingScope, type BindingRow as TaskBindingRow, type TargetRow as TaskTargetRow } from './task-topic/types.js';
 import {
@@ -122,6 +122,7 @@ export type ChannelAction = (
  | { action: 'answer_form'; interactionId:string; revision:number; connectionGeneration:number; fields:Record<string,unknown>; decline?: boolean }
  | { action: 'answer'; interactionId: string; revision: number; connectionGeneration: number; answer: Answer; toolInputDigest: string | null }
  | { action: 'stop'; turnId: string; revision: number; controlGeneration: number; fallbackCurrent?: boolean; lockTurn?: boolean }
+ | ({ action: 'interrupt_queue'; sessionId: string; channelScope: ChannelInputScope } & QueuedInterruptTarget)
  | { action: 'legacy_stop' }
  | { action: 'control'; owner: string; strategy: 'wait' | 'interrupt'; revision: number; controlGeneration: number; release?: boolean }
  | { action: 'artifacts'; sessionId?: string; cursor?: string; newCard?: boolean; messageId?: string }
@@ -833,7 +834,7 @@ export class FeishuChannel {
       this.channelOptions.autoTakeControlOnInput &&
       (a.action === 'input' || a.action === 'swarm'),
     );
-    if (bound && this.accessMode(e.destination) === 'read_only' && !autoUpgradeInput && (['input','answer','answer_form','attachment','stop','legacy_stop','control','settings','cancel','archive'].includes(a.action) || (a.action === 'reconcile' && !pendingSessionAuthorization(this.db,this.port,this.authorize,e,a.operationId)) || (a.action === 'legacy_model' && !!a.model))) {
+    if (bound && this.accessMode(e.destination) === 'read_only' && !autoUpgradeInput && (['input','answer','answer_form','attachment','stop','interrupt_queue','legacy_stop','control','settings','cancel','archive'].includes(a.action) || (a.action === 'reconcile' && !pendingSessionAuthorization(this.db,this.port,this.authorize,e,a.operationId)) || (a.action === 'legacy_model' && !!a.model))) {
       const result={status:'rejected',reason:'read_only_binding'};
       this.db.exec('BEGIN IMMEDIATE');
       try { this.db.prepare("UPDATE channel_inbox SET state='rejected' WHERE event_id=? AND state='received'").run(eventId); this.db.prepare("UPDATE channel_receipts SET state='rejected',result=? WHERE event_id=?").run(JSON.stringify(result),eventId); this.db.exec('COMMIT'); } catch(error) { this.db.exec('ROLLBACK'); throw error; }
@@ -1032,6 +1033,24 @@ export class FeishuChannel {
     let session = await this.service.getSession(bound);
     const current = () => this.context(e, bound, session.revision, session.control.generation);
     const channelScope = {destination:e.destination,bindingScope:executionScope,ownerSource:e.identity.source,ownerSubject:e.identity.subject};
+    if (a.action === 'interrupt_queue') {
+      const { turnId, inputId, controlGeneration, connectionGeneration } = a;
+      if (a.sessionId !== bound || payloadDigest(a.channelScope) !== payloadDigest(channelScope)) {
+        throw new StoreError(contractError('control_conflict','queue card binding or owner changed'));
+      }
+      await guard();
+      const op = await this.service.interruptQueuedTurn({
+        context:{...this.context(e,bound,0,controlGeneration),channelScope},
+        payload:{turnId,inputId,controlGeneration,connectionGeneration},
+      });
+      const card = operationCard(op);
+      if (op.status === 'received' || op.status === 'accepted') {
+        card.text += '\n本轮结束且会话可接收输入后，队列将按顺序发送。';
+        card.actions.push({label:'查看中断状态',value:{action:'reconcile',operationId:op.operationId}});
+      }
+      await reply(card);
+      return op;
+    }
     const reconcileStaleRunning = async () => {
       if (session.status !== 'running' || !this.channelOptions.reconcileStaleRunningBeforeInput) return;
       await guard();
@@ -1112,14 +1131,7 @@ export class FeishuChannel {
         );
       }
       if (op.status === 'queued' || (compactMode === 'queue' && op.status === 'received')) {
-        const card = inputConfirmationCard('queue', '/compact');
-        if (op.operationId) {
-          card.actions.unshift({
-            label: '撤回排队',
-            value: { action: 'cancel', inputId: op.operationId, revision: session.revision, controlGeneration: session.control.generation },
-          });
-        }
-        await reply(card);
+        await reply(await addQueuedInputActions(this.service,inputConfirmationCard('queue','/compact'),op,session,channelScope));
       } else if (needsOperationNotice(op) && !await suppressInputFailure(this.service, op)) {
         await reply(operationCard(op));
       }
@@ -1244,9 +1256,10 @@ export class FeishuChannel {
       const mode = shouldAutoQueueInput(session) ? 'queue' : 'new';
       const swarmOp = await this.service.submitInput({context:current(),mode,blocks:[{type:'text',text:a.rawText}],
         channelScope});
-      if (swarmOp.status !== 'queued' && swarmOp.status !== 'failed' && swarmOp.status !== 'unknown') return swarmOp;
-      const card = operationCard(swarmOp); if (swarmOp.status === 'queued') card.actions.push({label:'查看排队',value:{action:'panel'}});
-      await reply(card); return swarmOp;
+      if (swarmOp.status === 'queued' || (mode === 'queue' && swarmOp.status === 'received')) {
+        await reply(await addQueuedInputActions(this.service,inputConfirmationCard('queue',a.rawText),swarmOp,session,channelScope));
+      } else if (swarmOp.status === 'failed' || swarmOp.status === 'unknown') await reply(operationCard(swarmOp));
+      return swarmOp;
     }
     let stopTurnId: string | undefined;
     if (a.action === 'stop' && this.service.getTurn) {
@@ -1366,14 +1379,7 @@ export class FeishuChannel {
       };
       await updateReply(buildSessionPanel(currentSession,this.noticePanel(e.destination,bound,executionScope,currentSession),await this.service.getWorkState(bound),options));
     } else if ((a.action === 'input' || (a.action === 'attachment' && a.mediaType === 'application/pdf' && a.localPath)) && (op.status === 'queued' || (effectiveInputMode === 'queue' && op.status === 'received'))) {
-      const card = inputConfirmationCard('queue', queuedPreviewText ?? '');
-      if (op.operationId) {
-        card.actions.unshift({
-          label: '撤回排队',
-          value: { action: 'cancel', inputId: op.operationId, revision: session.revision, controlGeneration: session.control.generation },
-        });
-      }
-      await reply(card);
+      await reply(await addQueuedInputActions(this.service,inputConfirmationCard('queue',queuedPreviewText ?? ''),op,session,channelScope));
     } else if (needsOperationNotice(op) && !await suppressInputFailure(this.service,op)) await reply(operationCard(op));
     return lockedReleaseGeneration === undefined ? op : {...op,lockedReleaseGeneration};
   }

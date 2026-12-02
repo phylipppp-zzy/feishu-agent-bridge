@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { answerDigest, questionDeclineAction, canTransitionOperation, messageEvidenceDigest, payloadDigest, SCHEMA_VERSION, validateResolution, validateWriteContext, type Event, type EventSubscription, type Artifact, type Turn, type Interaction, type HistoryRefreshPurpose, type Message, type MessageDeliveryMeta, type MessageEligibilityBasis, type MessageOrigin, type NativeResult, type Operation, type OperationStatus, type ResolveInteraction, type ResponseEvidence, type Session, type SessionSnapshot, type Snapshot, type WriteContext } from './contracts.js';
 import { contractError, errorDefaults, type ContractError, type ErrorCode } from './errors.js';
-import type { PendingInteractionCandidate, PlatformAcknowledgement, PlatformObservation, StopResult } from './adapter.js';
+import type { PendingInteractionCandidate, PlatformAcknowledgement, PlatformObservation, QueuedInterruptTarget, StopResult } from './adapter.js';
+import type { ChannelInputScope, SubmitInput } from './contracts.js';
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import type { HostedGenerationOffset, VerifiedHostedLiveEvidence } from './hosted-restore.js';
 import { reconcilePersistedAgyHistory } from './agy/transcript-reconciliation.js';
@@ -1266,9 +1267,12 @@ export class UnifiedStore {
   hasUnsettledInput(sessionId: string, exceptIds: string | readonly string[]): boolean {
     const ids = Array.isArray(exceptIds) ? exceptIds : [exceptIds];
     const placeholders = ids.map(() => '?').join(',');
-    return !!this.row(`SELECT 1 FROM outbox WHERE json_extract(context,'$.targetId')=? AND kind='submitInput' AND state IN ('in_flight','unknown') AND operation_id NOT IN (${placeholders})
+    const epoch = this.activeBusinessEpoch(sessionId);
+    return !!this.row(`SELECT 1 FROM outbox WHERE json_extract(context,'$.targetId')=?
+      AND (kind='submitInput' OR (kind='interruptTurn' AND json_type(payload,'$.inputId')='text' AND connection_generation=?))
+      AND state IN ('in_flight','unknown') AND operation_id NOT IN (${placeholders})
       AND NOT EXISTS (SELECT 1 FROM hosted_command_states h WHERE h.operation_id=outbox.operation_id
-        AND h.state='unknown_escalated' AND h.origin_epoch<>?) LIMIT 1`,sessionId,...ids,this.activeBusinessEpoch(sessionId));
+        AND h.state='unknown_escalated' AND h.origin_epoch<>?) LIMIT 1`,sessionId,epoch,...ids,epoch);
   }
   hasOpenInteraction(sessionId: string): boolean { return !!this.row("SELECT 1 FROM interactions WHERE session_id=? AND json_extract(value,'$.status') IN ('awaiting_answer','answer_pending_delivery') LIMIT 1",sessionId); }
   interactionHealthCounts(): {pending:number; unknown:number} {
@@ -1701,6 +1705,36 @@ export class UnifiedStore {
     }
     return this.receipt(executionContext, action, existing.digest, payload);
   }); }
+  queuedInterruptTarget(sessionId: string, inputId: string, scope: ChannelInputScope): QueuedInterruptTarget | null {
+    const session = this.session(sessionId);
+    const controlGeneration = session.control.generation;
+    const connectionGeneration = this.connectionGeneration(sessionId);
+    if (session.control.input !== 'available' || session.capabilities.interrupt.status !== 'available' ||
+        !this.isBusinessEpochCurrent(sessionId,connectionGeneration) || this.queuedInputs(sessionId)[0]?.inputId !== inputId) return null;
+    const input = this.getOutbox(inputId);
+    const { identity } = input.context;
+    if (input.state !== 'pending' || input.context.controlGeneration !== controlGeneration ||
+        input.connectionGeneration !== connectionGeneration || identity.source !== scope.ownerSource ||
+        identity.subject !== scope.ownerSubject || payloadDigest((input.payload as SubmitInput).channelScope ?? null) !== payloadDigest(scope)) return null;
+    const active = this.listTurns(sessionId).filter(turn => turn.status === 'running' || turn.status === 'queued');
+    if (active.length !== 1 || active[0]?.status !== 'running') return null;
+    return {turnId:active[0].turnId,inputId,controlGeneration,connectionGeneration};
+  }
+  isQueuedInterruptCurrent(context: WriteContext, target: QueuedInterruptTarget): boolean {
+    if (!context.channelScope || context.controlGeneration !== target.controlGeneration) return false;
+    const current = this.queuedInterruptTarget(context.targetId,target.inputId,context.channelScope);
+    return current !== null && current.turnId === target.turnId && current.controlGeneration === target.controlGeneration &&
+      current.connectionGeneration === target.connectionGeneration;
+  }
+  registerQueuedInterrupt(context: WriteContext, target: QueuedInterruptTarget, authorize: () => void): Operation {
+    return this.transaction(() => {
+      authorize();
+      const existing = this.existing(context,'interruptTurn',target);
+      if (existing.operation) return existing.operation;
+      if (!this.isQueuedInterruptCurrent(context,target)) return fail('busy','queued input or captured turn changed');
+      return this.receipt(context,'interruptTurn',existing.digest,target);
+    });
+  }
   recordWokenControl(context: WriteContext, payload: unknown, current: Session): Operation {
     return this.transaction(() => {
       const action = 'requestControl';

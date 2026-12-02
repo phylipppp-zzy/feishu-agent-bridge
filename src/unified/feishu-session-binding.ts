@@ -6,7 +6,7 @@ import { formatInlineCode, shortenHomePath } from './card-formatters.js';
 import { shouldAutoQueueInput, type Operation, type Session, type WriteContext } from './contracts.js';
 import { operationCard, providerDisplayLabel, sessionCard, type ChannelCard } from './feishu-cards.js';
 import type { Authorize, AuthorizeBindingAdmin, ChannelAction, FeishuPort, TrustedEnvelope } from './feishu-channel.js';
-import { needsOperationNotice, operationFromReceipt, pendingSessionAuthorization } from './feishu-operation-notices.js';
+import { addQueuedInputActions, needsOperationNotice, operationFromReceipt, pendingSessionAuthorization } from './feishu-operation-notices.js';
 import type { NewSessionDraft, NewSessionDrafts } from './new-session-drafts.js';
 import { deriveTitleFromInputBlocks, isGenericSessionTitle } from './session-title.js';
 import { BindingExpired, ReadAuthorizationRevoked, recordNewTopicRootTitle, topicRootCard, type TopicRootCardOptions } from './topic-title-sync.js';
@@ -553,17 +553,12 @@ export class FeishuSessionBinding {
     const result = await this.service.submitInput({context,mode:effectiveMode,blocks:[{type:'artifact',artifactId:op.result.artifactId,contentVersion:op.result.contentVersion}],
       channelScope});
     this.completePending(operationId);
-    if (needsOperationNotice(result) || result.status === 'queued') {
-      const card = operationCard(result);
-      if (result.status === 'queued') {
-        card.actions.push({label:'查看排队',value:{action:'panel'}});
-        card.actions.push({
-          label: '撤回排队',
-          value: { action: 'cancel', inputId: result.operationId, revision: session.revision, controlGeneration: session.control.generation },
-        });
-      }
+    if (result.status === 'queued' || (effectiveMode === 'queue' && result.status === 'received')) {
+      const receipt = operationCard({...result,status:'queued'});
+      const card = await addQueuedInputActions(this.service,receipt,result,session,channelScope);
+      card.actions.unshift({label:'查看排队',value:{action:'panel'}});
       await reply(card);
-    }
+    } else if (needsOperationNotice(result)) await reply(operationCard(result));
     return result;
   }
 

@@ -155,6 +155,7 @@ async function busyTurn(ctx) {
       const count = provider.interrupts.length;
       await ctx.send(codex, '/stop');
       await ctx.settle();
+      await ctx.finish(codex, undefined, { turnId: busy.turnId, status: 'interrupted' });
       const interrupted = await waitForCard(ctx, codex, interruptedCard);
       trace.check('后端收到一次中断并结算为灰色卡片', () => {
         assert.equal(provider.interrupts.length, count + 1);
@@ -198,6 +199,7 @@ async function busyTurn(ctx) {
       const { stopPanel, stop, buttonTurn, before } = stopped;
       await ctx.click(stopPanel, stop.label);
       await ctx.settle();
+      await ctx.finish(codex, undefined, { turnId: buttonTurn.turnId, status: 'interrupted' });
       const interrupted = await waitForCard(ctx, codex, interruptedCard);
       trace.check('按钮中断对应轮次，最终卡为灰色', () => {
         assert.equal(provider.interrupts.length, before + 1);
@@ -219,6 +221,59 @@ async function busyTurn(ctx) {
       });
     });
     await verifyStatusAfterFailure(ctx, codex);
+    for (const name of ['agy', 'claude', 'codex']) {
+      await trace.step(`4.5 ${name} 中断已确认，等待原轮次真实终态后发送队首`, async () => {
+        const topic = ctx.topics[name];
+        const native = ctx.providers[name];
+        const original = await ctx.start(topic, '保持当前轮次运行');
+        const inputCount = native.inputs.length;
+        const interruptCount = native.interrupts.length;
+        const followUp = '原队首只发送一次';
+        const { session } = await native.read(topic.ref);
+        if (name === 'codex') {
+          assert.equal(session.capabilities.steer.status, 'available');
+          native.emit({type:'session',ref:topic.ref,session:{...session,capabilities:{...session.capabilities,
+            steer:{status:'temporarily_unavailable',reason:'this session has no live steer'}}}});
+          await ctx.settle();
+        }
+        assert.equal((await runtime.core.capabilities(topic.sessionId)).steer.status,
+          name === 'codex' ? 'temporarily_unavailable' : 'unsupported');
+        await ctx.send(topic, '/steer 当前会话不可追加');
+        await ctx.settle();
+        assert.ok(ctx.writes(topic).some(({card}) => card.title === '追加输入未提交'));
+        await ctx.send(topic, followUp);
+        await ctx.settle();
+        const receipt = cardWith(ctx, topic, '已加入排队');
+        const { inputId } = action(receipt, 'cancel').value;
+        const label = '中断本轮，随后发送队列';
+        assert.ok(receipt.card.buttons.find(button => button.label === label)?.value.callback_ref);
+        await ctx.click(receipt, label);
+        await ctx.settle();
+        trace.check('ACK 到达后，旧轮仍运行，队首维持 pending，新增输入为零', () => {
+          assert.equal(native.interrupts.length, interruptCount + 1);
+          assert.equal(native.interrupts.at(-1).turnId, original.turnId);
+          assertTurn(ctx, topic, original.turnId, 'running');
+          assert.equal(runtime.store.getOutbox(inputId).state, 'pending');
+          assert.equal(native.inputs.length, inputCount);
+          const details = ctx.writes(topic).flatMap(({card}) => card.buttons).find(button => button.label === '查看中断状态');
+          assert.equal(runtime.store.getOperation(details.value.operationId).status, 'accepted');
+        });
+        await ctx.finish(topic, undefined, { turnId: original.turnId, status: 'interrupted' });
+        trace.check('终态到达后，仅原队首派发一次', () => {
+          assert.equal(native.inputs.length, inputCount + 1);
+          const next = native.inputs.at(-1);
+          assert.equal(next.mode, 'new');
+          assert.equal(next.text, followUp);
+          assert.equal(runtime.store.operationTurn(inputId)?.turnId, next.turnId);
+        });
+        await ctx.finish(topic, '已处理队首。');
+        if (name === 'codex') {
+          const current = (await native.read(topic.ref)).session;
+          native.emit({type:'session',ref:topic.ref,session:{...current,capabilities:session.capabilities}});
+          await ctx.settle();
+        }
+      });
+    }
   });
 }
 

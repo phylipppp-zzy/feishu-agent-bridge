@@ -1,7 +1,7 @@
 import type { HistoryReader } from './history-port.js';
 import { randomUUID } from 'node:crypto';
 import { hostedProjection, isHostedContinuity, offsetHostedSessionSnapshot, readHostedLocal, type HostedGenerationOffset } from './hosted-restore.js';
-import type { AttachOptions, InputScopeValidator, PlatformAcknowledgement, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort } from './adapter.js';
+import type { AttachOptions, InputScopeValidator, PlatformAcknowledgement, PlatformInputBlock, UnifiedService, DispatchGuard, ListQuery, PlatformObservation, PlatformPort, QueuedInterruptTarget, WriteRequest } from './adapter.js';
 import { payloadDigest, validateSubmitInput, validateWriteContext, type Interaction, type Message, type Operation, type Provider, type ResolveInteraction, type Session, type SessionSnapshot, type SubmitInput, type WriteContext } from './contracts.js';
 import { contractError, isProviderRejection, type ContractError } from './errors.js';
 import { recoveryReleaseConfirmed, recoveryReleaseUnknown, responseLeaseKey, StoreError, UnifiedStore, type HistoryRefreshOptions, type HostedSubscriptionEpoch, type HostedCommandRecord } from './store.js';
@@ -1185,6 +1185,24 @@ export class UnifiedCore implements UnifiedService {
     if (session.capabilities.interrupt.status !== 'available') return fail('unsupported');
     return this.store.registerOperation(request.context,'interruptTurn',request.payload);
   }
+  async captureQueuedInterrupt(sessionId: string, inputId: string, scope: NonNullable<WriteContext['channelScope']>) {
+    const session = this.store.getSession(sessionId);
+    if (this.closed || this.hostedWritesFenced(session,'interruptTurn') || this.store.isDetached(sessionId) ||
+        this.store.recoveryQuarantined(sessionId) || this.present(session).capabilities.interrupt.status !== 'available' ||
+        !this.authorize({source:scope.ownerSource,subject:scope.ownerSubject},session,'interruptTurn') ||
+        !this.channelScopeCurrent(scope,sessionId)) return null;
+    return this.store.queuedInterruptTarget(sessionId,inputId,scope);
+  }
+  async interruptQueuedTurn({context, payload}: WriteRequest<QueuedInterruptTarget>) {
+    const id = `queue-interrupt:${payloadDigest([context.targetId,payload.turnId,payload.inputId])}`;
+    // Turn, queue ownership and generations fence the action across session revisions.
+    const intent = {...context,operationId:id,idempotencyKey:id,expectedRevision:0};
+    return this.serial(intent.targetId,async () => this.store.registerQueuedInterrupt(intent,payload,() => {
+      const session = this.checkStopScope(intent);
+      if (this.store.isDetached(session.sessionId)) return fail('control_conflict');
+      if (this.present(session).capabilities.interrupt.status !== 'available') return fail('unsupported');
+    }));
+  }
   async stopOrCancelQueued(context: WriteContext, assertCurrent?: () => Promise<void>) {
     this.checkStopScope(context);
     const authorize = (action: 'interruptTurn' | 'cancelQueuedInput') => {
@@ -1318,9 +1336,12 @@ export class UnifiedCore implements UnifiedService {
       if (steer && !steerTargetCurrent(steer)) {
         return this.store.reconcileOperation(id, 'failed', contractError('interaction_expired', 'captured turn or epoch changed'));
       }
-      const interrupt = out.kind === 'interruptTurn' ? out.payload as { turnId: string } : null;
-      const interruptTargetCurrent = () => this.store.listTurns(session.sessionId).some(t => t.turnId === interrupt?.turnId && t.status === 'running');
-      if (interrupt && !interruptTargetCurrent()) return this.store.reconcileOperation(id,'failed',contractError('busy','turn is no longer running'));
+      const interrupt = out.kind === 'interruptTurn' ? out.payload as { turnId: string; inputId?: never } | QueuedInterruptTarget : null;
+      const interruptTargetCurrent = () => interrupt && (interrupt.inputId !== undefined
+        ? this.store.isQueuedInterruptCurrent(out.context,interrupt)
+        : this.store.listTurns(session.sessionId).some(t => t.turnId === interrupt.turnId && t.status === 'running'));
+      const interruptTargetChanged = interrupt?.inputId === undefined ? 'turn is no longer running' : 'queued input or captured turn changed';
+      if (interrupt && !interruptTargetCurrent()) return this.store.reconcileOperation(id,'failed',contractError('busy',interruptTargetChanged));
       const queuedBatch = out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue'
         ? this.store.claimQueuedTextBatch(id)
         : { claimed: this.store.claimOutbox(id), mergedIds: [] as string[], mergedText: undefined as string | undefined };
@@ -1344,7 +1365,7 @@ export class UnifiedCore implements UnifiedService {
           if ((out.kind === 'submitInput' && !this.inputScopeCurrent(out.payload as SubmitInput,session.sessionId)) ||
               !this.channelScopeCurrent(out.context.channelScope,session.sessionId)) return fail('control_conflict','binding changed');
           if (out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue' && (!['idle','failed','interrupted'].includes(current.status) || this.store.listTurns(session.sessionId).some(t=>t.status==='running'||t.status==='queued') || this.store.hasOpenInteraction(session.sessionId) || this.store.hasUnsettledInput(session.sessionId,batchIds))) return fail('busy','session no longer ready for queued input');
-          if (interrupt && !interruptTargetCurrent()) return fail('busy','turn is no longer running');
+          if (interrupt && !interruptTargetCurrent()) return fail('busy',interruptTargetChanged);
           guarded = true;
         },
       };
