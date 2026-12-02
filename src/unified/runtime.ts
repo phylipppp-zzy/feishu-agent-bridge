@@ -1559,7 +1559,7 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
         const session = pinned.get(nativeRefKey(ref));
         return namespace(ref, target.provider) && session && trusted(session) ? target.hostedInstanceId?.(ref) : undefined;
       };
-      if (['probe', 'attachHosted', 'commitAck', 'readHostedInputReceipt', 'readHostedReceipt'].includes(String(key))) {
+      if (['probe', 'attachHosted', 'commitAck', 'readHostedInputReceipt', 'readHostedReceipt', 'readHostedLateOperation'].includes(String(key))) {
         const call: unknown = Reflect.get(target, key);
         if (typeof call === 'function') return (ref: Session['native'], ...args: unknown[]) => {
           check(ref);
@@ -1630,8 +1630,8 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
       if(!namespace(ref,this.provider)) return null;
       return super.getContextUsage(ref);
     }
-    override async resume(ref:Session['native']) {
-      await this.read(ref); const ack=await super.resume(ref);
+    override async resume(ref:Session['native'], operationId?: string) {
+      await this.read(ref); const ack=await super.resume(ref, operationId);
       if(ack.nativeReference!==ref.nativeSessionId || (ack.createdSession && (payloadDigest(ack.createdSession.native)!==payloadDigest(ref) || !pin(ack.createdSession)))) throw contractError('outcome_unknown','provider resume metadata mismatch');
       return ack;
     }

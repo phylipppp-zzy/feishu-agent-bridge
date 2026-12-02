@@ -37,7 +37,7 @@ import type {
   TurnResidual,
 } from '../contracts.js';
 import { contractError } from '../errors.js';
-import { DEFAULT_LOAD_SESSION_TIMEOUT_MS, resolvePositiveMs } from './transport-common.js';
+import { DEFAULT_LOAD_SESSION_TIMEOUT_MS, resolvePositiveMs, type AgyRequestOptions } from './transport-common.js';
 import {
   ack,
   AGY_REASONING_EFFORTS,
@@ -96,6 +96,21 @@ import {
   type ExternalAgyHolderDetector,
 } from './process-guard.js';
 
+export interface LateLoadInfo {
+  operationId?: string | undefined;
+  cwd: string;
+  generation: number;
+}
+
+interface LateLoadAdoption {
+  authorize(ref: NativeSessionRef, info: LateLoadInfo): boolean | Promise<boolean>;
+  onAdopted?(ref: NativeSessionRef, receipt: PlatformAcknowledgement, info: LateLoadInfo): void | Promise<void>;
+  onCleanup?(ref: NativeSessionRef, reason: string, info: LateLoadInfo): void;
+}
+
+type AbandonedLoad = LateLoadInfo & { token: number; ref: NativeSessionRef; deadline: NodeJS.Timeout;
+  phase: 'waiting' | 'adopting' | 'closing'; expired?: boolean };
+
 export class AgyAdapter implements PlatformPort {
   readonly provider = 'agy' as const;
 
@@ -122,7 +137,9 @@ export class AgyAdapter implements PlatformPort {
   private readonly lastActivityAt = new Map<string, number>();
   private readonly contextUsageCache = new Map<string, ContextUsageInfo>();
   private readonly inFlightLoads = new Map<string, { generation: number; promise: Promise<PlatformAcknowledgement> }>();
-  private readonly abandonedLoads = new Map<string, { generation: number; deadline: ReturnType<typeof setTimeout> }>();
+  private readonly abandonedLoads = new Map<string, AbandonedLoad>();
+  private loadToken = 0;
+  private lateLoadAdoption?: LateLoadAdoption;
   private readonly abandonedLoadCleanupMs: number;
   private readonly loadSessionTimeoutMs: number;
   private readonly promptMaxTimeoutMs: number | null;
@@ -146,6 +163,7 @@ export class AgyAdapter implements PlatformPort {
       approvalPolicy?: AdapterContext['approvalPolicy'];
       loadSessionTimeoutMs?: number;
       abandonedLoadCleanupMs?: number;
+      lateLoadAdoption?: LateLoadAdoption;
       promptMaxTimeoutMs?: number | null;
       promptIdleTimeoutMs?: number;
       wakeupIdleMs?: number;
@@ -158,6 +176,7 @@ export class AgyAdapter implements PlatformPort {
     if (!isString(hostId) || !isString(serviceId)) {
       throw contractError('invalid_request', 'hostId and serviceId are required');
     }
+    if (options.lateLoadAdoption) this.setLateLoadAdoption(options.lateLoadAdoption);
     this.abandonedLoadCleanupMs = resolvePositiveMs(options.abandonedLoadCleanupMs, 30_000, 'abandonedLoadCleanupMs');
     this.loadSessionTimeoutMs = resolvePositiveMs(options.loadSessionTimeoutMs, DEFAULT_LOAD_SESSION_TIMEOUT_MS, 'loadSessionTimeoutMs');
     const maxTimeout = options.promptMaxTimeoutMs ?? null;
@@ -247,7 +266,9 @@ export class AgyAdapter implements PlatformPort {
       try {
         prevDisconnect(generation, reason);
       } catch {}
-      for (const id of this.abandonedLoads.keys()) this.clearAbandonedLoad(id, generation);
+      for (const [id, load] of this.abandonedLoads) {
+        if (!this.closed && load.generation === generation) this.clearAbandonedLoad(id, load.token, 'ACP connection closed');
+      }
       handleTransportDisconnect(this.ctx, generation, reason);
       options.onHostedStateChange?.();
     };
@@ -308,7 +329,8 @@ export class AgyAdapter implements PlatformPort {
     this.recentDiscovery.clear();
     this.existingSnapshots.clear();
     this.listeners.clear();
-    await this.transport.close();
+    try { await this.transport.close(); }
+    finally { for (const [id, load] of this.abandonedLoads) this.clearAbandonedLoad(id, load.token, 'adapter closed'); }
   }
 
   private ref(id: string): NativeSessionRef {
@@ -730,11 +752,21 @@ export class AgyAdapter implements PlatformPort {
     };
   }
 
-  resume(ref: NativeSessionRef): Promise<PlatformAcknowledgement> {
-    return this.resumeSession(ref);
+  setLateLoadAdoption(adoption: LateLoadAdoption): void {
+    this.lateLoadAdoption = adoption;
   }
 
-  private async resumeSession(ref: NativeSessionRef, guard?: DispatchGuard): Promise<PlatformAcknowledgement> {
+  hasPendingLateLoad(ref: NativeSessionRef, operationId: string): boolean {
+    const id = this.check(ref);
+    const pending = this.abandonedLoads.get(id);
+    return pending?.operationId === operationId && (this.closed || this.ownsLoad(id, pending));
+  }
+
+  resume(ref: NativeSessionRef, operationId?: string): Promise<PlatformAcknowledgement> {
+    return this.resumeSession(ref, undefined, operationId);
+  }
+
+  private async resumeSession(ref: NativeSessionRef, guard?: DispatchGuard, operationId = guard?.operationId): Promise<PlatformAcknowledgement> {
     const id = this.check(ref);
     if (!this.transport.connected) {
       throw contractError('temporarily_unavailable', 'ACP transport not connected');
@@ -755,7 +787,7 @@ export class AgyAdapter implements PlatformPort {
       throw contractError('busy', 'session has an active turn, pending interaction, or control change');
     }
     this.controlChanges.add(id);
-    const promise = this.loadSession(ref, id, generation, guard);
+    const promise = this.loadSession(ref, id, generation, guard, operationId);
     this.inFlightLoads.set(id, { generation, promise });
     try {
       return await promise;
@@ -765,22 +797,91 @@ export class AgyAdapter implements PlatformPort {
     }
   }
 
-  private clearAbandonedLoad(id: string, generation: number): void {
-    const abandoned = this.abandonedLoads.get(id);
-    if (abandoned?.generation !== generation) return;
-    clearTimeout(abandoned.deadline);
+  private clearAbandonedLoad(id: string, token: number, reason?: string): void {
+    const load = this.abandonedLoads.get(id);
+    if (load?.token !== token) return;
+    clearTimeout(load.deadline);
     this.abandonedLoads.delete(id);
+    if (reason !== undefined) this.lateLoadAdoption?.onCleanup?.(load.ref, reason, load);
   }
 
-  private async loadSession(ref: NativeSessionRef, id: string, generation: number, guard?: DispatchGuard): Promise<PlatformAcknowledgement> {
+  private ownsLoad(id: string, load: AbandonedLoad): boolean {
+    return !this.closed && this.transport.connected && this.transport.connectionGeneration === load.generation &&
+      this.abandonedLoads.get(id)?.token === load.token;
+  }
+
+  private hasLoadSuccessor(id: string): boolean {
+    return this.active.has(id) || this.inFlightLoads.has(id) || this.controlChanges.has(id);
+  }
+
+  private async finishLateLoad(id: string, load: AbandonedLoad,
+    outcome: Parameters<NonNullable<AgyRequestOptions['onLateResponse']>>[0]): Promise<void> {
+    const { token, ref, cwd, generation } = load;
+    // The timeout and its late response can be handled before resume unwinds its own load lock.
+    await this.inFlightLoads.get(id)?.promise.catch(() => {});
+    if (!this.ownsLoad(id, load)) return;
+    if (!outcome.ok) return this.clearAbandonedLoad(id, token, 'late session/load rejected');
+    const { lateLoadAdoption: adoption } = this, res = outcome.result;
+    const eligible = () => this.ownsLoad(id, load) && !load.expired && !this.detectExternalHolder(id) &&
+      this.resolveSessionCwd(id) === cwd && !this.active.has(id) && !this.inFlightLoads.has(id);
+    try {
+      if (adoption && this.matchesLoadedSession(id, res) && eligible() && !this.controlChanges.has(id) && await adoption.authorize(ref, load)) {
+        await this.catalog.refreshAsync();
+        if (eligible() && !this.controlChanges.has(id)) {
+          load.phase = 'adopting';
+          this.controlChanges.add(id);
+          try {
+            const receipt = await this.completeLoadedSession(ref, id, generation, cwd, res, async () => {
+              await this.catalog.refreshAsync();
+              if (!eligible() || !await adoption.authorize(ref, load)) throw contractError('control_conflict');
+              return () => { if (!eligible()) throw contractError('control_conflict'); };
+            });
+            await adoption.onAdopted?.(ref, receipt, load);
+            this.clearAbandonedLoad(id, token);
+            return;
+          } catch (error) {
+            if (this.ownsLoad(id, load) && !this.inFlightLoads.has(id) && this.active.delete(id)) this.lastActivityAt.delete(id);
+            throw error;
+          } finally {
+            this.controlChanges.delete(id);
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[agy] late session/load adoption failed', error);
+    }
+    await this.closeLateLoad(id, load, isRecord(res) && isString(res.sessionId) ? res.sessionId : id);
+  }
+
+  private async closeLateLoad(id: string, load: AbandonedLoad, target: string): Promise<void> {
+    if (!this.ownsLoad(id, load) || (target === id && this.hasLoadSuccessor(id))) {
+      if (!this.closed) this.clearAbandonedLoad(id, load.token, 'load superseded');
+      return;
+    }
+    load.phase = 'closing';
+    if (load.expired) load.deadline.refresh();
+    if (this.hasLoadSuccessor(target)) return;
+    if (target !== id) this.controlChanges.add(target);
+    try { await this.transport.request('session/close', { sessionId: target }); }
+    catch { return; } // Keep the deadline when close cannot be confirmed.
+    finally { if (target !== id) this.controlChanges.delete(target); }
+    if (this.ownsLoad(id, load)) this.clearAbandonedLoad(id, load.token, 'late session/load closed');
+  }
+
+  private resolveSessionCwd(id: string): string {
+    return this.catalog.get(id)?.project || this.knownSessions.get(id)?.cwd || '';
+  }
+
+  private async loadSession(ref: NativeSessionRef, id: string, generation: number, guard?: DispatchGuard,
+    operationId?: string): Promise<PlatformAcknowledgement> {
+    const token = ++this.loadToken;
     const externalHolder = this.detectExternalHolder(id);
     if (externalHolder) {
       throw contractError('control_conflict', formatExternalAgyHolderError(externalHolder));
     }
     if (!this.knownSessions.has(id)) await this.catalog.refreshAsync();
-    const summary = this.catalog.get(id);
     const liveMeta = this.knownSessions.get(id);
-    const cwd = summary?.project || liveMeta?.cwd || '';
+    const cwd = this.resolveSessionCwd(id);
     if (!cwd) {
       throw contractError('invalid_request', 'session working directory unavailable');
     }
@@ -799,40 +900,47 @@ export class AgyAdapter implements PlatformPort {
 
     this.assertConnection(generation);
     guard?.assertCurrent();
-    const res = (await this.transport.request('session/load', {
-      sessionId: id,
-      cwd,
-      mcpServers: [],
-    }, {
+    const abandon = () => {
+      const deadline = setTimeout(() => {
+        if (!this.ownsLoad(id, load)) return;
+        if (load.phase === 'adopting') { load.expired = true; return; }
+        if (this.hasLoadSuccessor(id)) return;
+        void this.transport.close().catch(error => console.warn('[agy] load cleanup failed', error));
+      }, this.abandonedLoadCleanupMs).unref();
+      const load: AbandonedLoad = { token, generation, ref, cwd, operationId, deadline, phase: 'waiting' };
+      this.abandonedLoads.set(id, load);
+      return load;
+    };
+    const late = (outcome: Parameters<NonNullable<AgyRequestOptions['onLateResponse']>>[0]) => {
+      const load = this.abandonedLoads.get(id);
+      if (load?.token === token) void this.finishLateLoad(id, load, outcome).catch(error =>
+        console.warn('[agy] load cleanup failed', error));
+    };
+    const res = await this.transport.request('session/load', { sessionId: id, cwd, mcpServers: [] }, {
       timeoutMs: this.loadSessionTimeoutMs,
       onSettled: outcome => {
         if (!outcome.ok && isRecord(outcome.error) && outcome.error.code === 'outcome_unknown' &&
             outcome.error.message === 'ACP request timed out: session/load' &&
             this.transport.connected && this.transport.connectionGeneration === generation) {
-          const deadline = setTimeout(() => {
-            if (this.abandonedLoads.get(id)?.generation !== generation ||
-                this.transport.connectionGeneration !== generation) return;
-            void this.transport.close().catch(() => {});
-          }, this.abandonedLoadCleanupMs);
-          deadline.unref();
-          this.abandonedLoads.set(id, { generation, deadline });
+          abandon();
         }
       },
-      onLateResponse: outcome => {
-        if (this.closed || !this.transport.connected || this.transport.connectionGeneration !== generation ||
-            this.abandonedLoads.get(id)?.generation !== generation) return;
-        if (!outcome.ok || this.active.has(id)) {
-          this.clearAbandonedLoad(id, generation);
-          return;
-        }
-        // A failed close leaves the deadline in place to drop the whole connection.
-        void this.transport.request('session/close', { sessionId: id }).then(
-          () => this.clearAbandonedLoad(id, generation),
-          () => {},
-        );
-      },
-    })) as Obj;
+      onLateResponse: late,
+    });
     if (isRecord(res) && isString(res.sessionId) && res.sessionId !== id) {
+      abandon();
+      late({ ok: true, result: res });
+    }
+    return this.completeLoadedSession(ref, id, generation, cwd, res);
+  }
+
+  private matchesLoadedSession(id: string, res: unknown): boolean {
+    return !isRecord(res) || res.sessionId === undefined || res.sessionId === id;
+  }
+
+  private async completeLoadedSession(ref: NativeSessionRef, id: string, generation: number, cwd: string,
+    res: unknown, beforeActivate?: () => void | Promise<() => void>): Promise<PlatformAcknowledgement> {
+    if (!this.matchesLoadedSession(id, res)) {
       throw contractError('outcome_unknown', 'ACP session/load returned mismatched sessionId');
     }
 
@@ -840,6 +948,7 @@ export class AgyAdapter implements PlatformPort {
     this.captureServerSessionMeta(id, cwd, res);
     await this.applyDefaultModeBestEffort(id, res);
     this.assertConnection(generation);
+    if (beforeActivate) (await beforeActivate())?.();
     const existingLock = this.lockedSessions.get(id);
     if (existingLock && existingLock.generation !== generation) {
       this.lockedSessions.delete(id);
