@@ -80,7 +80,7 @@ async function boundedProviderList(port:PlatformPort,cursor:string|null):ReturnT
 /** Normalized core. Native transports and credentials are injected through PlatformPort. */
 export class UnifiedCore implements UnifiedService {
   private readonly unavailableProviders=new Set<Provider>();
-  private readonly syncedSettings = new Map<string, { connectionGeneration: number; revision: number; digest: string }>();
+  private readonly syncedSettings = new Map<string, { epoch: number; subscriptionId: string | null; revision: number; digest: string }>();
   setProviderAvailable(provider:Provider,available:boolean):void {
     if(available){if(this.unavailableProviders.has(provider)){const port=this.providers.get(provider);if(port)pendingProviderLists.delete(port);}this.unavailableProviders.delete(provider);}
     else {
@@ -90,16 +90,18 @@ export class UnifiedCore implements UnifiedService {
       }
     }
   }
-  private settingsSyncMatches(sessionId: string, connectionGeneration: number, setting: { model: string | null; preferences: Record<string, string>; revision: number }): boolean {
+  private settingsSyncMatches(sessionId: string, epoch: number, setting: { model: string | null; preferences: Record<string, string>; revision: number }): boolean {
     const synced = this.syncedSettings.get(sessionId);
     if (!synced) return false;
-    return synced.connectionGeneration === connectionGeneration &&
+    return synced.epoch === epoch &&
+      synced.subscriptionId === (this.store.getActiveHostedSubscriptionEpoch(sessionId)?.subscriptionId ?? null) &&
       synced.revision === setting.revision &&
       synced.digest === payloadDigest({ model: setting.model, preferences: setting.preferences });
   }
-  private markSettingsSynced(sessionId: string, connectionGeneration: number, setting: { model: string | null; preferences: Record<string, string>; revision: number }): void {
+  private markSettingsSynced(sessionId: string, epoch: number, setting: { model: string | null; preferences: Record<string, string>; revision: number }): void {
     this.syncedSettings.set(sessionId, {
-      connectionGeneration,
+      epoch,
+      subscriptionId: this.store.getActiveHostedSubscriptionEpoch(sessionId)?.subscriptionId ?? null,
       revision: setting.revision,
       digest: payloadDigest({ model: setting.model, preferences: setting.preferences }),
     });
@@ -777,6 +779,7 @@ export class UnifiedCore implements UnifiedService {
         },
       });
       if (!restored.applied) return fail('stale_revision', 'hosted restore state changed');
+      if (coldAttachment || replacingHost || !existingEpoch) this.syncedSettings.delete(id);
       if (newOffset) port.setHostedGenerationOffset?.(current.native, newOffset);
       else if (replacingHost) port.setHostedGenerationOffset?.(current.native, null);
       try {
@@ -942,10 +945,13 @@ export class UnifiedCore implements UnifiedService {
     const session=this.store.getSession(sessionId);
     if (this.pendingHostedVerification.has(sessionId)) return fail('temporarily_unavailable', 'hosted continuity verification pending');
     if(this.closed || !this.authorize(identity,session,'submitInput') || this.unavailableProviders.has(session.native.provider) || this.store.isDetached(sessionId) || this.store.recoveryQuarantined(sessionId))return fail('unauthorized');
+    if (session.native.provider === 'codex' && !this.store.isBusinessEpochCurrent(sessionId, this.store.activeBusinessEpoch(sessionId))) {
+      return fail('control_conflict', 'hosted subscription is closed');
+    }
     if(session.native.provider!=='codex' || session.control.input!=='available' || this.present(session).capabilities.steer.status!=='available')return fail('unsupported','steer unavailable');
     const turns=this.store.listTurns(sessionId).filter(t=>t.status==='running');
     if(turns.length!==1)return fail('busy','one running turn is required');
-    return {turnId:turns[0]!.turnId,connectionGeneration:this.store.connectionGeneration(sessionId),controlGeneration:session.control.generation};
+    return {turnId:turns[0]!.turnId,connectionGeneration:this.store.activeBusinessEpoch(sessionId),controlGeneration:session.control.generation};
   }
   async resolveInteraction(request: ResolveInteraction) { this.check(request.context, 'resolveInteraction'); return this.store.resolveInteraction(request); }
   async inspectTurnResidual(sessionId:string,turnId:string) {const s=this.store.getSession(sessionId);const turn=this.store.listTurns(sessionId).find(t=>t.turnId===turnId);if(!turn || turn.status!=='interrupted') return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'轮次尚未确认中断'};const port=this.port(s);if(!port.inspectTurnResidual) return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'此provider未提供可信残留查询'};try {const result=await port.inspectTurnResidual(s.native,turnId); if(!['running','none','unknown'].includes(result.status) || typeof result.complete!=='boolean' || (result.count!==null && (!Number.isSafeInteger(result.count) || result.count<0)) || (result.observedAt!==null && !Number.isFinite(Date.parse(result.observedAt)))) throw Error('invalid residual result'); if(result.status==='unknown' || result.count===null || !result.observedAt) return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'查询失败或连接归属不完整'}; if(!result.complete) return result.status==='running' && result.count>0 ? {...result,reason:'至少有已登记任务仍在运行；查询不完整，其他外部作业或后代未确认'} : {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'查询失败或连接归属不完整'}; if((result.status==='none' && result.count!==0) || (result.status==='running' && result.count===0)) throw Error('invalid residual count');return {...result,reason:result.status==='running'?'目标轮次已登记任务仍在运行；未知外部作业或后代未确认':'未发现目标轮次已登记残留；未知外部作业或后代未确认'};} catch {return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'残留查询不可用'};} }
@@ -1068,7 +1074,15 @@ export class UnifiedCore implements UnifiedService {
       if (earlier !== id) return fail('busy', 'earlier input awaits dispatch');
       if (out.kind === 'submitInput') { const barrier=this.store.settingsBarrier(session.sessionId); if(barrier) return fail(barrier === 'unknown' ? 'outcome_unknown' : 'busy','settings must be reconciled before input'); }
       if (out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue' && (!['idle','failed','interrupted'].includes(session.status) || this.store.listTurns(session.sessionId).some(t=>t.status==='running'||t.status==='queued') || this.store.hasOpenInteraction(session.sessionId) || this.store.hasUnsettledInput(session.sessionId,id))) return this.store.getOperation(id);
-      if(out.kind==='submitInput' && (out.payload as SubmitInput).mode==='steer') {const input=out.payload as SubmitInput,turns=this.store.listTurns(session.sessionId).filter(t=>t.status==='running');if(turns.length!==1 || turns[0]?.turnId!==input.requiredTurnId || this.store.connectionGeneration(session.sessionId)!==input.expectedConnectionGeneration)return this.store.reconcileOperation(id,'failed',contractError('interaction_expired','captured turn changed'));}
+      const steer = out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'steer' ? out.payload as SubmitInput : null;
+      const steerTargetCurrent = (input: SubmitInput) => {
+        const turns = this.store.listTurns(session.sessionId).filter(turn => turn.status === 'running');
+        return turns.length === 1 && turns[0]?.turnId === input.requiredTurnId &&
+          this.store.isBusinessEpochCurrent(session.sessionId, input.expectedConnectionGeneration);
+      };
+      if (steer && !steerTargetCurrent(steer)) {
+        return this.store.reconcileOperation(id, 'failed', contractError('interaction_expired', 'captured turn or epoch changed'));
+      }
       if (out.kind === 'interruptTurn' && !this.store.listTurns(session.sessionId).some(t=>t.turnId === (out.payload as {turnId:string}).turnId && t.status === 'running')) return this.store.reconcileOperation(id,'failed',contractError('busy','turn is no longer running'));
       const queuedBatch = out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue'
         ? this.store.claimQueuedTextBatch(id)
@@ -1097,26 +1111,27 @@ export class UnifiedCore implements UnifiedService {
           this.store.assertDispatchLease(session.sessionId, owner, generation);
           const current = this.store.getSession(session.sessionId);
           if (!this.authorize(out.context.identity,current,out.kind) || this.store.isDetached(session.sessionId) || this.store.recoveryQuarantined(session.sessionId)) return fail('unauthorized');
+          if (steer && !steerTargetCurrent(steer)) return fail('interaction_expired', 'captured turn or epoch changed');
           if (current.control.generation !== out.context.controlGeneration || (out.kind !== 'requestControl' && current.control.input !== 'available')) return fail('control_conflict');
-          if (this.store.connectionGeneration(session.sessionId) !== out.connectionGeneration) return fail('interaction_expired');
+          if (!steer && this.store.connectionGeneration(session.sessionId) !== out.connectionGeneration) return fail('interaction_expired');
           if ((out.kind === 'submitInput' && !this.inputScopeCurrent(out.payload as SubmitInput,session.sessionId)) ||
               (out.kind === 'interruptTurn' && !this.channelScopeCurrent(out.context.channelScope,session.sessionId))) return fail('control_conflict','binding changed');
-          if(out.kind==='submitInput' && (out.payload as SubmitInput).mode==='steer') {const input=out.payload as SubmitInput,turns=this.store.listTurns(session.sessionId).filter(t=>t.status==='running');if(turns.length!==1 || turns[0]?.turnId!==input.requiredTurnId || input.expectedConnectionGeneration!==out.connectionGeneration)return fail('interaction_expired','captured turn changed');}
           if (out.kind === 'submitInput' && (out.payload as SubmitInput).mode === 'queue' && (!['idle','failed','interrupted'].includes(current.status) || this.store.listTurns(session.sessionId).some(t=>t.status==='running'||t.status==='queued') || this.store.hasOpenInteraction(session.sessionId) || this.store.hasUnsettledInput(session.sessionId,batchIds))) return fail('busy','session no longer ready for queued input');
           if (out.kind === 'interruptTurn' && !this.store.listTurns(session.sessionId).some(t=>t.turnId === (out.payload as {turnId:string}).turnId && t.status === 'running')) return fail('busy','turn is no longer running');
           guarded = true;
         },
       };
       try {
+        const epoch = this.store.activeBusinessEpoch(session.sessionId);
         const port = this.port(session); let nativeReference: string | null = null;
         if (out.kind === 'submitInput') {
           const input = out.payload as SubmitInput;
           const setting = input.mode === 'steer' ? null : this.store.confirmedSettings(session.sessionId);
-          if (setting && !this.settingsSyncMatches(session.sessionId, out.connectionGeneration, setting)) {
+          if (setting && !this.settingsSyncMatches(session.sessionId, epoch, setting)) {
             const restored = await port.updateSettings(session.native, { model: setting.model, preferences: setting.preferences },
               isHostedContinuity(port) ? { ...guard, operationId: `${id}:restore-settings` } : guard);
             if (restored.settingsApplied !== true) return markBatchUnknown();
-            this.markSettingsSynced(session.sessionId, out.connectionGeneration, setting);
+            this.markSettingsSynced(session.sessionId, epoch, setting);
             // Reset guard so port.input() is fenced independently from the preceding settings sync.
             guarded = false;
           }
@@ -1133,7 +1148,7 @@ export class UnifiedCore implements UnifiedService {
           if (guarded && receipt.settingsApplied === true && this.store.getOutbox(id).state === 'in_flight') {
             const op = this.store.confirmSettings(id, settings);
             const confirmed = this.store.confirmedSettings(session.sessionId);
-            if (confirmed) this.markSettingsSynced(session.sessionId, out.connectionGeneration, confirmed);
+            if (confirmed) this.markSettingsSynced(session.sessionId, epoch, confirmed);
             return op;
           }
         }
@@ -1301,7 +1316,8 @@ export class UnifiedCore implements UnifiedService {
             if (current.control.generation !== out.context.controlGeneration || current.control.input !== 'available' ||
                 payloadDigest(current.native) !== payloadDigest(session.native) || current.project !== session.project) return fail('control_conflict');
             const interaction = this.store.getInteraction(original.interactionId);
-            if (this.store.connectionGeneration(session.sessionId) !== out.connectionGeneration ||
+            if (!this.store.isBusinessEpochCurrent(session.sessionId, out.connectionGeneration) ||
+                this.store.connectionGeneration(session.sessionId) !== out.connectionGeneration ||
                 interaction.revision !== original.revision || interaction.status !== 'answer_pending_delivery' ||
                 interaction.nativeRequestId !== original.nativeRequestId || interaction.nativeResult !== null ||
                 (interaction.expiresAt !== null && Date.parse(interaction.expiresAt) <= Date.now()) ||
@@ -1433,15 +1449,18 @@ export class UnifiedCore implements UnifiedService {
       if (prior && (prior.sessionId !== i.sessionId || prior.turnId !== i.turnId)) return fail('invalid_request','interaction observation target mismatch');
       if (evidence && (!prior || i.status !== 'resolved' || !i.nativeResult)) return fail('invalid_request','response evidence needs an existing resolved request');
       const connection = this.store.connectionGeneration(mapped.sessionId);
+      const closureStatus = i.status === 'expired' || i.status === 'cancelled' ? i.status : null;
+      const historicalClosure = !!prior && closureStatus !== null && i.connectionGeneration < connection &&
+        i.connectionGeneration === prior.connectionGeneration && i.nativeRequestId === prior.nativeRequestId;
       if (!evidence && i.connectionGeneration > connection) {
         if (hosted && this.store.getActiveHostedSubscriptionEpoch(mapped.sessionId)) {
           return fail('snapshot_required', 'hosted subscription changed; snapshot required');
         }
         this.store.setConnectionGeneration(mapped.sessionId,connection,i.connectionGeneration);
         accepted.push({type:'connection',ref:observation.ref,connectionGeneration:i.connectionGeneration});
-      } else if (!evidence && i.connectionGeneration < connection) return fail('interaction_expired');
+      } else if (!evidence && i.connectionGeneration < connection && !historicalClosure) return fail('interaction_expired');
       if (!prior) this.store.insertInteraction(i,observation.interaction);
-      else if (i.status === 'expired' || i.status === 'cancelled') this.store.expireNativeInteraction(i.interactionId,i.connectionGeneration,i.nativeRequestId,i.status,i.nativeResult);
+      else if (closureStatus) this.store.expireNativeInteraction(i.interactionId,i.connectionGeneration,i.nativeRequestId,closureStatus,i.nativeResult,historicalClosure);
       else if (i.nativeResult) this.store.recordNativeResult(i.interactionId,i.connectionGeneration,i.nativeRequestId,i.nativeResult,i.status === 'resolved',evidence);
       this.store.observeInteractionStatus(i.sessionId,i.turnId);
       const persisted = this.store.getInteraction(i.interactionId);

@@ -173,8 +173,10 @@ function formatDelegatedStatus(
   const deduped = new Map<string, ToolProgress>();
   for (const item of tools) {
     if (DELEGATED_TOOLS.has(item.tool) || ((item.tool === 'call_mcp_tool' || item.tool.startsWith('mcp_')) && isDispatchSummary(item.summary))) {
-      deduped.delete(item.callId);
-      deduped.set(item.callId, item);
+      const key = 'connectionGeneration' in item && typeof item.connectionGeneration === 'number'
+        ? `epoch:${item.connectionGeneration}:${item.callId}` : `legacy:${item.callId}`;
+      deduped.delete(key);
+      deduped.set(key, item);
     }
   }
   const hasRealSubagents = Boolean(activeSubagents?.some(s => s.kind !== 'dispatch_job'));

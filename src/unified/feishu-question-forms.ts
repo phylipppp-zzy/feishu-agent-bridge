@@ -1,4 +1,4 @@
-import { DECLINED_ANSWER_MARKER, type Answer, type Interaction } from './contracts.js';
+import { DECLINED_ANSWER_MARKER, interactionRequestRef, type Answer, type Interaction } from './contracts.js';
 import { QUESTION_INPUT_MAX_LENGTH } from './feishu-card-wire.js';
 
 /** Card JSON 2.0 form uses only components supported inside a form container. */
@@ -9,6 +9,7 @@ export interface QuestionForm {
   interactionId: string;
   revision: number;
   connectionGeneration: number;
+  requestRef?: string;
   bindingId: string;
   questions: Question[];
   kind: 'question' | 'question_group';
@@ -51,7 +52,10 @@ export function questionForm(
         ...((q as { required?: boolean }).required === false ? { required: false } : {}),
       }));
   if (!questions.length || new Set(questions.map(q=>q.id)).size !== questions.length || questions.some(q=>!q.id || new Set(q.choices).size !== q.choices.length || q.choices.some(c=>!c.trim()) || (!q.choices.length && !q.allowFreeText))) throw new Error('invalid authoritative question');
-  return {interactionId:interaction.interactionId,revision:interaction.revision,connectionGeneration:interaction.connectionGeneration,bindingId,kind:interaction.kind,questions,submittable:available(interaction,readOnly,now),...(submitValueFields ? {submitValueFields:{...submitValueFields}} : {})};
+  const requestRef = interactionRequestRef(interaction);
+  return { interactionId: interaction.interactionId, revision: interaction.revision,
+    connectionGeneration: interaction.connectionGeneration, requestRef, bindingId, kind: interaction.kind,
+    questions, submittable: available(interaction, readOnly, now), submitValueFields: { ...submitValueFields, requestRef } };
 }
 function choiceIndex(value: unknown, count: number): number {
   if (typeof value !== 'string' || !/^(0|[1-9]\d*)$/.test(value) || Number(value) >= count) {
@@ -85,6 +89,10 @@ function multipleChoices(fields: Record<string, unknown>, keys: Set<string>, ind
 export function decodeQuestionForm(value:unknown, fields:unknown, current:Interaction, bindingId:string, readOnly = false, now = Date.now()): FormAnswerAction {
   const form=questionForm(current,bindingId,readOnly,now);
   if (!form.submittable || !record(value) || value.action !== 'answer_form' || value.bindingId !== form.bindingId || value.interactionId !== form.interactionId || value.revision !== form.revision || value.connectionGeneration !== form.connectionGeneration) throw new Error('expired or invalid form');
+  const pendingRequestRef = record(fields) ? fields.__requestRef : undefined;
+  if ([value.requestRef, pendingRequestRef].some(ref => ref !== undefined && (typeof ref !== 'string' || ref !== form.requestRef))) {
+    throw new Error('expired or invalid form');
+  }
   if (value.decline === true || (record(fields) && fields.__decline === true)) {
     const declinedValuesFor = (q: Question): string[] =>
       !q.allowFreeText && q.choices.length > 0 ? [q.choices[0]!] : [DECLINED_ANSWER_MARKER];
@@ -107,7 +115,7 @@ export function decodeQuestionForm(value:unknown, fields:unknown, current:Intera
     };
   }
   if (!record(fields)) throw new Error('expired or invalid form');
-  const keys=new Set<string>(); const answers:Record<string,string[]> = Object.create(null) as Record<string,string[]>;
+  const keys=new Set<string>(['__requestRef']); const answers:Record<string,string[]> = Object.create(null) as Record<string,string[]>;
   for (const [i,q] of form.questions.entries()) {
     const selected:string[]=[];
     if (q.multiple && q.choices.length) {
