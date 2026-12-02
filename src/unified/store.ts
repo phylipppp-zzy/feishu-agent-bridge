@@ -1379,6 +1379,16 @@ export class UnifiedStore {
     return this.row('SELECT delivery_eligible FROM message_delivery_meta WHERE session_id=? AND message_id=?',
       sessionId, messageId)?.delivery_eligible === 1;
   }
+  matchesMessageDeliveryEvidence(message: Message): boolean {
+    const row = this.row('SELECT evidence_digest,eligible_event_seq FROM message_delivery_meta WHERE session_id=? AND message_id=? AND delivery_eligible=1',
+      message.sessionId, message.messageId);
+    if (!row) return false;
+    if (row.evidence_digest === messageEvidenceDigest(message)) return true;
+    // AGY journal evidence can precede transcript enrichment in the same Core write.
+    return !!this.row(`SELECT 1 FROM events WHERE session_id=? AND seq=? AND json_extract(value,'$.type')='message.updated'
+      AND json_extract(value,'$.objectId')=? AND json_extract(value,'$.objectRevision')=?`,
+      message.sessionId, row.eligible_event_seq as number, message.messageId, message.revision);
+  }
   nextMessageSequence(sessionId: string): number {
     const row = this.row("SELECT MAX(json_extract(value,'$.sequence')) AS sequence FROM messages WHERE session_id=?", sessionId);
     return Math.max(0, Number(row?.sequence ?? 0)) + 1;
@@ -1506,7 +1516,10 @@ export class UnifiedStore {
         return value ? [value] : [];
       }) };
     }
-    for (const turn of observed.turns ?? []) this.putTurnInTransaction({ ...turn, sessionId }, undefined, mode.kind === 'snapshot');
+    for (const turn of observed.turns ?? []) {
+      const observedAt = evidence?.turns.has(turn.turnId) ? Date.now() : undefined;
+      this.putTurnInTransaction({ ...turn, sessionId }, observedAt, mode.kind === 'snapshot');
+    }
     let sequence = this.nextMessageSequence(sessionId);
     const incomingIds = new Set(observed.messages.map(message => message.messageId));
     for (const [id, message] of enriched) {

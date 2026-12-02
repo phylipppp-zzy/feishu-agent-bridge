@@ -73,6 +73,8 @@ export class FeishuSessionBinding {
   private readonly attachingUpgrades = new Set<string>();
   private readonly submittingUpgrades = new Map<string, Promise<Operation | null>>();
   private readonly submittingFirstPrompts = new Map<string, Promise<Operation | null>>();
+  private readonly recoveryDeliveries = new Set<string>();
+  private readonly recoveryPending = new Set<string>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -98,6 +100,21 @@ export class FeishuSessionBinding {
         text TEXT NOT NULL, mode TEXT NOT NULL, envelope TEXT NOT NULL
       );
     `);
+  }
+
+  captureRecoveryBoundary(matches: (destination: string, sessionId: string, scope: string) => boolean, startup: boolean,
+    activeOperation: (id: string) => boolean): void {
+    for (const row of this.db.prepare("SELECT * FROM channel_binding_deliveries WHERE state='pending'").all() as Delivery[]) {
+      if (!(startup || matches(row.destination, row.session_id, row.scope))) continue;
+      const prompt = this.drafts.firstPrompt(row.operation_id);
+      if (prompt?.destination === row.destination && prompt.session_id === row.session_id && prompt.final_scope === row.scope ||
+          this.hasPendingUpgrade(row.operation_id)) continue;
+      this.recoveryDeliveries.add(row.delivery_id);
+    }
+    for (const row of this.db.prepare(`${pendingQuery} WHERE p.state='pending' AND p.kind='session'`).all() as PendingRow[]) {
+      if ((startup || row.session_id && matches(row.destination, row.session_id, row.scope)) &&
+          !activeOperation(row.operation_id)) this.recoveryPending.add(row.operation_id);
+    }
   }
 
   permitsCompletedUpgrade(e: TrustedEnvelope, action: ChannelAction, old: { bindingId?: string; scope?: string }): boolean {
@@ -244,7 +261,7 @@ export class FeishuSessionBinding {
       }
       if (e.cardMessageId) {
         this.rememberDelivery(context.operationId,destination,session,scope,e,sessionCard(session,'interactive'));
-        await this.flushDeliveries(context.operationId);
+        await this.flushDeliveries(context.operationId, true);
       }
       return { status:'completed', sessionId, accessMode:'interactive', destination };
     }
@@ -259,6 +276,7 @@ export class FeishuSessionBinding {
         const op = await this.readOperation(prior.operation_id);
         await guard();
         if (op && op.status !== 'failed') {
+          if (op.status !== 'unknown') this.recoveryPending.delete(prior.operation_id);
           if (e.cardMessageId && e.cardMessageId !== (JSON.parse(prior.envelope) as TrustedEnvelope).cardMessageId) {
             this.db.prepare('INSERT OR IGNORE INTO channel_binding_attach_cards VALUES (?,?,?)')
               .run(prior.operation_id,e.cardMessageId,JSON.stringify(e));
@@ -514,7 +532,7 @@ export class FeishuSessionBinding {
         const child = await this.advanceFirstPrompt(operationId) ?? await this.advanceUpgradePendingInput(operationId);
         if (child) return child;
       }
-      if (!automatic) await this.flushDeliveries(operationId);
+      if (!automatic) await this.flushDeliveries(operationId, true);
       return {status:'completed'};
     }
     if (pending.scope !== this.channel.scope(pending.destination)) return {status:'expired',reason:'binding_changed'};
@@ -685,7 +703,7 @@ export class FeishuSessionBinding {
         await this.advanceUpgradePendingInput(priorId);
       }
       const upgradeChild = await this.advanceUpgradePendingInput(op.operationId);
-      await this.flushDeliveries(op.operationId);
+      await this.flushDeliveries(op.operationId, true);
       if (upgradeChild) return upgradeChild;
     }
     return {sessionId,accessMode:mode,destination};
@@ -852,15 +870,15 @@ export class FeishuSessionBinding {
       .run(`${operationId}:topic-reply${suffix}`,operationId,destination,session.sessionId,scope,JSON.stringify(original),JSON.stringify(card));
   }
 
-  private flushDeliveries(operationId: string): Promise<void> {
+  private flushDeliveries(operationId: string, requested = false): Promise<void> {
     const writing = this.writing.get(operationId);
-    if (writing) return writing;
-    const next = this.writeDeliveries(operationId).finally(() => this.writing.delete(operationId));
+    if (writing) return requested ? writing.then(() => this.flushDeliveries(operationId, true)) : writing;
+    const next = this.writeDeliveries(operationId, requested).finally(() => this.writing.delete(operationId));
     this.writing.set(operationId,next);
     return next;
   }
 
-  private async writeDeliveries(operationId: string): Promise<void> {
+  private async writeDeliveries(operationId: string, requested: boolean): Promise<void> {
     const rows = this.db.prepare("SELECT * FROM channel_binding_deliveries WHERE operation_id=? AND state='pending' ORDER BY rowid")
       .all(operationId) as Delivery[];
     for (const row of rows) {
@@ -873,7 +891,10 @@ export class FeishuSessionBinding {
       };
       const card = JSON.parse(row.card) as ChannelCard;
       try {
-        if (original.destination === row.destination && original.cardMessageId) {
+        if (!requested && this.recoveryDeliveries.has(row.delivery_id)) {
+          await guard();
+          if (!await this.confirmDelivery(row.delivery_id, guard)) continue;
+        } else if (original.destination === row.destination && original.cardMessageId) {
           if (!await this.patch(row.destination,original.cardMessageId,card,row.delivery_id,guard)) continue;
         } else {
           await this.channel.deliver(row.destination,card,row.delivery_id,guard);
@@ -1003,6 +1024,7 @@ export class FeishuSessionBinding {
     const original = JSON.parse(pending.envelope) as TrustedEnvelope;
     if (original.destination !== destination || pending.scope !== this.channel.scope(destination) ||
         !await this.authorize(original.identity,destination,this.channel.binding(destination))) return null;
+    if (this.recoveryPending.has(operationId) && !upgradeSessionId) return null;
     let op = await this.readOperation(operationId);
     if (!op) {
       const draft = this.drafts.forOperation(operationId);

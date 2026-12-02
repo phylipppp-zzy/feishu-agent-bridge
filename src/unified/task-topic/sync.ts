@@ -5,7 +5,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { UnifiedService } from '../adapter.js';
 import { payloadDigest, type Interaction, type Message, type Provider } from '../contracts.js';
 import { providerTitlePrefix, type ChannelCard } from '../feishu-cards.js';
-import type { FeishuPort } from '../feishu-channel.js';
+import { allowsRecoveryInteraction, type FeishuPort } from '../feishu-channel.js';
+import type { UnifiedCore } from '../service.js';
 import { aggregateTurnAssistantMessage, formatCardReplyBody } from '../turn-reply.js';
 import { taskInteractionCard } from './cards.js';
 import { deliverTaskCard } from './drain.js';
@@ -34,6 +35,19 @@ export interface TaskSyncDeps {
     message: Message,
     turnCompleted?: boolean,
   ) => Promise<boolean>;
+}
+
+function taskRecovery(deps: TaskSyncDeps, binding: BindingRow, target: TargetRow) {
+  return (deps.service as UnifiedService & Pick<UnifiedCore, 'topicRecovery'>).topicRecovery?.(
+    binding.destination, target.session_id, targetBindingScope(binding, target));
+}
+
+function taskProjectionGuard(deps: TaskSyncDeps, binding: BindingRow, target: TargetRow,
+  recovery = taskRecovery(deps, binding, target)): () => Promise<void> {
+  return async () => {
+    await verifySyncTarget(deps, binding, target);
+    if (taskRecovery(deps, binding, target) !== recovery) throw new TaskChannelError('stale_revision', 'recovery boundary changed');
+  };
 }
 
 export async function verifySyncTarget(
@@ -83,7 +97,7 @@ export async function renderTaskStreamMessage(
 ): Promise<boolean> {
   const sequence = Number.isSafeInteger(message.sequence) ? message.sequence : 0;
   const turnKey = message.turnId || message.messageId;
-  const guard = () => verifySyncTarget(deps, binding, target);
+  const guard = taskProjectionGuard(deps, binding, target);
   await guard();
 
   const row = deps.db
@@ -238,10 +252,12 @@ export async function renderTaskInteraction(
   interaction: Interaction,
   controlGeneration: number,
 ): Promise<void> {
+  const recovery = taskRecovery(deps, binding, target);
   const render = async () => {
     const current = await deps.service.getInteraction(interaction.interactionId);
     if (current.sessionId !== target.session_id) return;
-    await renderCurrentTaskInteraction(deps, binding, target, current, controlGeneration);
+    if (recovery && !allowsRecoveryInteraction(recovery, current)) return;
+    await renderCurrentTaskInteraction(deps, binding, target, current, controlGeneration, taskProjectionGuard(deps, binding, target, recovery));
   };
   if (!deps.withInteractionLock) return render();
   return deps.withInteractionLock(payloadDigest([
@@ -255,8 +271,8 @@ async function renderCurrentTaskInteraction(
   target: TargetRow,
   interaction: Interaction,
   controlGeneration: number,
+  guard: () => Promise<void>,
 ): Promise<void> {
-  const guard = () => verifySyncTarget(deps, binding, target);
   await guard();
 
   const row = deps.db
@@ -406,7 +422,8 @@ export async function syncSingleTaskTarget(
 ): Promise<void> {
   const scope = targetBindingScope(binding, target);
   const key = [binding.task_id, target.target_id, target.target_generation, target.session_id] as const;
-  const guard = () => verifySyncTarget(deps, binding, target);
+  const recovery = taskRecovery(deps, binding, target);
+  const guard = taskProjectionGuard(deps, binding, target, recovery);
   const renderStream = (
     b: BindingRow,
     t: TargetRow,
@@ -419,6 +436,24 @@ export async function syncSingleTaskTarget(
       : renderTaskStreamMessage(deps, b, t, s, m, turnCompleted);
 
   await guard();
+  if (recovery) {
+    const markSent = deps.db.prepare("UPDATE task_deliveries_v1 SET state='sent' WHERE delivery_id=? AND state='unknown'");
+    for (const row of deps.db.prepare("SELECT delivery_id FROM task_deliveries_v1 WHERE task_id=? AND target_id=? AND state='unknown'")
+      .all(binding.task_id, target.target_id)) {
+      if (await deps.port.lookupDelivery?.(String(row.delivery_id)) === 'sent') {
+        await guard();
+        markSent.run(String(row.delivery_id));
+      }
+    }
+    for (const row of deps.db.prepare(`SELECT turn_key FROM task_stream_cards_v1 WHERE task_id=? AND target_id=?
+      AND target_generation=? AND session_id=? AND card_id IS NULL`).all(...key)) {
+      const id = `task-stream:${payloadDigest([scope, binding.destination, target.target_id, target.target_generation, target.session_id, row.turn_key])}`;
+      const messageId = await deps.port.lookupMessageId?.(id);
+      await guard();
+      if (messageId) deps.db.prepare(`UPDATE task_stream_cards_v1 SET card_id=? WHERE task_id=? AND target_id=?
+        AND target_generation=? AND session_id=? AND turn_key=? AND card_id IS NULL`).run(messageId, ...key, String(row.turn_key));
+    }
+  }
 
   // Reconcile existing interaction cards (also catches terminal resolutions or active_revision bumps).
   const existingCards = deps.db
@@ -480,6 +515,12 @@ export async function syncSingleTaskTarget(
     for (const message of messages) {
       if (message.role !== 'assistant') continue;
       const id = message.messageId, meta = snapshot.value.messageDeliveryMeta?.[id];
+      if (recovery) {
+        const instance = recovery.hostedTurns.get(message.turnId);
+        if (meta?.deliveryEligible !== true || meta.eligibleEventSeq === null ||
+            (meta.eligibleEventSeq <= recovery.sequence && !(instance && instance === recovery.verifiedInstance())) ||
+            !recovery.messageCurrent(message)) continue;
+      }
       const atBaseline = (baseline.get(id) ?? -1) >= message.revision;
       if (opaque && meta?.deliveryEligible == null ? atBaseline : !evaluateMessageDelivery(message, meta, {
         startEventSeq: start ?? Infinity, messageEventSeq: eventSeqs.get(id), inFlightIds,
@@ -511,6 +552,13 @@ export async function syncSingleTaskTarget(
       const done = completed.has(turnKey);
       if (await renderStream(binding, target, scope, reply, done)) {
         await guard();
+        const instance = recovery?.hostedTurns.get(turnKey);
+        if (done && instance) {
+          deps.db.prepare(`DELETE FROM channel_notice_markers WHERE destination=? AND session_id=? AND binding_scope=?
+            AND category='recovery_hosted_turn' AND object_key=?`)
+            .run(binding.destination, target.session_id, scope, JSON.stringify([turnKey, instance]));
+          recovery?.hostedTurns.delete(turnKey);
+        }
         for (const item of items) {
           deliveredIds.add(item.messageId);
           if (item.final || done) remember.run(...key, item.messageId, item.revision);

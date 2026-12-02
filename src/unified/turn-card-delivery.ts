@@ -81,7 +81,7 @@ type CardAttempt = {
   attempts?: number; unknownPatchAttempts?: number; replaced?: boolean; supersededDeliveries?: string[];
 };
 type View = { schema: '1.0' | '2.0'; status: Turn['status'] | null; title: string; signature: string; content_signature?: string; delivery: string; dirty: number };
-type PendingFinalization = Partial<Omit<TurnView, 'key' | 'provider' | 'sessionConnected' | 'interrupt'>> & {
+type PendingFinalization = Partial<Omit<TurnView, 'key' | 'provider' | 'sessionConnected' | 'interrupt' | 'guard' | 'requireMessageEvidence'>> & {
   turn: Turn;
   tools: ToolProgress[];
   replyRetryAfter?: number;
@@ -98,6 +98,8 @@ interface Dependencies {
 
 interface TurnView {
   key: SlotKey;
+  guard?: () => Promise<void>;
+  requireMessageEvidence?: boolean;
   turn?: Turn | undefined;
   message?: Message | undefined;
   timing?: TurnTiming | undefined;
@@ -553,7 +555,7 @@ export class TurnCardDelivery {
     const status = input.turn?.status ?? 'running';
     const terminal = isTerminalTurn(status);
     const binding: BindingKey = [key[0], key[1], key[2]];
-    const guard = () => this.deps.guard(binding);
+    const guard = input.guard ?? (() => this.deps.guard(binding));
     let current = this.slot(key);
     let old = this.view(key);
     let cardId = current?.card_id ?? null;
@@ -810,7 +812,7 @@ export class TurnCardDelivery {
     if (this.finalizing.has(id)) return false;
     this.finalizing.add(id);
     try {
-      const guard = () => this.deps.guard([key[0], key[1], key[2]]);
+      const guard = input.guard ?? (() => this.deps.guard([key[0], key[1], key[2]]));
       await guard();
       const old = this.view(key);
       if (!this.replySlot(key) && !processCardId) {
@@ -832,7 +834,7 @@ export class TurnCardDelivery {
         model: null, inputId: null, outputIds: [],
       };
       if (!isTerminalTurn(turn.status)) throw new Error('Expected a terminal turn for reply card finalization');
-      const previousMessage = prior?.message;
+      const previousMessage = input.requireMessageEvidence ? undefined : prior?.message;
       const message = !input.message || previousMessage?.messageId === input.message.messageId &&
         previousMessage.revision > input.message.revision ? previousMessage : input.message;
       const saved: PendingFinalization = {
@@ -1025,7 +1027,8 @@ export class TurnCardDelivery {
   async sync(key: BindingKey, snapshot: SessionSnapshot, events: readonly Event[],
     messages: readonly Message[], _allowed: () => boolean, expiredFrom?: number,
     options?: { isCliReadonly?: boolean; skipTurnIds?: ReadonlySet<string>;
-      eligible: (message: Message) => boolean; startEventSeq?: number | undefined; opaque?: boolean }): Promise<Set<string>> {
+      eligible: (message: Message) => boolean; startEventSeq?: number | undefined; opaque?: boolean;
+      recoveryTurns?: ReadonlySet<string> | undefined; guard?: () => Promise<void> }): Promise<Set<string>> {
     const handled = new Set<string>();
     const [destination, sessionId, scope] = key;
     await this.backfillReadonlyBaseline(key);
@@ -1118,6 +1121,7 @@ export class TurnCardDelivery {
       const id = message.turnId || message.messageId;
       if (!ownsAssistant(message) || !ids.has(id)) continue;
       if (!(options?.eligible(message) ?? !this.isBaselinedMessage(key, message.messageId, message.revision))) {
+        if (options?.recoveryTurns) continue;
         const sent = sentReplies.get(id) ?? this.hasSentReply([...key, id]);
         sentReplies.set(id, sent);
         if (!sent) continue;
@@ -1143,10 +1147,14 @@ export class TurnCardDelivery {
     }
     for (const id of ids) {
       const slot: SlotKey = [...key, id];
+      if (options?.recoveryTurns && !options.recoveryTurns.has(id)) {
+        await this.reconcileQuietTurn(slot, options.guard ?? (() => this.deps.guard(key)));
+        continue;
+      }
       const previous = this.slot(slot);
       const saved = savedFinalizations.get(id);
       const replyMessages = replies.get(id) ?? [];
-      const message = aggregateTurnAssistantMessage(replyMessages, id) ?? saved?.message;
+      const message = aggregateTurnAssistantMessage(replyMessages, id) ?? (options?.recoveryTurns ? undefined : saved?.message);
       const reply = this.replySlot(slot);
       const turn = turns.get(id);
       const calls = tools.get(id) ?? saved?.tools ?? [];
@@ -1157,7 +1165,9 @@ export class TurnCardDelivery {
       if (!message && !previous && !reply && !liveProgress && !isTerminalTurn(turn?.status) && turn?.status !== 'running') continue;
       const input = { key: slot, turn, message, timing: timing.get(id), tools: calls, toolCounts: toolCounts.get(id),
         provider: session.native.provider, sessionConnected, isCliReadonly: saved?.isCliReadonly ?? isCliReadonly,
-        ...(interrupt ? { interrupt } : {}), ...(activeSubagents?.length ? { activeSubagents } : {}) };
+        ...(options?.recoveryTurns ? { requireMessageEvidence: true } : {}),
+        ...(interrupt ? { interrupt } : {}), ...(activeSubagents?.length ? { activeSubagents } : {}),
+        ...(options?.guard ? { guard: options.guard } : {}) };
       if (isTerminalTurn(turn?.status) || !turn && (reply || message?.final || input.timing?.endedMs != null)) {
         const needsFinalization = await this.needsFinalization(input, replyMessages, scopedEvents, expiredFrom, candidates.has(id), options?.opaque);
         if (!needsFinalization || await this.finalizeTurnCard(input)) {
@@ -1166,5 +1176,23 @@ export class TurnCardDelivery {
       } else await this.renderStreamMessage(input);
     }
     return handled;
+  }
+
+  private async reconcileQuietTurn(key: SlotKey, guard: () => Promise<void>): Promise<void> {
+    this.cancel(key);
+    const attempt = this.attempt(key);
+    if (attempt && await this.deliveryState(attempt.view.delivery) === 'sent') {
+      const cardId = this.slot(key)?.card_id ?? await this.port.lookupMessageId?.(attempt.view.delivery);
+      await guard();
+      if (cardId && this.attempt(key)?.view.delivery === attempt.view.delivery) this.confirmCard(key, attempt, cardId);
+    }
+    const reply = this.replySlot(key);
+    if (reply && !reply.card_id && await this.deliveryState(reply.delivery_id) === 'sent') {
+      const cardId = await this.port.lookupMessageId?.(reply.delivery_id);
+      await guard();
+      if (cardId) this.db.prepare(`UPDATE channel_turn_reply_cards SET card_id=?
+        WHERE destination=? AND session_id=? AND binding_scope=? AND turn_id=? AND delivery_id=? AND card_id IS NULL`)
+        .run(cardId, ...key, reply.delivery_id);
+    }
   }
 }
