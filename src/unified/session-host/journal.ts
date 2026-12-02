@@ -505,6 +505,24 @@ export class SessionHostJournal {
     return this.db.prepare("SELECT 1 FROM operations WHERE state IN ('unknown', 'submitted') LIMIT 1").get() !== undefined;
   }
 
+  hasBlockingOperations(nowMs = Date.now(), staleUnknownQueryMs = 300_000): boolean {
+    if (this.db.prepare("SELECT 1 FROM operations WHERE state = 'submitted' LIMIT 1").get() !== undefined) return true;
+    if (this.db.prepare("SELECT 1 FROM operation_late_states WHERE state IN ('prepared', 'submitted', 'waiting_late_result') LIMIT 1").get() !== undefined) return true;
+    const cutoff = new Date(counter(nowMs, 'nowMs') - counter(staleUnknownQueryMs, 'staleUnknownQueryMs')).toISOString();
+    const staleSafeKinds = [...GC_QUERY_KINDS, 'resume'];
+    const placeholders = staleSafeKinds.map(() => '?').join(', ');
+    return this.db.prepare(`SELECT 1 FROM operations o
+      LEFT JOIN operation_late_states l ON l.operation_id = o.operation_id
+      WHERE o.state = 'unknown'
+        AND COALESCE(l.state, '') <> 'unknown_escalated'
+        AND NOT (o.kind IN (${placeholders}) AND o.updated_at <= ? AND strftime('%Y-%m-%dT%H:%M:%fZ', o.updated_at) = o.updated_at)
+      LIMIT 1`).get(...staleSafeKinds, cutoff) !== undefined;
+  }
+
+  getAckedSeq(): number {
+    return counter(this.getState('ackedSeq') ?? 0, 'ackedSeq');
+  }
+
   getState(key: string): unknown {
     const row = this.db.prepare('SELECT value_json FROM host_state WHERE key = ?').get(key);
     return row ? parseJson(String(row.value_json)) : undefined;

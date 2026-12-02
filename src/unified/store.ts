@@ -637,7 +637,13 @@ export class UnifiedStore {
       if (params.subscription && this.connectionGeneration(sessionId) !== params.subscription.epoch) {
         return fail('control_conflict', 'hosted epoch does not match connection generation');
       }
-      if (snapshot && params.coldAttachment) {
+      const snapshotProvesIdle = Boolean(
+        snapshot &&
+        snapshot.activeTurnId === null &&
+        snapshot.session?.status !== 'running' &&
+        !snapshot.turns.some(turn => !isTerminalTurn(turn.status)),
+      );
+      if (snapshot && (params.coldAttachment || snapshotProvesIdle)) {
         for (const turn of this.listTurns(sessionId)) {
           if (!isTerminalTurn(turn.status) && turn.turnId !== snapshot.activeTurnId) this.failPreviousHostedTurn(turn);
         }

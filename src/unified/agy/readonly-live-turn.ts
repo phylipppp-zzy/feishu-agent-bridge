@@ -21,6 +21,12 @@ import {
   type AgySummariesDefaultPair,
 } from './catalog-types.js';
 import { readDispatchJobsForConversation } from './delegated-status.js';
+import {
+  defaultAgyConversationsDir,
+  readAgyNativeStepActivity,
+  scanAgySessionHolders,
+  type AgySessionHolder,
+} from './process-guard.js';
 
 const READONLY_TAIL_BYTES = 128 * 1024;
 const READONLY_VIEW_CACHE_MAX_ENTRIES = 256;
@@ -34,6 +40,8 @@ export interface ReadonlyLiveTurnView {
   tools: ToolProgress[];
   activeSubagents: SessionSubagentActivity[];
   contextUsage?: ContextUsageInfo | null;
+  holder?: AgySessionHolder | null;
+  nativeActiveSteps?: number;
   signature: string;
 }
 
@@ -42,8 +50,10 @@ export interface ReadonlyAgyLiveTurnOptions {
   summariesDefaultPair?: AgySummariesDefaultPair;
   brainDir?: string;
   brainDirs?: readonly string[];
+  conversationsDir?: string;
   appDataDir?: string;
   dispatchScratchDir?: string;
+  scanHolders?: () => Map<string, AgySessionHolder[]>;
 }
 
 const readonlyViewCache = new Map<string, { fingerprint: string; view: ReadonlyLiveTurnView | null }>();
@@ -180,6 +190,11 @@ export function readReadonlyAgyLiveTurn(
   });
   activeSubagents.push(...dispatchJobs);
 
+  const conversationsDir = options.conversationsDir ?? defaultAgyConversationsDir(options.brainDir);
+  const nativeSteps = readAgyNativeStepActivity(conversationId, conversationsDir);
+  const holders = (options.scanHolders ? options.scanHolders() : scanAgySessionHolders(conversationsDir)).get(conversationId) ?? [];
+  const primaryHolder = holders.find(h => h.kind === 'external_cli') ?? holders[0] ?? null;
+
   const sources = safeTranscriptTailSources(conversationId, {
     ...(options.brainDir !== undefined ? { brainDir: options.brainDir } : {}),
     ...(options.brainDirs !== undefined ? { brainDirs: options.brainDirs } : {}),
@@ -193,6 +208,8 @@ export function readReadonlyAgyLiveTurn(
   const fingerprint = JSON.stringify([
     canonicalProject, project, rootRow.status, rootRow.not_fully_idle, rootRow.step_count,
     rootRow.last_modified_time, rootRow.last_user_input_step_index, staleByAge, stableSubagents,
+    primaryHolder ? [primaryHolder.kind, primaryHolder.pid, primaryHolder.tty] : null,
+    nativeSteps ? [nativeSteps.activeStepCount, nativeSteps.latestActiveStatus, nativeSteps.maxIdx] : null,
     first.done ? null : [first.value.path, first.value.fingerprint],
   ]);
   const cached = readonlyViewCache.get(conversationId);
@@ -299,7 +316,11 @@ export function readReadonlyAgyLiveTurn(
     && !sawTrailingUnresolvedCalls
     && (lastRowWasFinalTextOnly || staleByAge);
   const summaryRunning = rootStatusActive || (rootNotFullyIdle && !staleIdleFlag);
-  const running = summaryRunning || hasActiveSubagent || (sawTrailingUnresolvedCalls && !lastRowWasFinalTextOnly);
+  const nativeHasActiveSteps = nativeSteps !== null && nativeSteps.activeStepCount > 0;
+  const nativeProvenIdle = nativeSteps !== null && nativeSteps.activeStepCount === 0 && !primaryHolder && !hasActiveSubagent;
+  const running = nativeProvenIdle
+    ? false
+    : (Boolean(primaryHolder) && nativeHasActiveSteps) || summaryRunning || hasActiveSubagent || (sawTrailingUnresolvedCalls && !lastRowWasFinalTextOnly);
   if (latestThinking) {
     tools.unshift({
       turnId: anchorId,
@@ -309,7 +330,7 @@ export function readReadonlyAgyLiveTurn(
       summary: formatThinkingSummary(latestThinking),
     });
   }
-  if (!running && !tools.length && !activeSubagents.length && !rows.length) {
+  if (!running && !primaryHolder && !tools.length && !activeSubagents.length && !rows.length) {
     if (cacheable) cacheReadonlyView(conversationId, fingerprint, null);
     return null;
   }
@@ -317,7 +338,7 @@ export function readReadonlyAgyLiveTurn(
   const contextUsage = extractAgyContextUsageFromRows(rows);
   const previewText = running ? interimTexts.join('\n\n') : '';
   const state = running ? 'running' : 'idle';
-  const signature = payloadDigest([anchorId, state, previewText, tools, stableSubagents, contextUsage]);
+  const signature = payloadDigest([anchorId, state, previewText, tools, stableSubagents, contextUsage, primaryHolder?.kind ?? null, primaryHolder?.pid ?? null]);
   const view: ReadonlyLiveTurnView = {
     state,
     anchorId,
@@ -326,6 +347,8 @@ export function readReadonlyAgyLiveTurn(
     tools,
     activeSubagents,
     ...(contextUsage ? { contextUsage } : {}),
+    holder: primaryHolder,
+    ...(nativeSteps ? { nativeActiveSteps: nativeSteps.activeStepCount } : {}),
     signature,
   };
   if (cacheable) cacheReadonlyView(conversationId, fingerprint, view);

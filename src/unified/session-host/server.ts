@@ -49,6 +49,7 @@ export interface RunnerCommand {
 }
 export interface RunnerContext {
   getState(): RunnerState;
+  getSeq?(): number;
   emit(observation: unknown, options?: { durable?: boolean; terminal?: boolean; state?: RunnerState }): number;
   setState(state: RunnerState): void;
   bindNativeSession(nativeSessionId: string): HostRef;
@@ -59,6 +60,8 @@ export interface SessionHostRunner {
   readonly capabilities: unknown;
   refreshBeforeAttach?(): void;
   start?(context: RunnerContext): void | Promise<void>;
+  onAcked?(ackedSeq: number): void;
+  onIdleCheck?(nowMs: number, ackedSeq: number): void;
   validateCommand?(command: RunnerCommand): void;
   execute(command: RunnerCommand, context: RunnerContext): unknown | Promise<unknown>;
   stop?(): void | Promise<void>;
@@ -79,6 +82,7 @@ export interface SessionHostServerOptions {
   snapshotPageBytes?: number;
   heartbeatMs?: number;
   idleTimeoutMs?: number;
+  staleUnknownQueryMs?: number;
   bindNativeSession?: (nativeSessionId: string) => HostRef;
   onState?: (state: InstanceState) => void;
   isReleaseRetired?: () => boolean;
@@ -133,6 +137,7 @@ export class SessionHostServer {
   private readonly snapshotPageBytes: number;
   private readonly heartbeatMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly staleUnknownQueryMs: number;
   private seq: number;
   private ref: HostRef | null;
   private state: RunnerState;
@@ -158,6 +163,7 @@ export class SessionHostServer {
     this.snapshotPageBytes = Math.min(MAX_SNAPSHOT_PAGE_BYTES, counter(options.snapshotPageBytes ?? MAX_SNAPSHOT_PAGE_BYTES, 'snapshotPageBytes', 1));
     this.heartbeatMs = counter(options.heartbeatMs ?? 5000, 'heartbeatMs', 1);
     this.idleTimeoutMs = counter(options.idleTimeoutMs ?? 30 * 60 * 1000, 'idleTimeoutMs', 1);
+    this.staleUnknownQueryMs = counter(options.staleUnknownQueryMs ?? 300_000, 'staleUnknownQueryMs');
     const journal = options.journal;
     const previousState = journal.getState('snapshot');
     this.state = previousState === undefined ? { ...idleRunnerState } : parseRunnerState(previousState);
@@ -173,6 +179,7 @@ export class SessionHostServer {
     });
     this.context = {
       getState: () => parseRunnerState(parseJson(json(this.state))),
+      getSeq: () => this.seq,
       emit: (observation, settings) => this.publish(observation, settings),
       setState: state => this.setState(state),
       bindNativeSession: nativeId => this.bindNativeSession(nativeId),
@@ -224,7 +231,9 @@ export class SessionHostServer {
       this.enqueue(() => {
         try {
           if (this.closing) return;
-          this.options.journal.escalateExpiredLateOperations(Date.now());
+          const nowMs = Date.now();
+          this.options.journal.escalateExpiredLateOperations(nowMs);
+          this.options.runner.onIdleCheck?.(nowMs, this.options.journal.getAckedSeq());
           const now = performance.now();
           if (this.canRetire() && (this.isRetired() || now - this.lastWork >= this.idleTimeoutMs)) {
             this.startClose();
@@ -277,6 +286,10 @@ export class SessionHostServer {
     return this.retirementBlocker() === null;
   }
 
+  getRetirementBlocker(): string | null {
+    return this.retirementBlocker();
+  }
+
   close(): Promise<void> {
     this.enqueue(() => this.startClose());
     return this.closed;
@@ -315,7 +328,7 @@ export class SessionHostServer {
     if (this.state.pendingWakeup) return 'pending wakeup';
     if (this.state.pendingSubagent) return 'pending subagent';
     if (this.state.residual !== 'none') return 'residual ' + this.state.residual;
-    if (this.options.journal.hasUnknownOperations()) return 'unknown operation outcome';
+    if (this.options.journal.hasBlockingOperations(Date.now(), this.staleUnknownQueryMs)) return 'unknown operation outcome';
     if (this.options.journal.hasUnackedTerminal()) return 'unacked terminal state';
     return null;
   }
@@ -560,6 +573,7 @@ export class SessionHostServer {
         }
         const ackedSeq = this.options.journal.ackUpTo(this.options.instanceId, seq);
         if (lease.snapshot && seq >= lease.snapshot.pages[0]!.barrierSeq) delete lease.snapshot;
+        this.options.runner.onAcked?.(ackedSeq);
         this.reply(peer, id, { ackedSeq });
         this.retireIfReady();
         break;
