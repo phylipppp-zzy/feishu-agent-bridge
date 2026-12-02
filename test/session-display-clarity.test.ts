@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { Capabilities, Operation, Session, SessionSnapshot } from '../src/unified/contracts.js';
 import type { UnifiedService } from '../src/unified/adapter.js';
 import { sessionCard, type ChannelCard } from '../src/unified/feishu-cards.js';
@@ -11,7 +12,11 @@ import { FeishuChannel, type FeishuPort } from '../src/unified/feishu-channel.js
 import { buildSessionPanel } from '../src/unified/feishu-session-panel.js';
 import { UnifiedStore } from '../src/unified/store.js';
 import { TOPIC_TITLE_SCHEMA, syncTopicRootTitle, topicRootCard } from '../src/unified/topic-title-sync.js';
-import { readAgyNativeStepActivity } from '../src/unified/agy/process-guard.js';
+import { createCachedAgyHolderReader, readAgyNativeStepActivity, scanAgySessionHolders } from '../src/unified/agy/process-guard.js';
+import { readDelegatedSessionActivity } from '../src/unified/agy/delegated-status.js';
+import { hostCapabilities } from '../src/unified/session-host/protocol.js';
+import { TurnCardDelivery } from '../src/unified/turn-card-delivery.js';
+import { turnProcessCard } from '../src/unified/turn-progress-card.js';
 
 const avail = { status: 'available' as const };
 const unsup = { status: 'unsupported' as const, reason: 'read only' };
@@ -48,32 +53,108 @@ function makeReadOnlySession(overrides: Partial<Session> = {}): Session {
   });
 }
 
-test('topicRootCard shows controller, real status, short ID, queued count, and Beijing time', () => {
+test('topicRootCard shows controller, status and queued count', () => {
   const feishuIdle = topicRootCard(makeSession({ status: 'idle' }), null, { accessMode: 'interactive', externalHolder: null });
   assert.equal(feishuIdle.title, '🟢 实验状态展示优化');
   assert.match(feishuIdle.text, /^\*\*实验状态展示优化\*\*\nAntigravity · /);
-  assert.match(feishuIdle.text, /控制方：📱 飞书控制 · 会话 `12345678` · 最近活动 12-02 10:30/);
+  assert.match(feishuIdle.text, /控制方：📱 飞书控制$/);
 
   const feishuRunning = topicRootCard(makeSession({ status: 'running' }), null, { accessMode: 'interactive', externalHolder: null, queuedCount: 2 });
   assert.equal(feishuRunning.title, '🔵 实验状态展示优化');
   assert.equal(feishuRunning.template, 'blue');
-  assert.match(feishuRunning.text, /控制方：📱 飞书控制 · 会话 `12345678` · 排队 2 条/);
+  assert.match(feishuRunning.text, /控制方：📱 飞书控制 · 排队 2 条$/);
 
   const cliRunning = topicRootCard(makeReadOnlySession(), null, {
     accessMode: 'read_only', externalHolder: { pid: 4201, tty: '/dev/pts/9' }, externallyWorking: true,
   });
   assert.equal(cliRunning.title, '🔵 实验状态展示优化');
   assert.equal(cliRunning.template, 'blue');
-  assert.match(cliRunning.text, /终端运行中\n控制方：💻 CLI 终端控制（\/dev\/pts\/9） · 会话 `12345678`/);
+  assert.match(cliRunning.text, /终端运行中\n控制方：💻 CLI 终端控制$/);
 
   const cliIdle = topicRootCard(makeReadOnlySession(), null, {
     accessMode: 'read_only', externalHolder: { pid: 4201 }, externallyWorking: false,
   });
   assert.equal(cliIdle.title, '⚪ 实验状态展示优化');
-  assert.match(cliIdle.text, /终端空闲\n控制方：💻 CLI 终端控制（PID 4201）/);
+  assert.match(cliIdle.text, /终端空闲\n控制方：💻 CLI 终端控制$/);
 
   const unheld = topicRootCard(makeReadOnlySession(), null, { accessMode: 'read_only', externalHolder: null });
-  assert.match(unheld.text, /只读\n控制方：⚪ 未接管（发消息自动接入） · 会话 `12345678`/);
+  assert.match(unheld.text, /只读\n控制方：⚪ 未接管（发消息自动接入）$/);
+});
+
+test('background activity keeps the main conversation green or grey', () => {
+  const idle = topicRootCard(makeSession(), null, { activeBackgroundCount: 2 });
+  assert.match(idle.title, /^🟢 /u);
+  assert.equal(idle.template, 'green');
+  assert.match(idle.text, /空闲 · 后台 2 个任务运行中/);
+
+  const readOnly = makeReadOnlySession();
+  const unheld = topicRootCard(readOnly, null, { activeBackgroundCount: 2 });
+  assert.match(unheld.title, /^⚪ /u);
+  assert.equal(unheld.template, 'grey');
+  assert.match(unheld.text, /只读 · 后台 2 个任务运行中/);
+
+  const externalHolder = { pid: 4201 };
+  const cliIdle = topicRootCard(readOnly, null, { externalHolder, activeBackgroundCount: 2 });
+  assert.match(cliIdle.title, /^⚪ /u);
+  assert.equal(cliIdle.template, 'grey');
+  assert.match(cliIdle.text, /终端空闲 · 后台 2 个任务运行中/);
+  const cliRunning = topicRootCard(readOnly, null, { externalHolder, externallyWorking: true, activeBackgroundCount: 2 });
+  assert.equal(cliRunning.template, 'blue');
+  assert.doesNotMatch(cliRunning.text, /后台/);
+});
+
+test('FeishuChannel sync counts live background work and refreshes the root without new session events', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'topic-background-count-'));
+  const session = makeSession();
+  let statuses = ['running', 'CASCADE_RUN_STATUS_RUNNING', '', 'idle', 'completed', 'failed'];
+  let snapshots = 0;
+  const patches: ChannelCard[] = [];
+  const service = {
+    getSession: async () => session,
+    getSnapshot: async () => {
+      snapshots++;
+      return { cursor: 'cursor', value: { session, turns: [], interactions: [], messages: [] } };
+    },
+    subscribeEvents: async () => ({ status: 'events', cursor: 'cursor', events: [] }),
+  } as unknown as UnifiedService;
+  const port: FeishuPort = {
+    isTopicDestination: () => true,
+    rootMessageId: () => 'root-1',
+    send: async () => 'message-1',
+    update: async (_destination, _id, card) => { patches.push(card); },
+    sendFile: async () => {},
+  };
+  const channel = new FeishuChannel(service, port, async () => true, join(dir, 'channel.sqlite'), undefined, false, {
+    readActiveSubagents: async current => {
+      assert.equal(current.sessionId, session.sessionId);
+      return statuses.map((status, index) => ({ conversationId: String(index), agentName: 'Worker', status }));
+    },
+  });
+  t.after(() => { channel.close(); rmSync(dir, { recursive: true, force: true }); });
+  const destination = 'topic:background-count';
+  channel.importMigrationBinding(destination, {
+    destination, sessionId: session.sessionId, bindingId: 'background-binding', owner: { source: 'feishu', subject: 'u1' },
+  });
+
+  await channel.sync(destination);
+  assert.equal(snapshots, 1);
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0]!.template, 'green');
+  assert.match(patches[0]!.text, /空闲 · 后台 2 个任务运行中/);
+
+  statuses = ['', 'idle', 'completed', 'failed'];
+  await channel.sync(destination);
+  assert.equal(snapshots, 1);
+  assert.equal(patches.length, 2);
+  assert.doesNotMatch(patches[1]!.text, /后台/);
+  await channel.sync(destination);
+  assert.equal(patches.length, 2);
+
+  statuses = ['busy', 'completed'];
+  await channel.sync(destination);
+  assert.equal(snapshots, 1);
+  assert.equal(patches.length, 3);
+  assert.match(patches[2]!.text, /空闲 · 后台 1 个任务运行中/);
 });
 
 test('syncTopicRootTitle re-patches on controller switch but skips same-state upstream title churn', async () => {
@@ -107,7 +188,7 @@ test('syncTopicRootTitle re-patches on controller switch but skips same-state up
     accessMode: 'read_only', externalHolder: { pid: 9001, tty: '/dev/pts/4' }, externallyWorking: true,
   });
   assert.equal(patches.length, 2);
-  assert.match(patches[1]!.text, /CLI 终端控制（\/dev\/pts\/4）/);
+  assert.match(patches[1]!.text, /CLI 终端控制$/);
 
   // CLI turns idle -> re-patches
   await syncTopicRootTitle(db, port, 'topic:1', scope, makeReadOnlySession({ title: '初始标题' }), c => c, async () => {}, {
@@ -152,11 +233,120 @@ test('buildSessionPanel and sessionCard clearly show controller and real status 
 
   const cardCli = sessionCard(makeReadOnlySession(), 'read_only', undefined, { externalHolder: { pid: 77, tty: '/dev/pts/7' }, externallyWorking: true });
   assert.equal(cardCli.template, 'blue');
-  assert.match(cardCli.text, /终端运行中\n🎛️ 控制方：💻 CLI 终端控制（\/dev\/pts\/7） · 会话 `12345678` · 最近活动 12-02 10:30/);
+  assert.match(cardCli.text, /终端运行中\n🎛️ 控制方：💻 CLI 终端控制\n/);
 
   const cardFeishu = sessionCard(makeSession({ status: 'idle' }), 'interactive');
   assert.equal(cardFeishu.template, 'green');
-  assert.match(cardFeishu.text, /🎛️ 控制方：📱 飞书控制 · 会话 `12345678`/);
+  assert.match(cardFeishu.text, /🎛️ 控制方：📱 飞书控制\n/);
+});
+
+test('turn delivery advances elapsed time with content and skips elapsed-only patches', async t => {
+  const start = Date.parse('2026-12-02T02:30:00Z');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE channel_deliveries (delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+    CREATE TABLE channel_delivery_diagnostics (delivery_id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform_code INTEGER)`);
+  const cards: ChannelCard[] = [];
+  const delivery = new TurnCardDelivery(db, {} as UnifiedService, {
+    async send(_destination, card) { cards.push(card); return 'card'; },
+    async update(_destination, _id, card) { cards.push(card); },
+    async sendFile() {},
+  }, { async guard() {}, stamp: (_, card) => card, wake: () => {} });
+  t.after(() => { delivery.close(); db.close(); });
+  const input: Parameters<TurnCardDelivery['renderStreamMessage']>[0] = {
+    provider: 'agy', key: ['chat', 's', 'scope', 't'], sessionConnected: true,
+    turn: { turnId: 't', sessionId: 's', status: 'running', inputId: null, model: 'neon',
+      startedAt: new Date(start).toISOString(), endedAt: null, outputIds: [] },
+    tools: [{ turnId: 't', callId: 'lookup', tool: 'Read', phase: 'running', summary: 'Read' }],
+  };
+  await delivery.renderStreamMessage(input);
+  assert.equal(cards[0]?.footer, '10:30 开始 · 已用时 0秒');
+  t.mock.timers.tick(5000);
+  await delivery.renderStreamMessage(input);
+  assert.equal(cards.length, 1);
+  input.tools = [{ ...input.tools[0]!, phase: 'succeeded' }];
+  await delivery.renderStreamMessage(input);
+  assert.equal(cards[1]?.footer, '10:30 开始 · 已用时 5秒');
+});
+
+test('native child steps determine delegated activity and the process card shows time and default effort', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-child-activity-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const conversationsDir = join(dir, 'conversations');
+  mkdirSync(conversationsDir);
+  const summariesDbPath = join(dir, 'conversation_summaries.db');
+  const summaries = new DatabaseSync(summariesDbPath);
+  const child = new DatabaseSync(join(conversationsDir, 'child.db'));
+  t.after(() => { summaries.close(); child.close(); });
+  summaries.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER,
+    last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT,
+    project_id TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER,
+    battle_id TEXT, winning_conversation_id TEXT, not_fully_idle INTEGER, killed INTEGER,
+    last_user_input_time TEXT, last_user_input_step_index INTEGER, app_data_dir TEXT, group_id TEXT
+  )`);
+  const insertSummary = summaries.prepare('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+  const timestamp = new Date().toISOString();
+  const workspace = JSON.stringify([pathToFileURL(dir).href]);
+  insertSummary.run('parent', 'Parent', '', 1, timestamp, workspace, '', 'cli', '', '', '', 0, '', '', 0, 0, timestamp, 1, '', '');
+  insertSummary.run('child', 'Child', '', 1, timestamp, workspace, '', 'cli', '', 'Reviewer', 'parent', 1, '', '', 0, 0, timestamp, 1, '', '');
+  child.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (1, 3)');
+
+  const read = () => readDelegatedSessionActivity('parent', dir, { summariesDbPath, conversationsDir, dispatchScratchDir: join(dir, 'dispatch') });
+  const idle = read();
+  assert.deepEqual(idle.map(item => item.status), ['idle']);
+  const card = turnProcessCard({
+    provider: 'agy', status: 'running', schema: '2.0', message: undefined, tools: [], files: [],
+    startedAtMs: Date.parse('2026-12-02T02:30:00Z'), duration: 7000,
+    contextUsage: { model: 'gemini-4-neon', usedTokens: 100, maxTokens: 1000 },
+    activeSubagents: [...idle, { conversationId: 'unknown', agentName: 'Unknown', status: '' }],
+  });
+  assert.match(card.title, /neon medium/);
+  assert.equal(card.footer, '10:30 开始 · 已用时 7秒');
+  assert.match(card.text, /Reviewer（空闲）/);
+  assert.doesNotMatch(card.text, /活跃子代理|运行中/);
+
+  child.exec('INSERT INTO steps VALUES (2, 8)');
+  assert.deepEqual(read().map(item => item.status), ['running']);
+});
+
+test('AGY polling reuses unchanged SQLite reads and a 3-second holder snapshot', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-poll-budget-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const writer = new DatabaseSync(join(dir, 'child.db'));
+  t.after(() => writer.close());
+  writer.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (1, 3)');
+  const exec = t.mock.method(DatabaseSync.prototype, 'exec');
+  const nativeReads = () => exec.mock.calls.filter(call => call.arguments[0] === 'PRAGMA query_only = ON').length;
+  for (let i = 0; i < 10; i++) assert.equal(readAgyNativeStepActivity('child', dir)?.activeStepCount, 0);
+  assert.equal(nativeReads(), 1);
+  writer.exec('INSERT INTO steps VALUES (2, 8)');
+  assert.equal(readAgyNativeStepActivity('child', dir)?.activeStepCount, 1);
+  assert.equal(nativeReads(), 2);
+  writer.exec('PRAGMA journal_mode = WAL; INSERT INTO steps VALUES (3, 9)');
+  assert.equal(readAgyNativeStepActivity('child', dir)?.activeStepCount, 2);
+  writer.exec('INSERT INTO steps VALUES (4, 4)');
+  assert.equal(readAgyNativeStepActivity('child', dir)?.maxIdx, 4);
+  assert.equal(nativeReads(), 4);
+
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const proc = join(dir, 'proc');
+  const pidDir = join(proc, String(process.pid + 1));
+  mkdirSync(join(pidDir, 'fd'), { recursive: true });
+  const getCachedAgyHolders = createCachedAgyHolderReader(() => scanAgySessionHolders(dir, proc));
+  const first = getCachedAgyHolders();
+  writeFileSync(join(pidDir, 'cmdline'), 'agy\0');
+  symlinkSync(join(dir, 'child.db'), join(pidDir, 'fd', '3'));
+  t.mock.timers.tick(2999);
+  assert.equal(getCachedAgyHolders(), first);
+  assert.equal(first.size, 0);
+  t.mock.timers.tick(1);
+  assert.equal(getCachedAgyHolders().get('child')?.[0]?.kind, 'external_cli');
+});
+
+test('deployment advertises the subscription epoch capability from the host protocol', () => {
+  const deployScript = readFileSync('scripts/deploy-production.py', 'utf8');
+  assert.equal(/^CURRENT_STAGE3_CAPABILITIES = \('subscription_epoch',\)$/m.test(deployScript), hostCapabilities.subscription_epoch);
 });
 
 test('stale running AGY session reconciles before Feishu input and dispatches immediately as mode=new', async () => {

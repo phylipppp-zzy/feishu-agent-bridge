@@ -719,7 +719,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
       assert.equal(rt.store.listTurns(roSession.sessionId).length, 0, 'readonly projection must NEVER insert fake running turns into Core.turns');
       const liveCard = sent.find(s => /子代理与 Codex 状态/.test(s.card.text));
       assert.ok(liveCard, 'expected running readonly card with subagent/Codex status');
-      assert.equal(liveCard.card.title, 'Antigravity (CLI) · 进行中 · neon');
+      assert.equal(liveCard.card.title, 'Antigravity (CLI) · 进行中 · neon medium');
       assert.deepEqual(liveCard.card.headerTags, [{ text: '💻 CLI 运行', color: 'wathet' }]);
       assert.equal(liveCard.card.executionLog?.expanded, true);
       assert.match(liveCard.card.statusBanner ?? '', /缓存命中 90%/);

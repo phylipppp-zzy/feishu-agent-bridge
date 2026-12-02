@@ -29,7 +29,7 @@ RUNTIME_DIR = Path(f'/run/user/{os.getuid()}/fsh')
 DEPS_ROOT = RELEASES_ROOT.parent / 'deps'
 HOST_ENTRY = 'dist/src/unified/session-host/host-main.js'
 HOST_PROTOCOL = 1
-CURRENT_STAGE3_CAPABILITIES = ()
+CURRENT_STAGE3_CAPABILITIES = ('subscription_epoch',)
 STAGE3_CAPABILITIES = ('subscription_epoch', 'late_command_reconcile', 'clean_retirement')
 DEV_GUARD = Path('/home/zhangzy/.codex/skills/sapphire-dev-workflow/scripts/dev_guard.py')
 

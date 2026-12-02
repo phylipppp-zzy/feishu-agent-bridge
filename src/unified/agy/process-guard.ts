@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +12,14 @@ export interface AgyNativeStepActivity {
 }
 
 const TERMINAL_NATIVE_STEP_STATUSES = '3, 4, 5, 6, 7';
+const nativeStepCache = new Map<string, { fingerprint: string; activity: AgyNativeStepActivity }>();
+
+function nativeStepFingerprint(dbPath: string): string | null {
+  const db = statSync(dbPath, { throwIfNoEntry: false });
+  if (!db) return null;
+  const wal = statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+  return `${db.mtimeMs}:${db.size}/${wal ? `${wal.mtimeMs}:${wal.size}` : ''}`;
+}
 
 export function defaultAgyPresenceDir(conversationsDir: string = defaultAgyConversationsDir()): string {
   return join(dirname(resolve(expandHomePath(conversationsDir))), 'presence');
@@ -31,9 +39,16 @@ export function readAgyNativeStepActivity(
     return null;
   }
   const dbPath = join(resolve(expandHomePath(conversationsDir)), `${conversationId}.db`);
-  if (!existsSync(dbPath)) return null;
   let db: DatabaseSync | undefined;
   try {
+    const fingerprint = nativeStepFingerprint(dbPath);
+    if (fingerprint === null) {
+      nativeStepCache.delete(dbPath);
+      return null;
+    }
+    const cached = nativeStepCache.get(dbPath);
+    if (cached?.fingerprint === fingerprint) return cached.activity;
+    nativeStepCache.delete(dbPath);
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
     db.exec('PRAGMA query_only = ON');
     const summary = db.prepare('SELECT COUNT(*) AS total, MAX(idx) AS maxIdx FROM steps').get() as
@@ -46,12 +61,17 @@ export function readAgyNativeStepActivity(
       `SELECT status FROM steps WHERE status NOT IN (${TERMINAL_NATIVE_STEP_STATUSES}) ORDER BY idx DESC LIMIT 1`,
     ).get() as { status?: unknown } | undefined;
     const activeStepCount = Number(active?.cnt ?? 0);
-    return {
+    const activity = {
       activeStepCount: Number.isFinite(activeStepCount) ? activeStepCount : 0,
       latestActiveStatus: typeof latestActive?.status === 'number' ? latestActive.status : null,
       totalSteps: Number(summary?.total ?? 0) || 0,
       maxIdx: typeof summary?.maxIdx === 'number' ? summary.maxIdx : null,
     };
+    if (nativeStepFingerprint(dbPath) === fingerprint) {
+      if (nativeStepCache.size >= 512) nativeStepCache.delete(nativeStepCache.keys().next().value!);
+      nativeStepCache.set(dbPath, { fingerprint, activity });
+    }
+    return activity;
   } catch {
     return null;
   } finally {
@@ -149,6 +169,15 @@ export function createProcExternalAgyHolderDetector(
 export function formatExternalAgyHolderError(holder: ExternalAgyHolder): string {
   const ttyNote = holder.tty ? `，${holder.tty}` : '';
   return `本地终端 agy（PID ${holder.pid}${ttyNote}）正打开此会话，请等待当前任务完成并退出终端，或停止该终端进程后再在飞书继续。`;
+}
+
+export function createCachedAgyHolderReader(scan: () => Map<string, AgySessionHolder[]>): () => Map<string, AgySessionHolder[]> {
+  let cache: { at: number; holders: Map<string, AgySessionHolder[]> } | undefined;
+  return () => {
+    const now = Date.now();
+    if (!cache || now < cache.at || now - cache.at >= 3000) cache = { at: now, holders: scan() };
+    return cache.holders;
+  };
 }
 
 export function scanAgySessionHolders(

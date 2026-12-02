@@ -64,6 +64,7 @@ export function formatCompactModelBadge(model?: string | null, effort?: string |
   } else {
     shortModel = lower.replace(/^(?:gemini|claude)-/, '').replace(/-/g, ' ').trim();
   }
+  if (!parsedEffort && (/^gemini-/.test(lower) || /^(carbon|neon|hydrogen|argon)$/.test(lower))) parsedEffort = 'medium';
   const cleanEffort = /^(low|medium|high|xhigh|max)$/.test(parsedEffort) ? parsedEffort : '';
   return cleanEffort ? `${shortModel} ${cleanEffort}` : shortModel;
 }
@@ -104,6 +105,7 @@ export type TurnCardState = CardState & {
   isCliReadonly?: boolean | undefined;
   sessionConnected?: boolean | undefined;
   sessionId?: string | undefined;
+  startedAtMs?: number | null | undefined;
   completedAtMs?: number | null | undefined;
   stopAction?: ChannelCardAction | undefined;
   isWakeup?: boolean | undefined;
@@ -122,9 +124,9 @@ function formatRunningNote(active: readonly ToolProgress[]): string | undefined 
   return `⏳ 正在执行：${latest.summary}${extra}`;
 }
 
-function isSubagentActiveStatus(status: string): boolean {
+export function isSubagentActiveStatus(status: string): boolean {
   const s = status.trim().toLowerCase();
-  return !s || s === 'running' || s === 'queued' || s === 'busy' || s.includes('running');
+  return s === 'running' || s === 'queued' || s === 'busy' || s.includes('running');
 }
 
 function formatSubagentActivityLine(sub: SessionSubagentActivity): { active: boolean; line: string } {
@@ -137,13 +139,15 @@ function formatSubagentActivityLine(sub: SessionSubagentActivity): { active: boo
   const detailParts: string[] = [];
   if (s === 'queued') detailParts.push('排队中');
   else if (active) detailParts.push('运行中');
-  else if (s === 'completed' || s === 'idle') detailParts.push('已完成');
+  else if (s === 'completed') detailParts.push('已完成');
+  else if (s === 'idle') detailParts.push('空闲');
+  else if (!s || s === 'unknown') detailParts.push('状态未知');
   else if (s === 'timed_out') detailParts.push('已超时');
   else if (s === 'cancelled') detailParts.push('已取消');
   else detailParts.push('失败');
   if (elapsed) detailParts.push(elapsed);
   if (active && sub.activity?.trim()) detailParts.push(escapeCardMarkdown(sub.activity.trim()));
-  const icon = active ? '⏳' : (s === 'completed' || s === 'idle') ? '✓' : s === 'cancelled' ? '—' : '✗';
+  const icon = active ? '⏳' : s === 'completed' ? '✓' : !s || s === 'unknown' || s === 'idle' || s === 'cancelled' ? '—' : '✗';
   if (sub.kind === 'dispatch_job') {
     const engineBadge = sub.engine === 'agy' ? '⚡ AGY' : '⚡ Codex';
     return {
@@ -327,6 +331,10 @@ export function turnProcessCard(state: TurnCardState): ChannelCard {
     const heading = isCompact ? '正在压缩上下文' : isWakeup ? '后台唤醒进行中' : '进行中';
     const statusBanner = formatContextStatusLine(contextUsage);
     const preview = replyPreview(state.message, false).text;
+    const timing = [
+      state.startedAtMs == null ? '' : `${formatClockTime(state.startedAtMs)} 开始`,
+      duration === null ? '' : `已用时 ${formatDuration(duration)}`,
+    ].filter(Boolean).join(' · ');
     const idleBody = isCompact ? '🗜️ 正在压缩对话上下文，请稍候…'
       : runningTools.some(tool => tool.tool === 'post_message' || tool.tool === 'read_board') ? '🐝 Swarm 多代理协作进行中…'
         : runningTools.some(tool => tool.tool === 'thinking') && !runningNote ? '🧠 正在深度思考…'
@@ -339,6 +347,7 @@ export function turnProcessCard(state: TurnCardState): ChannelCard {
       ...(headerTags ? { headerTags } : {}),
       ...(statusBanner ? { statusBanner } : {}),
       executionLog,
+      ...(timing ? { footer: timing } : {}),
       text: [delegatedStatus, preview].filter(Boolean).join('\n\n---\n\n') || idleBody,
       actions: !isCliReadonly && state.sessionConnected && state.stopAction ? [state.stopAction] : [],
     };
@@ -392,6 +401,7 @@ export function turnFinalReplyCard(state: TurnCardState): ChannelCard {
     `🔧 ${count} 步${failedCount ? `（失败 ${failedCount}）` : ''}`,
     duration === null ? '' : `⏱ ${formatDuration(duration)}`,
     `🕒 ${formatClockTime(state.completedAtMs ?? Date.now())}`,
+    state.startedAtMs == null ? '' : `${formatClockTime(state.startedAtMs)} 开始`,
     isCliReadonly ? '💻 电脑终端 CLI' : '',
   ].filter(Boolean).join(' · ');
   return {

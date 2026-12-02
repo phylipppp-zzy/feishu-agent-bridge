@@ -81,7 +81,7 @@ function fixture(t: TestContext) {
   return { root, core, hosts, gate, rollback: ['--target-release', legacy], target: ['--target-release', capable], legacy, capable };
 }
 
-test('every Stage 3 side table blocks legacy rollback, force and upgrade until settled', async t => {
+test('unsettled Stage 3 records block targets that lack the required capabilities', async t => {
   const { core, hosts, gate, rollback, target, legacy } = fixture(t);
   await gate(0, ...rollback);
   writeFileSync(join(legacy, 'generation.json'), '{}');
@@ -109,7 +109,8 @@ test('every Stage 3 side table blocks legacy rollback, force and upgrade until s
     const insert = database.prepare(`INSERT INTO ${table} VALUES (?)`);
     for (const state of [...active, null, '', 'future_state']) {
       insert.run(state);
-      for (const flags of [[], rollback, ['--force'], ['--force', ...rollback], ['--seamless']]) await gate(2, ...flags);
+      for (const flags of [[], ['--force'], ['--seamless']]) await gate(table === 'hosted_subscription_epochs' ? 0 : 2, ...flags);
+      for (const flags of [rollback, ['--force', ...rollback]]) await gate(2, ...flags);
       if (table.endsWith('retirements')) await gate(2, ...target, '--seamless');
       database.exec(`DELETE FROM ${table}`);
     }

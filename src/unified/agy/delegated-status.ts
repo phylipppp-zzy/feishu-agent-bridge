@@ -1,7 +1,8 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { SessionSubagentActivity } from '../turn-progress-card.js';
+import { readAgyNativeStepActivity } from './process-guard.js';
 import {
   isAncestorChainAuthorizedForProject,
   parseWorkspaceUris,
@@ -25,7 +26,6 @@ const MAX_PARENTS_BYTES = 4 * 1024 * 1024;
 const MAX_JOB_STATE_BYTES = 1024 * 1024;
 const MAX_SCAN_DIRS = 500;
 const RECENT_TERMINAL_WINDOW_MS = 10 * 60_000;
-const STALE_SUBAGENT_WINDOW_MS = 30 * 60_000;
 const DISPATCH_SNAPSHOT_TTL_MS = 1_500;
 const MAX_JOB_CACHE_ENTRIES = 512;
 const SAFE_BADGE_RE = /^[\w./:@-]{1,64}$/;
@@ -317,6 +317,7 @@ function readCachedJobState(jsPath: string): { js: Record<string, unknown>; mtim
 }
 
 export interface DelegatedStatusOptions {
+  conversationsDir?: string;
   summariesDbPath?: string;
   summariesDefaultPair?: AgySummariesDefaultPair;
   dispatchScratchDir?: string;
@@ -458,6 +459,8 @@ export function readDelegatedSessionActivity(
   const nowMs = options.nowMs ?? Date.now();
   const recentWindowMs = options.recentTerminalWindowMs ?? RECENT_TERMINAL_WINDOW_MS;
   const subagents: Array<{ active: boolean; sortMs: number; item: SessionSubagentActivity }> = [];
+  const conversationsDir = options.conversationsDir ??
+    (options.summariesDbPath ? join(dirname(options.summariesDbPath), 'conversations') : undefined);
   const descendantIds = new Set<string>();
   const blockedIds = new Set<string>();
 
@@ -496,12 +499,10 @@ export function readDelegatedSessionActivity(
 
     const modifiedIso = parseAgyTimestamp(row.last_modified_time);
     const modifiedMs = modifiedIso ? Date.parse(modifiedIso) : null;
-    const rawActive = ACTIVE_CASCADE_STATUSES.has(row.status) || isTruthyFlag(row.not_fully_idle);
-    const isStaleIdleFlag =
-      !ACTIVE_CASCADE_STATUSES.has(row.status)
-      && modifiedMs !== null
-      && nowMs - modifiedMs > STALE_SUBAGENT_WINDOW_MS;
-    const active = rawActive && !isStaleIdleFlag;
+    const summaryStatus = typeof row.status === 'string' ? row.status.trim() : '';
+    const checkSteps = !summaryStatus || ACTIVE_CASCADE_STATUSES.has(summaryStatus) || isTruthyFlag(row.not_fully_idle);
+    const native = checkSteps ? readAgyNativeStepActivity(row.conversation_id, conversationsDir) : null;
+    const active = native !== null && native.activeStepCount > 0;
 
     if (!active && (modifiedMs === null || nowMs - modifiedMs > recentWindowMs)) {
       continue;
@@ -511,7 +512,8 @@ export function readDelegatedSessionActivity(
       : (typeof row.title === 'string' && row.title.trim() ? row.title.trim() : row.conversation_id.slice(0, 8));
     const status = active
       ? 'running'
-      : (typeof row.status === 'string' && row.status.toUpperCase().includes('ERROR') ? 'failed' : 'completed');
+      : summaryStatus.toUpperCase().includes('ERROR') ? 'failed'
+        : native?.activeStepCount === 0 ? 'idle' : checkSteps ? 'unknown' : 'completed';
     subagents.push({
       active,
       sortMs: modifiedMs ?? 0,

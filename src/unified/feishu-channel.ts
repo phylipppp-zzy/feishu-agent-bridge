@@ -27,7 +27,7 @@ import { collectAgyStatusSnapshot, type AgyStatusSnapshot } from './agy/session-
 import { isTerminalTurn, readToolProgress } from './tool-progress.js';
 import type { AgySessionHolder } from './agy/process-guard.js';
 import type { ReadonlyLiveTurnView } from './agy/readonly-live-turn.js';
-import { formatCompactModelBadge, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
+import { formatCompactModelBadge, isSubagentActiveStatus, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
 import { buildArtifactTreeCard, buildProjectFilesCard } from './artifact-tree-card.js';
 import { inputConfirmationCard, needsOperationNotice, operationFromReceipt, patchOperationCard, pendingSessionAuthorization, publishOperationFeedback, suppressInputFailure, SUPPRESSED_COMPLETED_ACTIONS } from './feishu-operation-notices.js';
 import { BindingExpired, ReadAuthorizationRevoked, TOPIC_TITLE_SCHEMA, setCustomTopicTitle, syncTopicRootTitle } from './topic-title-sync.js';
@@ -1125,11 +1125,13 @@ export class FeishuChannel {
       const mode = this.accessMode(e.destination);
       const externalHolder = this.readExternalHolder(session);
       const queuedCount = await this.readQueuedCount(bound, mode);
+      const activeBackgroundCount = await this.readActiveBackgroundCount(session, externallyWorking);
       await syncTopicRootTitle(this.db, this.port, e.destination, executionScope, session, card => this.stampCard(e.destination, card), guard, {
         externallyWorking,
         accessMode: mode,
         externalHolder,
         ...(queuedCount !== undefined ? { queuedCount } : {}),
+        ...(activeBackgroundCount !== undefined ? { activeBackgroundCount } : {}),
       });
       await reply({ title: '话题标题已更新', text: `已将当前话题标题设为：**${escapeCardMarkdown(cleaned)}**`, actions: [] });
       return { status: 'completed', title: cleaned };
@@ -1350,6 +1352,16 @@ export class FeishuChannel {
       return undefined;
     }
   }
+  private async readActiveBackgroundCount(session: Session, externallyWorking: boolean): Promise<number | undefined> {
+    if (externallyWorking || (session.status !== 'idle' && session.status !== 'read_only') ||
+        !this.channelOptions.readActiveSubagents) return undefined;
+    try {
+      const tasks = await this.channelOptions.readActiveSubagents(session);
+      return tasks?.filter(task => isSubagentActiveStatus(task.status)).length;
+    } catch {
+      return undefined;
+    }
+  }
   private topicTitleIsRunning(destination: string, sessionId: string, scope: string): boolean {
     // The title table may still have the legacy schema until the first title sync.
     const row = this.db.prepare(
@@ -1368,17 +1380,20 @@ export class FeishuChannel {
         return buildSessionPanel(session,this.noticePanel(destination,sessionId,scope,session),await this.service.getWorkState(sessionId),externalHolder ? { externalHolder } : undefined);
       },
       (envelope,card,suffix,guard) => this.deliverOrUpdate(envelope,card,suffix,guard,false));
-    const syncTitle = async (snap: SessionSnapshot, liveRunning = false) => {
-      const externalHolder = this.readExternalHolder(snap.session);
+    const syncTitle = async (session: Session, externallyWorking: boolean) => {
+      const externalHolder = this.readExternalHolder(session);
       const queuedCount = await this.readQueuedCount(sessionId, row.access_mode);
+      const activeBackgroundCount = await this.readActiveBackgroundCount(session, externallyWorking);
+      await syncGuard();
       await syncTopicRootTitle(
-        this.db, this.port, destination, scope, snap.session,
+        this.db, this.port, destination, scope, session,
         card => this.stampCard(destination, card), syncGuard,
         {
-          externallyWorking: liveRunning || isExternallyWorking(snap),
+          externallyWorking,
           accessMode: row.access_mode,
           externalHolder,
           ...(queuedCount !== undefined ? { queuedCount } : {}),
+          ...(activeBackgroundCount !== undefined ? { activeBackgroundCount } : {}),
         },
       );
     };
@@ -1912,16 +1927,7 @@ export class FeishuChannel {
             const externallyWorking = session.status === 'read_only' && (liveRunning ||
               (this.topicTitleIsRunning(destination, sessionId, scope) &&
                 isExternallyWorking((await this.service.getSnapshot(sessionId)).value)));
-            const externalHolder = this.readExternalHolder(session);
-            const queuedCount = await this.readQueuedCount(sessionId, row.access_mode);
-            await syncGuard();
-            await syncTopicRootTitle(this.db, this.port, destination, scope, session,
-              card => this.stampCard(destination, card), syncGuard, {
-                externallyWorking,
-                accessMode: row.access_mode,
-                externalHolder,
-                ...(queuedCount !== undefined ? { queuedCount } : {}),
-              });
+            await syncTitle(session, externallyWorking);
             return reconcileReleasedReadonly(session);
           }
         }
@@ -1929,7 +1935,7 @@ export class FeishuChannel {
         for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
         const deliveryEvents = events.events;
         const liveRunning = await deliverMessages(snapshot.value, deliveryEvents);
-        await syncTitle(snapshot.value, liveRunning);
+        await syncTitle(snapshot.value.session, liveRunning || isExternallyWorking(snapshot.value));
         if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
         let retryCount=0; let firstRetry='';
         const visible=deliveryEvents.filter(event=>!eventTypes.length || eventTypes.includes(event.type));
@@ -1983,7 +1989,7 @@ export class FeishuChannel {
           saveCursor.run(destination, sessionId, snapshot.cursor, scope);
           this.db.exec('COMMIT');
         } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-        await syncTitle(snapshot.value);
+        await syncTitle(snapshot.value.session, isExternallyWorking(snapshot.value));
         for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
         return false;
       }
@@ -1991,7 +1997,8 @@ export class FeishuChannel {
         this.turnCards.baseline(scopeKey, snapshot.cursor, snapshot.value.messages);
         saveCursor.run(destination,sessionId,snapshot.cursor,scope);
       }
-      await syncTitle(snapshot.value, await deliverMessages(snapshot.value, []));
+      const liveRunning = await deliverMessages(snapshot.value, []);
+      await syncTitle(snapshot.value.session, liveRunning || isExternallyWorking(snapshot.value));
       if (await reconcileReleasedReadonly(snapshot.value.session)) return true;
       for (const i of snapshot.value.interactions) await this.interactionCards.render(destination,sessionId,i.interactionId,scope,allowWaiting);
       cursor = snapshot.cursor;

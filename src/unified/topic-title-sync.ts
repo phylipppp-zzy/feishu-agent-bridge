@@ -107,21 +107,15 @@ export interface TopicRootCardOptions {
   accessMode?: 'read_only' | 'interactive';
   externalHolder?: TopicExternalHolder | null;
   queuedCount?: number;
-}
-
-function formatBeijingShort(iso?: string | null): string | null {
-  if (!iso) return null;
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return null;
-  const bj = new Date(ts + 8 * 3600 * 1000);
-  return Number.isFinite(bj.getTime()) ? bj.toISOString().slice(5, 16).replace('T', ' ') : null;
+  activeBackgroundCount?: number;
 }
 
 function hasTopicDetailOptions(options?: TopicRootCardOptions): boolean {
   return options !== undefined && (
     options.accessMode !== undefined ||
     options.externalHolder !== undefined ||
-    options.queuedCount !== undefined
+    options.queuedCount !== undefined ||
+    options.activeBackgroundCount !== undefined
   );
 }
 
@@ -130,8 +124,7 @@ export function formatSessionControlSummary(
   options?: Pick<TopicRootCardOptions, 'externalHolder' | 'accessMode'>,
 ): string {
   if (options?.externalHolder) {
-    const holder = options.externalHolder.tty?.trim() || `PID ${options.externalHolder.pid}`;
-    return `💻 CLI 终端控制（${holder}）`;
+    return '💻 CLI 终端控制';
   }
   if (options?.accessMode === 'read_only') {
     return '⚪ 未接管（发消息自动接入）';
@@ -154,25 +147,25 @@ export function topicRootCard(
   const effectiveStatus: Session['status'] = session.status === 'read_only' && options?.externallyWorking ? 'running' : session.status;
   const effective = { ...session, status: effectiveStatus, ...(customTitle ? { title: customTitle } : {}) };
   const fullTitle = stripLegacyTitlePrefix(effective.title) || '未命名会话';
-  const template = sessionStatusTemplate(effectiveStatus);
+  const backgroundCount = options?.activeBackgroundCount ?? 0;
+  const showBackground = backgroundCount > 0 && !options?.externallyWorking &&
+    (effectiveStatus === 'idle' || effectiveStatus === 'read_only');
+  const template = showBackground && effectiveStatus === 'idle' ? 'green' : sessionStatusTemplate(effectiveStatus);
   const projectText = shortenHomePath(session.project);
-  const statusLabel = session.status === 'read_only' && options?.externallyWorking
+  const baseStatusLabel = session.status === 'read_only' && options?.externallyWorking
     ? '终端运行中'
     : session.status === 'read_only' && cliHeld
       ? '终端空闲'
       : sessionStatusLabel(session.status);
+  const statusLabel = showBackground ? `${baseStatusLabel} · 后台 ${backgroundCount} 个任务运行中` : baseStatusLabel;
   const providerLabel = providerDisplayLabel(session.native.provider);
   const metaLine = `${providerLabel} · \`${formatInlineCode(projectText)}\` · ${statusLabel}`;
   let text = `**${escapeCardMarkdown(fullTitle)}**\n${metaLine}`;
   if (hasTopicDetailOptions(options)) {
     const controlSummary = formatSessionControlSummary(session, options);
-    const shortId = session.native?.nativeSessionId?.trim().slice(0, 8) ?? '';
-    const updated = formatBeijingShort(session.updatedAt);
     const infoParts = [
       `控制方：${controlSummary}`,
-      ...(shortId ? [`会话 \`${formatInlineCode(shortId)}\``] : []),
       ...(options?.queuedCount && options.queuedCount > 0 ? [`排队 ${options.queuedCount} 条`] : []),
-      ...(updated ? [`最近活动 ${updated}`] : []),
     ];
     text = `${text}\n${infoParts.join(' · ')}`;
   }
@@ -298,14 +291,17 @@ export async function syncTopicRootTitle(
     const privacyMaskingTransition = !customTitle && isGenericSessionTitle(session.title) && Boolean(lastTitleCore) && !isGenericSessionTitle(lastTitleCore);
     const initialTitleTransition = !customTitle && Boolean(lastTitleCore) && isGenericSessionTitle(lastTitleCore) && !isGenericSessionTitle(session.title);
     const lastSubtitle = lastApplied?.synced_title.split('\n')[1] ?? '';
+    const backgroundSuffix = / · 后台 [1-9]\d* 个任务运行中$/u;
+    const sameBackground = lastSubtitle.match(backgroundSuffix)?.[0] === card.subtitle?.match(backgroundSuffix)?.[0];
     const lastExternallyWorking = lastSubtitle.endsWith(' · 终端运行中');
     const externallyWorking = session.status === 'read_only' && options?.externallyWorking === true;
     const hasDetails = hasTopicDetailOptions(options);
     const currentControl = hasDetails ? formatSessionControlSummary(session, options) : '';
     const lastControl = lastApplied?.synced_title.match(/^控制方：([^·\n]+)/mu)?.[1]?.trim() ?? '';
     if (!unsettled && lastApplied && sameSession && !privacyMaskingTransition && !initialTitleTransition &&
-        lastStatus === effectiveStatus && lastExternallyWorking === externallyWorking &&
+        lastStatus === effectiveStatus && lastExternallyWorking === externallyWorking && sameBackground &&
         lastControl === currentControl &&
+        !/^控制方：[^\n]* · (?:会话 |最近活动 )/mu.test(lastApplied.synced_title) &&
         lastApplied.synced_custom_title === normalizedCustom) return;
     if (row && row.retry_after > Date.now()) return;
 
