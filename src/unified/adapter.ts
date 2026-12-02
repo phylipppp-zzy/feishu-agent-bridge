@@ -96,6 +96,7 @@ export interface PlatformPort {
   detachHosted?(ref: NativeSessionRef): Promise<void>;
   setHostedGenerationOffset?(ref: NativeSessionRef, offset: { connection: number; control: number } | null): void;
   readHostedInputReceipt?(ref: NativeSessionRef, instanceId: string, operationId: string): string | null;
+  readHostedLateOperation?(ref: NativeSessionRef, instanceId: string, operationId: string): import('./session-host/journal.js').OperationLateRecord | undefined;
   readHostedReceipt?(ref: NativeSessionRef, instanceId: string, operationId: string): import('./session-host/journal.js').StoredOperation | undefined;
   setHostedObservationHandler?(handler: import('./session-host/hosted-port.js').HostedObservationHandler | undefined): void;
   setHostedDisconnectHandler?(handler: ((ref: NativeSessionRef) => void) | undefined): void;
@@ -116,7 +117,7 @@ export interface PlatformPort {
   discoverRunning?(cursor: string | null, limit: number): Promise<Page<Session>>;
   discoverNewer?(watermark:number,cursor:string|null,limit:number):Promise<Page<Session>>;
   read(ref: NativeSessionRef): Promise<SessionSnapshot>;
-  resume(ref: NativeSessionRef): Promise<PlatformAcknowledgement>;
+  resume(ref: NativeSessionRef, operationId?: string): Promise<PlatformAcknowledgement>;
   create(cwd: string, model: string | null, operationId?: string): Promise<PlatformAcknowledgement>;
   /** For input, nativeReference must be the resulting turn ID, or null if not provable. */
   input(ref: NativeSessionRef, mode: 'new' | 'steer', blocks: PlatformInputBlock[], guard: DispatchGuard, turnId?: string): Promise<PlatformAcknowledgement>;

@@ -24,6 +24,7 @@ export class EnrichedPort implements HostedContinuityPort {
   declare readonly detachHosted?: NonNullable<PlatformPort['detachHosted']>;
   declare readonly setHostedGenerationOffset?: NonNullable<PlatformPort['setHostedGenerationOffset']>;
   declare readonly readHostedInputReceipt?: NonNullable<PlatformPort['readHostedInputReceipt']>;
+  declare readonly readHostedLateOperation?: NonNullable<PlatformPort['readHostedLateOperation']>;
   declare readonly readHostedReceipt?: NonNullable<PlatformPort['readHostedReceipt']>;
   declare readonly setHostedObservationHandler?: NonNullable<PlatformPort['setHostedObservationHandler']>;
   declare readonly setHostedDisconnectHandler?: NonNullable<PlatformPort['setHostedDisconnectHandler']>;
@@ -39,7 +40,7 @@ export class EnrichedPort implements HostedContinuityPort {
     if ((base as HostedContinuityPort).hostedContinuity === true) {
       this.hostedContinuity = true;
       const attachments = new Map<string, { seq: number; observations: PlatformObservation[] }>();
-      for (const method of ['probe', 'setHostedGenerationOffset', 'readHostedInputReceipt', 'readHostedReceipt', 'hostedInstanceId'] as const) {
+      for (const method of ['probe', 'setHostedGenerationOffset', 'readHostedInputReceipt', 'readHostedReceipt', 'readHostedLateOperation', 'hostedInstanceId'] as const) {
         const call = base[method];
         if (call) Object.defineProperty(this, method, { value: call.bind(base) });
       }
@@ -191,7 +192,7 @@ export class EnrichedPort implements HostedContinuityPort {
   seedConnectionGeneration(minimum:number) { this.base.seedConnectionGeneration?.(minimum); }
   seedControlGeneration(ref:NativeSessionRef, minimum:number) { this.base.seedControlGeneration?.(ref,minimum); }
   requiresControlRecovery(ref:NativeSessionRef): boolean { return this.base.requiresControlRecovery?.(ref) === true; }
-  async resume(ref:NativeSessionRef) { await this.writable(ref); return this.base.resume(ref); }
+  async resume(...args: Parameters<PlatformPort['resume']>) { await this.writable(args[0]); return this.base.resume(...args); }
   create(...args:Parameters<PlatformPort['create']>) { return this.base.create(...args); }
   async input(...args:Parameters<PlatformPort['input']>) { await this.writable(args[0]); return this.base.input(...args); }
   async inspectTurnResidual(ref:NativeSessionRef,turnId:string) {if(!this.base.inspectTurnResidual) return {status:'unknown' as const,count:null,observedAt:null,complete:false,reason:'此provider未提供可信残留查询'};return this.base.inspectTurnResidual(ref,turnId);}

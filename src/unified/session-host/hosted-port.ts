@@ -1,3 +1,4 @@
+import { AgyAdapter, type LateLoadInfo } from '../agy/adapter.js';
 import { DEFAULT_LOAD_SESSION_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS } from '../agy/transport-common.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -11,9 +12,10 @@ import { isTerminalTurn, readToolProgress, type ToolProgress } from '../tool-pro
 import { SessionHostClient, type ClientOptions, type HostCursor, type HostEvent, type HostSnapshot } from './client.js';
 import { isStampedProcessAlive, SessionHostLauncher, type LauncherOptions } from './launcher.js';
 import {
-  commandDigest, counter, HostError, json, MAX_PAYLOAD_BYTES, object, privateDirectory, sameRef,
+  commandDigest, counter, errno, HostError, json, MAX_PAYLOAD_BYTES, object, privateDirectory, sameRef, sessionKey,
   sha256, string, writePrivateAtomic, type Fields, type HostCapabilities, type HostIdentity, type HostRef,
 } from './protocol.js';
+import { inspectReadOnly, SessionHostJournal } from './journal.js';
 import { SessionHostRegistry } from './registry.js';
 import {
   idleRunnerState, queryKinds, type RunnerCommand, type RunnerContext, type RunnerState, type SessionHostRunner,
@@ -122,6 +124,27 @@ export interface HostedPlatformPortOptions extends LauncherOptions {
 }
 
 const hostRef = (ref: NativeSessionRef): HostRef => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId];
+export function readHostedJournalKey(stateDir: string, ref: NativeSessionRef, currentInstanceId?: string): string | undefined {
+  const native = hostRef(ref);
+  try {
+    return inspectReadOnly(join(stateDir, 'session-host', 'registry.sqlite'), db => {
+      const matches = db.prepare(`SELECT k.host_key, k.create_operation_id, h.instance_id, h.state, h.protocol_version
+        FROM session_keys k LEFT JOIN host_instances h USING (host_key)
+        WHERE k.provider=? AND k.host_id=? AND k.service_id=? AND k.native_session_id=?`).all(...native);
+      const active = matches.filter(row => row.state !== null && row.state !== 'closed');
+      const bound = matches.filter(row => row.create_operation_id !== null);
+      if (active.length > 1 || (!active.length && bound.length > 1)) throw new HostError('identity_mismatch');
+      const current = active[0] ?? bound[0] ?? matches.find(row => row.host_key === sessionKey(native));
+      if (!current || (currentInstanceId !== undefined && current.instance_id !== currentInstanceId)) return undefined;
+      if (current.protocol_version !== null && current.protocol_version !== 1) throw new HostError('version_mismatch');
+      return string(current.host_key, 'host key');
+    }, true);
+  } catch (error) {
+    if (errno(error, 'ENOENT')) return undefined;
+    throw error;
+  }
+}
+
 function nativeRef(ref: HostRef): NativeSessionRef {
   const [provider, hostId, serviceId, nativeSessionId] = ref;
   if (provider !== 'agy' && provider !== 'claude' && provider !== 'codex') throw new HostError('identity_mismatch');
@@ -515,6 +538,7 @@ export class HostedPlatformPort implements PlatformPort {
 
   private async route(
     ref: NativeSessionRef, kind: Method, args: Fields = {}, guard?: DispatchGuard, attachment: Uint8Array | null = null,
+    operationId = guard?.operationId ?? randomUUID(),
   ): Promise<PlatformAcknowledgement> {
     const tuple = this.verifyRef(ref);
     guard?.assertCurrent();
@@ -525,7 +549,7 @@ export class HostedPlatformPort implements PlatformPort {
     const translator = this.translator(ref);
     const nativeGuard = guard && (translator?.guard(guard) ?? guard);
     if (translator && kind === 'respond') args = { ...args, interaction: translator.respondInteraction(args.interaction as Interaction) };
-    const receipt = await this.invoke<PlatformAcknowledgement>(link, guard?.operationId ?? randomUUID(), kind,
+    const receipt = await this.invoke<PlatformAcknowledgement>(link, operationId, kind,
       { ...args, ...(nativeGuard ? dispatchArgs(nativeGuard) : {}) }, attachment);
     return translator ? translator.receipt(receipt) : receipt;
   }
@@ -554,10 +578,19 @@ export class HostedPlatformPort implements PlatformPort {
     const translator = this.translator(ref);
     return translator ? translator.sessionSnapshot(snapshot) : snapshot;
   }
-  async resume(ref: NativeSessionRef) {
-    const acknowledgement = await this.route(ref, 'resume');
-    const link = this.connected(this.verifyRef(ref));
-    if (link) link.nativeActive = true;
+  readHostedLateOperation(ref: NativeSessionRef, instanceId: string, operationId: string) {
+    this.verifyRef(ref);
+    const key = readHostedJournalKey(this.options.stateDir, ref, instanceId);
+    const record = key === undefined ? undefined : SessionHostJournal.readLateOperationReadOnly(this.options.stateDir, key, operationId);
+    return record?.instanceId === instanceId ? record : undefined;
+  }
+
+  async resume(ref: NativeSessionRef, operationId?: string) {
+    const tuple = this.verifyRef(ref);
+    const link = this.connected(tuple);
+    const acknowledgement = await this.route(ref, 'resume', {}, undefined, null, operationId);
+    if (!link || link !== this.connected(tuple)) throw contractError('outcome_unknown', 'host changed during resume');
+    link.nativeActive = true;
     return acknowledgement;
   }
   input(ref: NativeSessionRef, mode: 'new' | 'steer', blocks: PlatformInputBlock[], guard: DispatchGuard, turnId?: string) {
@@ -655,6 +688,11 @@ export interface NativeRunnerState {
   residualUnknown?: boolean;
 }
 
+function isRecordedLoadTimeout(error: unknown): boolean {
+  const value = error as { code?: unknown; message?: unknown } | null;
+  return value?.code === 'outcome_unknown' && value.message === 'ACP request timed out: session/load';
+}
+
 const guardedCommands = new Set(['input', 'interrupt', 'respond', 'updateSettings', 'control', 'archive']);
 const readCommands = new Set(['resume', 'snapshot', ...queryKinds]);
 const isPending = (interaction: Interaction) =>
@@ -679,12 +717,60 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   private connectionGeneration: number | null = null;
   private subscriptionId: string | undefined;
   private loadingSubscription = false;
+  private stopping = false;
+  private lateResume?: { operationId: string; wireDigest: string; businessDigest: string | undefined;
+    persisted: boolean; persistFailed?: boolean; settled: boolean; resolve: (receipt: PlatformAcknowledgement) => void; reject: (error: unknown) => void };
   private lostWork = false;
   private lastState?: string;
 
-  constructor(protected readonly adapter: PlatformPort, ref?: NativeSessionRef) {
+  constructor(protected readonly adapter: PlatformPort, ref?: NativeSessionRef, private readonly lateLoad?: {
+    authorize?: (ref: NativeSessionRef, info: LateLoadInfo) => boolean | Promise<boolean>;
+    ledger?: { journal: SessionHostJournal; instanceId: string };
+  }) {
     this.ref = ref ?? null;
     this.steer = adapter.provider === 'codex' ? 'available' : 'unsupported';
+    if (lateLoad && adapter instanceof AgyAdapter) {
+      const current = (ref: NativeSessionRef, info: LateLoadInfo) => !this.stopping && !!this.context && !!this.ref &&
+        sameRef(hostRef(this.ref), hostRef(ref)) && this.lateResume?.operationId === info.operationId &&
+        !this.subscriptionId && !this.loadingSubscription;
+      const settle = (info: LateLoadInfo, receipt?: PlatformAcknowledgement, reason?: string) => {
+        const pending = this.lateResume;
+        if (!pending || pending.operationId !== info.operationId) return;
+        pending.settled = true;
+        if (this.stopping || !this.context || reason === 'adapter closed' || pending.persistFailed) {
+          pending.reject(contractError('outcome_unknown', 'late load persistence unavailable'));
+          return;
+        }
+        const providerRejection = { code: 'control_conflict', message: reason };
+        const ledger = lateLoad.ledger, record = ledger?.journal.getLateOperation(pending.operationId);
+        if (ledger && record?.instanceId === ledger.instanceId && record.kind === 'resume' &&
+            record.wireDigest === pending.wireDigest && record.businessDigest === pending.businessDigest &&
+            (record.state === 'submitted' || record.state === 'waiting_late_result' || (receipt && record.state === 'unknown_escalated'))) {
+          ledger.journal.reconcileLateOperation({ ...record, state: receipt ? 'reconciled' : 'rejected',
+            evidence: receipt ?? providerRejection, v1Receipt: receipt ?? { providerRejection } });
+        }
+        if (receipt) pending.resolve(receipt);
+        else pending.reject(contractError('control_conflict', reason));
+      };
+      adapter.setLateLoadAdoption({
+        authorize: async (ref, info) => current(ref, info) &&
+          (!lateLoad.authorize || await lateLoad.authorize(ref, info)) && current(ref, info),
+        onAdopted: (ref, receipt, info) => {
+          const pending = this.lateResume;
+          if (!pending || pending.operationId !== info.operationId || !pending.persisted || this.stopping ||
+              !this.context || !adapter.hasActiveNativeSession(ref)) {
+            if (pending) pending.persistFailed = true;
+            throw contractError('temporarily_unavailable', 'late connection was not persisted');
+          }
+          try { settle(info, receipt); }
+          catch (error) { pending.persistFailed = true; throw error; }
+        },
+        onCleanup: (_ref, reason, info) => {
+          try { settle(info, undefined, reason); }
+          catch (error) { this.lateResume?.reject(error); }
+        },
+      });
+    }
   }
 
   start(context: RunnerContext): void {
@@ -736,15 +822,15 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
     this.updateContinuity(state, encoded);
   }
 
-  private observe(observation: PlatformObservation, fromCreate = false): void {
+  private observe(observation: PlatformObservation, fromCreate = false): boolean {
     // AGY transcript reads can emit warnings and enrich messages synchronously.
     // Query-produced data belongs in the reply. Independent live observations keep their normal path.
-    if (this.readingQuery.getStore()?.active) return;
+    if (this.stopping || this.readingQuery.getStore()?.active) return false;
     if (this.creating) {
       this.creating.push(observation);
-      return;
+      return false;
     }
-    if (!this.ref || !sameRef(hostRef(observation.ref), hostRef(this.ref)) || !this.context) return;
+    if (!this.ref || !sameRef(hostRef(observation.ref), hostRef(this.ref)) || !this.context) return false;
     if (observation.type === 'connection') {
       // Providers emit this on native load, including loads on the existing transport.
       if (!fromCreate && !this.loadingSubscription) this.subscriptionId = randomUUID();
@@ -770,10 +856,12 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
       (observation.type === 'message' && observation.message.final) ||
       (observation.type === 'interaction' && !isPending(observation.interaction));
     try { this.context.emit(observation, { terminal, state }); } catch (error) {
-      if (error instanceof HostError && error.code === 'temporarily_unavailable') return;
+      if (error instanceof HostError && error.code === 'temporarily_unavailable') return false;
       throw error;
     }
+    if (this.lateResume && observation.type === 'connection') this.lateResume.persisted = true;
     this.updateContinuity(state, json(state));
+    return true;
   }
 
   private updateContinuity(state: HostedRunnerState, encoded: string): void {
@@ -959,7 +1047,34 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
           ...(generation === null ? {} : { connectionGeneration: generation }) };
       }
       await this.connectProvider();
-      const acknowledgement = await this.loadSubscription(ref, () => adapter.resume(ref));
+      const { operationId } = command;
+      const load = () => adapter.resume(ref, operationId);
+      let acknowledgement: PlatformAcknowledgement;
+      if (this.lateLoad && adapter instanceof AgyAdapter) {
+        if (this.lateResume) throw contractError('busy', 'another resume is pending');
+        const ledger = this.lateLoad.ledger, record = ledger?.journal.getLateOperation(operationId);
+        const wireDigest = commandDigest(kind, args, command.attachment);
+        const deferred = new Promise<PlatformAcknowledgement>((resolve, reject) => {
+          this.lateResume = { operationId, wireDigest, businessDigest: record?.businessDigest,
+            persisted: false, settled: false, resolve, reject };
+        });
+        void deferred.catch(() => {}); // Cleanup can reject before the original ACP call unwinds.
+        const pending = this.lateResume!;
+        try {
+          acknowledgement = await load();
+        } catch (error) {
+          if (!isRecordedLoadTimeout(error) || (!pending.settled && !adapter.hasPendingLateLoad(ref, operationId))) throw error;
+          if (ledger && record?.instanceId === ledger.instanceId && record.kind === kind && record.wireDigest === wireDigest &&
+              ledger.journal.getLateOperation(operationId)?.state === 'submitted') {
+            ledger.journal.markLateOperationWaiting(operationId);
+          }
+          acknowledgement = await deferred;
+        } finally {
+          delete this.lateResume;
+        }
+      } else {
+        acknowledgement = await this.loadSubscription(ref, load);
+      }
       this.connectionGeneration = acknowledgement.connectionGeneration ?? this.connectionGeneration;
       // History is a baseline. Observations received while reading take precedence.
       try { this.mergeHistory(await adapter.read(ref)); } catch { /* Live observations still form a usable snapshot. */ }
@@ -1022,6 +1137,7 @@ export abstract class AdapterSessionHostRunner implements SessionHostRunner {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     delete this.context;
     this.unsubscribe?.();
     await this.adapter.close?.();

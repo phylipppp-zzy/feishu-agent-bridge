@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import type { HostedContinuityPort, PlatformAcknowledgement, PlatformObservation, PlatformPort } from './adapter.js';
 import { messageEvidenceDigest, payloadDigest, type NativeSessionRef, type Session, type SessionSnapshot, type Turn } from './contracts.js';
 import { contractError } from './errors.js';
-import { createHostedV1Translator, HostedPlatformPort, type HostedGenerationOffset, localHostedRead, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
-import { errno, HostError, sameRef, sessionKey, string } from './session-host/protocol.js';
-import { inspectReadOnly, SessionHostJournal } from './session-host/journal.js';
+import { createHostedV1Translator, HostedPlatformPort, type HostedGenerationOffset, localHostedRead, readHostedJournalKey, type HostedAttachment, type HostedLiveSnapshot, type HostedObservationHandler, type HostedPlatformPortOptions } from './session-host/hosted-port.js';
+import { sameRef } from './session-host/protocol.js';
+import { SessionHostJournal } from './session-host/journal.js';
 
 const tuple = (ref: NativeSessionRef) => [ref.provider, ref.hostId, ref.serviceId, ref.nativeSessionId] as const;
 
@@ -68,25 +67,7 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
     return port;
   };
   const readReceipt = (ref: NativeSessionRef, instanceId: string, operationId: string) => {
-    const native = tuple(ref);
-    let key: string | undefined;
-    try {
-      key = inspectReadOnly(join(options.stateDir, 'session-host', 'registry.sqlite'), db => {
-        const matches = db.prepare(`SELECT k.host_key, k.create_operation_id, h.instance_id, h.state, h.protocol_version
-          FROM session_keys k LEFT JOIN host_instances h USING (host_key)
-          WHERE k.provider=? AND k.host_id=? AND k.service_id=? AND k.native_session_id=?`).all(...native);
-        const active = matches.filter(row => row.state !== null && row.state !== 'closed');
-        const bound = matches.filter(row => row.create_operation_id !== null);
-        if (active.length > 1 || (!active.length && bound.length > 1)) throw new HostError('identity_mismatch');
-        const current = active[0] ?? bound[0] ?? matches.find(row => row.host_key === sessionKey(native));
-        if (current?.instance_id !== instanceId) return undefined;
-        if (current.protocol_version !== 1) throw new HostError('version_mismatch');
-        return string(current.host_key, 'host key');
-      }, true);
-    } catch (error) {
-      if (errno(error, 'ENOENT')) return undefined;
-      throw error;
-    }
+    const key = readHostedJournalKey(options.stateDir, ref, instanceId);
     const operation = key === undefined ? undefined : SessionHostJournal.readOperationReadOnly(options.stateDir, key, operationId);
     const offset = offsets.get(keyFor(ref));
     const receipt = operation?.receipt as PlatformAcknowledgement | undefined;
@@ -114,6 +95,9 @@ export function createHostedBridgePort(options: HostedPlatformPortOptions): Host
       else offsets.delete(key);
     },
     readHostedReceipt: readReceipt,
+    readHostedLateOperation(ref, instanceId, operationId) {
+      return probePort.readHostedLateOperation(ref, instanceId, operationId);
+    },
     readHostedInputReceipt(ref, instanceId, operationId) {
       const operation = readReceipt(ref, instanceId, operationId);
       const receipt = operation?.receipt as Partial<import('./adapter.js').PlatformAcknowledgement> | undefined;
