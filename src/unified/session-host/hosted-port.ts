@@ -194,6 +194,8 @@ export interface HostedInputOrigin {
   hostKey: string; originInstanceId: string; originSubscriptionId: string | null;
   businessDigest: string; wireDigest: string; rpcDeadlineMs: number; targetTurnId?: string | null;
 }
+export type VerifiedHostedRetirement = Pick<import('./journal.js').HostRetirementRecord,
+  'retireId' | 'instanceId' | 'subscriptionId' | 'finalSeq'> & { state: 'cold' | 'confirmed' };
 type Link = {
   client: SessionHostClient;
   ref: HostRef | null;
@@ -296,6 +298,18 @@ export class HostedPlatformPort implements PlatformPort {
     return { status: 'alive', ...info, state: hello.state, ...(continuity ? {
       activeTurnId: continuity.activeTurnId, pendingInteractionCount: continuity.pendingInteractionCount, nativeActive: continuity.nativeActive,
     } : {}) };
+  }
+
+  readHostedRetirement(ref: NativeSessionRef, instanceId: string): VerifiedHostedRetirement | undefined {
+    const tuple = this.verifyRef(ref);
+    const key = readHostedJournalKey(this.options.stateDir, ref, instanceId);
+    if (!key) return;
+    // B1 only writes a final marker after the final sequence is ACKed.
+    const marker = SessionHostJournal.readLatestRetirementReadOnly(this.options.stateDir, key);
+    if (!marker || marker.instanceId !== instanceId || (marker.state !== 'cold' && marker.state !== 'confirmed')) return;
+    const record = this.withRegistry(registry => registry.getInstanceByRef(tuple));
+    if (record?.key !== key || record.instanceId !== instanceId) return;
+    return { ...marker, state: isStampedProcessAlive(record) ? 'confirmed' : 'cold' };
   }
 
   setHostedObservationHandler(handler: HostedObservationHandler | undefined): void {

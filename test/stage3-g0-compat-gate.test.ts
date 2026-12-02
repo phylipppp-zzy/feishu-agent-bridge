@@ -94,7 +94,7 @@ test('unsettled Stage 3 records block targets that lack the required capabilitie
   db.exec("UPDATE hosted_subscription_epochs SET state='closed'");
   await gate(0, ...rollback);
   // Use a permissive fixture to check the scanner on states the production schema rejects.
-  db.exec('DROP TABLE hosted_subscription_epochs; DROP TABLE hosted_command_states');
+  db.exec('DROP TABLE hosted_subscription_epochs; DROP TABLE hosted_command_states; DROP TABLE hosted_retirements');
   const host = join(hosts, 'host');
   mkdirSync(host);
   using journal = new DatabaseSync(join(host, 'journal.sqlite'));

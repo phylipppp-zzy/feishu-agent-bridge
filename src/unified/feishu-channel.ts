@@ -147,7 +147,7 @@ export class FeishuChannel {
   private readonly observedHealth=new Set<string>();
   private readonly healthFaults=new Set<string>(); private readonly diagnosticFaults=new Set<string>();
   private readonly destinationLocks = new Map<string, Promise<void>>();
-  constructor(private readonly service: UnifiedService, private readonly port: FeishuPort, private readonly authorize: Authorize, dbPath: string, private readonly authorizeBindingAdmin?: AuthorizeBindingAdmin, private readonly requireReadonlyHydration=false, private readonly channelOptions: { defaultCreateProject?: string; allowedProjectRoots?: readonly string[]; enabledProviders?: readonly Provider[]; autoTakeControlOnInput?: boolean; canReconcileReleasedReadonly?: (session: Session) => boolean; readAgySessionHolder?: (session: Session) => AgySessionHolder | null; reconcileStaleRunningBeforeInput?: (session: Session) => Promise<boolean>; onInteractionChanged?: (sessionId:string,interactionId:string) => void; onProgressWake?: (destination: string) => void; readQuota?: () => Promise<AgyQuotaSnapshot | null> | AgyQuotaSnapshot | null; readAgyStatus?: () => Promise<AgyStatusSnapshot> | AgyStatusSnapshot; readReadonlyLiveTurn?: (session: Session) => Promise<ReadonlyLiveTurnView | null> | ReadonlyLiveTurnView | null; readActiveSubagents?: (session: Session) => Promise<readonly SessionSubagentActivity[] | undefined> | readonly SessionSubagentActivity[] | undefined } = {}) {
+  constructor(private readonly service: UnifiedService, private readonly port: FeishuPort, private readonly authorize: Authorize, dbPath: string, private readonly authorizeBindingAdmin?: AuthorizeBindingAdmin, private readonly requireReadonlyHydration=false, private readonly channelOptions: { defaultCreateProject?: string; allowedProjectRoots?: readonly string[]; enabledProviders?: readonly Provider[]; autoTakeControlOnInput?: boolean; isHostedRetired?: (sessionId: string) => boolean; canReconcileReleasedReadonly?: (session: Session) => boolean; readAgySessionHolder?: (session: Session) => AgySessionHolder | null; reconcileStaleRunningBeforeInput?: (session: Session) => Promise<boolean>; onInteractionChanged?: (sessionId:string,interactionId:string) => void; onProgressWake?: (destination: string) => void; readQuota?: () => Promise<AgyQuotaSnapshot | null> | AgyQuotaSnapshot | null; readAgyStatus?: () => Promise<AgyStatusSnapshot> | AgyStatusSnapshot; readReadonlyLiveTurn?: (session: Session) => Promise<ReadonlyLiveTurnView | null> | ReadonlyLiveTurnView | null; readActiveSubagents?: (session: Session) => Promise<readonly SessionSubagentActivity[] | undefined> | readonly SessionSubagentActivity[] | undefined } = {}) {
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS channel_bindings (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, binding_id TEXT NOT NULL, owner_source TEXT NOT NULL, owner_subject TEXT NOT NULL, revision INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS channel_inbox_scope (event_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_pending_scope (operation_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_inbox (event_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, action TEXT NOT NULL, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_receipts (event_id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT); CREATE TABLE IF NOT EXISTS channel_cursors (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, cursor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_deliveries (delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL); CREATE INDEX IF NOT EXISTS channel_deliveries_state ON channel_deliveries(state); CREATE TABLE IF NOT EXISTS channel_interaction_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL, interaction_id TEXT NOT NULL, revision INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(destination,session_id,interaction_id)); CREATE TABLE IF NOT EXISTS channel_known_messages (destination TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(destination,session_id,message_id)); CREATE TABLE IF NOT EXISTS channel_preferences (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, enabled INTEGER NOT NULL, event_types TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_pending (operation_id TEXT PRIMARY KEY, destination TEXT NOT NULL, session_id TEXT, kind TEXT NOT NULL, mode TEXT, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_readonly_live_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL, binding_scope TEXT NOT NULL, anchor_id TEXT NOT NULL, card_id TEXT NOT NULL, signature TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(destination,session_id,binding_scope));`);
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_delivery_diagnostics (delivery_id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform_code INTEGER)');
@@ -903,7 +903,8 @@ export class FeishuChannel {
     }
     if (bound && this.channelOptions.autoTakeControlOnInput && (a.action === 'input' || a.action === 'swarm')) {
       const mode = this.accessMode(e.destination);
-      const needsReattach = mode === 'read_only' || (mode === 'interactive' && (await this.service.getSession(bound)).control.input !== 'available');
+      const needsReattach = mode === 'read_only' || (mode === 'interactive' &&
+        !this.channelOptions.isHostedRetired?.(bound) && (await this.service.getSession(bound)).control.input !== 'available');
       if (needsReattach) {
         const text = a.action === 'swarm' ? (a.prompt ? `/swarm ${a.prompt}` : '/swarm') : a.text;
         const inputMode = a.action === 'input' ? a.mode : 'new';
@@ -1108,7 +1109,7 @@ export class FeishuChannel {
       if (a.action === 'legacy_model' && a.invalid) { await reply({title:'模型',text:'格式：/model <模型> [思考强度]；发送 /model 查看选项。',actions:[]}); return {status:'guidance'}; }
       if (a.action === 'legacy_model' && a.model) {
         const preferences: Record<string, string> = a.effort ? { reasoningEffort: a.effort } : {};
-        const op=await this.service.updateSessionSettings({context:current(),payload:{model:a.model,preferences}});
+        const op=await this.service.updateSessionSettings({context:{...current(),channelScope},payload:{model:a.model,preferences}});
         if (needsOperationNotice(op)) await reply(operationCard(op));
         return op;
       }
@@ -1241,15 +1242,15 @@ export class FeishuChannel {
           // A released AGY session can receive history updates between the two clicks.
           const acquireContext = session.native.provider === 'agy' && session.control.input === 'unavailable'
             ? {...ctx,expectedRevision:session.revision} : ctx;
-          op = await this.service.requestControl({context:acquireContext,payload:{owner:a.owner,strategy:a.strategy}});
+          op = await this.service.requestControl({context:{...acquireContext,channelScope},payload:{owner:a.owner,strategy:a.strategy}});
         }
         break;
-      case 'settings': op = await this.service.updateSessionSettings({context:ctx,payload:{model:a.model,preferences:a.preferences}}); break;
+      case 'settings': op = await this.service.updateSessionSettings({context:{...ctx,channelScope},payload:{model:a.model,preferences:a.preferences}}); break;
       case 'cancel':
         this.turnCards.clearCompactBaseline(a.inputId);
         op = await this.service.cancelQueuedInput({context:ctx,payload:{inputId:a.inputId}});
         break;
-      case 'archive': op = await this.service.archiveSession({context:ctx,payload:{archived:a.archived}}); break;
+      case 'archive': op = await this.service.archiveSession({context:{...ctx,channelScope},payload:{archived:a.archived}}); break;
     } }
     if (a.action === 'answer' || a.action === 'answer_form') {
       if (this.channelOptions.onInteractionChanged) this.channelOptions.onInteractionChanged(bound,a.interactionId);

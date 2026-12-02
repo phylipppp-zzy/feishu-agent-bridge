@@ -8,6 +8,7 @@ import type { PendingInteractionCandidate, PlatformAcknowledgement, PlatformObse
 import type { HostedLiveSnapshot } from './session-host/hosted-port.js';
 import type { HostedGenerationOffset, VerifiedHostedLiveEvidence } from './hosted-restore.js';
 import { reconcilePersistedAgyHistory } from './agy/transcript-reconciliation.js';
+import type { VerifiedHostedRetirement } from './session-host/hosted-port.js';
 import { counter, hex, object, optionalString, string } from './session-host/protocol.js';
 import {
   decodeLateCommand, lateCommandColumns, lateResolutionAction, lateStateCheck, sameLateIntent, settledLateStates, validateLateIntent,
@@ -124,6 +125,13 @@ export class UnifiedStore {
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, value TEXT NOT NULL, revision INTEGER NOT NULL, control_generation INTEGER NOT NULL, event_seq INTEGER NOT NULL DEFAULT 0, event_floor INTEGER NOT NULL DEFAULT 0, connection_generation INTEGER NOT NULL DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS sessions_native_unique ON sessions(json_extract(value,'$.native.provider'),json_extract(value,'$.native.hostId'),json_extract(value,'$.native.serviceId'),json_extract(value,'$.native.nativeSessionId'));
       CREATE TABLE IF NOT EXISTS hosted_cursors (session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, last_seq INTEGER NOT NULL, release_dir TEXT, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS hosted_retirements (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        retire_id TEXT NOT NULL, instance_id TEXT NOT NULL, subscription_id TEXT,
+        final_seq INTEGER NOT NULL CHECK(final_seq>=0),
+        state TEXT NOT NULL CHECK(state IN ('confirmed','cold'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_hosted_retirements_confirmed ON hosted_retirements(session_id) WHERE state='confirmed';
       CREATE TABLE IF NOT EXISTS hosted_generation_offsets (session_id TEXT PRIMARY KEY, connection_offset INTEGER NOT NULL, control_offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS hosted_subscription_epochs (
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -568,6 +576,46 @@ export class UnifiedStore {
   private closeHostedSubscriptionEpochsInTransaction(sessionId: string, state: 'closed' | 'retired' | 'expired' = 'closed'): void {
     this.run("UPDATE hosted_subscription_epochs SET state=?,updated_at=? WHERE session_id=? AND state='active'",
       state, new Date().toISOString(), sessionId);
+  }
+  getHostedRetirement(id: string): VerifiedHostedRetirement | null {
+    return this.row(`SELECT retire_id AS retireId, instance_id AS instanceId, subscription_id AS subscriptionId,
+      final_seq AS finalSeq, state FROM hosted_retirements WHERE session_id=?`, id) as unknown as VerifiedHostedRetirement ?? null;
+  }
+  pendingHostedRetirementExits(): string[] {
+    return this.db.prepare("SELECT session_id FROM hosted_retirements WHERE state='confirmed'").all().map(row => row.session_id as string);
+  }
+  clearHostedRetirement(id: string, retireId: string): void {
+    this.run('DELETE FROM hosted_retirements WHERE session_id=? AND retire_id=?', id, retireId);
+  }
+  recordHostedRetirement(id: string, evidence: VerifiedHostedRetirement): boolean {
+    return this.transaction(() => {
+      const cursor = this.getHostedCursor(id);
+      const { retireId, instanceId, subscriptionId, finalSeq, state } = evidence;
+      if (cursor?.instanceId !== instanceId || cursor.lastSeq !== finalSeq) return false;
+      const prior = this.getHostedRetirement(id);
+      if (prior?.instanceId === instanceId) {
+        if (prior.retireId !== retireId ||
+            prior.subscriptionId !== subscriptionId || prior.finalSeq !== finalSeq) return false;
+        if (prior.state === 'confirmed' && state === 'cold') {
+          this.run("UPDATE hosted_retirements SET state='cold' WHERE session_id=?", id);
+        }
+        return true;
+      }
+      const active = this.getActiveHostedSubscriptionEpoch(id);
+      // A detached host has no negotiated lease from which to label its final marker.
+      // The exact instance and final cursor still fence that subscription's last event.
+      if ((active && (active.hostInstanceId !== instanceId ||
+          (subscriptionId !== null && active.subscriptionId !== subscriptionId))) ||
+          (subscriptionId !== null && !this.findHostedSubscriptionEpoch(id, instanceId, subscriptionId))) return false;
+      if (prior) this.clearHostedRetirement(id, prior.retireId);
+      this.run('INSERT INTO hosted_retirements VALUES(?,?,?,?,?,?)', id, retireId, instanceId, subscriptionId, finalSeq, state);
+      this.closeHostedSubscriptionEpochsInTransaction(id, 'retired');
+      const session = this.getSession(id);
+      this.updateSessionInTransaction({ ...session, status: 'read_only', revision: session.revision + 1,
+        control: { ...session.control, owner: null, input: 'unavailable', generation: session.control.generation + 1,
+          reason: 'session host retired cleanly' } }, session);
+      return true;
+    });
   }
   private commitHostedSubscriptionEpochInTransaction(sessionId: string, hostInstanceId: string, subscriptionId: string, targetEpoch: number): void {
     if (!Number.isSafeInteger(targetEpoch) || targetEpoch < 1) return fail('control_conflict', 'invalid hosted epoch');
@@ -1620,18 +1668,29 @@ export class UnifiedStore {
     return operation;
   }
   /** Register a generic intent and its delivery record atomically. */
-  registerOperation(context: WriteContext, action: string, payload: unknown): Operation { return this.transaction(() => {
+  registerOperation(context: WriteContext, action: string, payload: unknown, executionContext = context): Operation { return this.transaction(() => {
     const existing = this.existing(context, action, payload); if (existing.operation) return existing.operation;
     const session = this.session(context.targetId);
-    if (action !== 'releaseControl' && session.revision !== context.expectedRevision) return fail('stale_revision');
-    if (session.control.generation !== context.controlGeneration) return fail('control_conflict');
+    if (action !== 'releaseControl' && session.revision !== executionContext.expectedRevision) return fail('stale_revision');
+    if (session.control.generation !== executionContext.controlGeneration) return fail('control_conflict');
     if (action === 'interruptTurn') {
       if (session.control.input !== 'available') return fail('control_conflict');
       if (!this.listTurns(context.targetId).some(t=>t.turnId === (payload as {turnId:string}).turnId && t.status === 'running')) return fail('busy','turn is no longer running');
       this.cancelPendingInputsInTransaction(session.sessionId);
     }
-    return this.receipt(context, action, existing.digest, payload);
+    return this.receipt(executionContext, action, existing.digest, payload);
   }); }
+  recordWokenControl(context: WriteContext, payload: unknown, current: Session): Operation {
+    return this.transaction(() => {
+      const action = 'requestControl';
+      const prior = this.findIdempotent(context, action, payload);
+      if (prior) return prior;
+      const op = this.registerOperation(context, action, payload, { ...context,
+        expectedRevision: current.revision, controlGeneration: current.control.generation });
+      this.run("UPDATE outbox SET state='done' WHERE operation_id=?", op.operationId);
+      return this.updateOperationInTransaction(this.updateOperationInTransaction(op, 'accepted'), 'completed');
+    });
+  }
   private stopResult(operation: Operation, authorize: (action: 'interruptTurn' | 'cancelQueuedInput') => void): StopResult {
     if (operation.result?.kind === 'queueCancellation') {
       authorize('cancelQueuedInput');
