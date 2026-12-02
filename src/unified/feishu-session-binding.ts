@@ -9,7 +9,7 @@ import type { Authorize, AuthorizeBindingAdmin, ChannelAction, FeishuPort, Trust
 import { needsOperationNotice, operationFromReceipt, pendingSessionAuthorization } from './feishu-operation-notices.js';
 import type { NewSessionDraft, NewSessionDrafts } from './new-session-drafts.js';
 import { deriveTitleFromInputBlocks, isGenericSessionTitle } from './session-title.js';
-import { BindingExpired, ReadAuthorizationRevoked, recordNewTopicRootTitle, topicRootCard } from './topic-title-sync.js';
+import { BindingExpired, ReadAuthorizationRevoked, recordNewTopicRootTitle, topicRootCard, type TopicRootCardOptions } from './topic-title-sync.js';
 
 type AccessMode = 'read_only' | 'interactive';
 type UpgradeInputMode = 'new' | 'queue' | 'steer';
@@ -163,7 +163,7 @@ export class FeishuSessionBinding {
           scope !== this.channel.scope(e.destination)) throw new ReadAuthorizationRevoked('binding changed or unauthorized');
     };
     await guard();
-    const destination = await this.topic(e.destination,session,`${e.eventId}:topic`,guard);
+    const destination = await this.topic(e.destination,session,`${e.eventId}:topic`,guard,{accessMode:'read_only'});
     if (!await this.authorize(e.identity,destination,sessionId)) throw new ReadAuthorizationRevoked('unauthorized');
     const existing = this.ownerRow(destination);
     const targetScope = this.channel.scope(destination);
@@ -194,11 +194,11 @@ export class FeishuSessionBinding {
 
     const boundScope = this.channel.scope(destination);
     const boundGuard = () => this.channel.checkBinding(destination,sessionId,boundScope);
+    const accessMode = this.channel.accessMode(destination);
     if (destination !== e.destination && !existing) {
-      await recordNewTopicRootTitle(this.db,this.port,destination,boundScope,session,`${e.eventId}:topic`);
+      await recordNewTopicRootTitle(this.db,this.port,destination,boundScope,session,`${e.eventId}:topic`,{accessMode});
       await boundGuard();
     }
-    const accessMode = this.channel.accessMode(destination);
     if (!autoExistingInteractive) {
       await this.channel.deliver(destination,sessionCard(session,accessMode),`${e.eventId}:reply`,boundGuard);
       if (destination !== e.destination) {
@@ -211,9 +211,9 @@ export class FeishuSessionBinding {
     return { sessionId, accessMode, destination };
   }
 
-  private topic(destination: string, session: Session, deliveryId: string, guard: Guard): string | Promise<string> {
+  private topic(destination: string, session: Session, deliveryId: string, guard: Guard, options?: TopicRootCardOptions): string | Promise<string> {
     return this.port.createTopic && !this.port.isTopicDestination?.(destination)
-      ? this.port.createTopic(destination,session.sessionId,topicRootCard(session),deliveryId,guard) : destination;
+      ? this.port.createTopic(destination,session.sessionId,topicRootCard(session,undefined,options),deliveryId,guard) : destination;
   }
 
   async beginInteractiveAttach(
@@ -590,7 +590,7 @@ export class FeishuSessionBinding {
 
     const promptTitle = draft?.initial_prompt && deriveTitleFromInputBlocks([{type:'text',text:draft.initial_prompt}]);
     const displaySession = promptTitle && isGenericSessionTitle(session.title) ? {...session,title:promptTitle} : session;
-    const destination = await this.topic(source,displaySession,`${op.operationId}:topic`,guard);
+    const destination = await this.topic(source,displaySession,`${op.operationId}:topic`,guard,{accessMode:mode});
     if (!await this.authorize(original.identity,destination,sessionId)) throw new ReadAuthorizationRevoked('unauthorized');
     const targetScope = this.channel.scope(destination);
     const existing = this.ownerRow(destination);
@@ -676,7 +676,7 @@ export class FeishuSessionBinding {
     }
 
     if (!existing && destination !== source) {
-      await recordNewTopicRootTitle(this.db,this.port,destination,finalScope,displaySession,`${op.operationId}:topic`);
+      await recordNewTopicRootTitle(this.db,this.port,destination,finalScope,displaySession,`${op.operationId}:topic`,{accessMode:mode});
     }
     if (deliverNow) {
       const child = await this.advanceFirstPrompt(op.operationId);

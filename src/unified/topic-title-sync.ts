@@ -97,11 +97,60 @@ export function setCustomTopicTitle(db: DatabaseSync, destination: string, sessi
   return cleaned;
 }
 
+export interface TopicExternalHolder {
+  pid: number;
+  tty?: string;
+}
+
+export interface TopicRootCardOptions {
+  externallyWorking?: boolean;
+  accessMode?: 'read_only' | 'interactive';
+  externalHolder?: TopicExternalHolder | null;
+  queuedCount?: number;
+}
+
+function formatBeijingShort(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const bj = new Date(ts + 8 * 3600 * 1000);
+  return Number.isFinite(bj.getTime()) ? bj.toISOString().slice(5, 16).replace('T', ' ') : null;
+}
+
+function hasTopicDetailOptions(options?: TopicRootCardOptions): boolean {
+  return options !== undefined && (
+    options.accessMode !== undefined ||
+    options.externalHolder !== undefined ||
+    options.queuedCount !== undefined
+  );
+}
+
+export function formatSessionControlSummary(
+  session: Session,
+  options?: Pick<TopicRootCardOptions, 'externalHolder' | 'accessMode'>,
+): string {
+  if (options?.externalHolder) {
+    const holder = options.externalHolder.tty?.trim() || `PID ${options.externalHolder.pid}`;
+    return `💻 CLI 终端控制（${holder}）`;
+  }
+  if (options?.accessMode === 'read_only') {
+    return '⚪ 未接管（发消息自动接入）';
+  }
+  if (session.control?.input === 'available' && session.status !== 'read_only' && session.status !== 'unreachable') {
+    return '📱 飞书控制';
+  }
+  if (options?.accessMode === 'interactive') {
+    return '📱 飞书待重连';
+  }
+  return '⚪ 未接管（发消息自动接入）';
+}
+
 export function topicRootCard(
   session: Session,
   customTitle?: string | null,
-  options?: { externallyWorking?: boolean },
+  options?: TopicRootCardOptions,
 ): ChannelCard {
+  const cliHeld = Boolean(options?.externalHolder);
   const effectiveStatus: Session['status'] = session.status === 'read_only' && options?.externallyWorking ? 'running' : session.status;
   const effective = { ...session, status: effectiveStatus, ...(customTitle ? { title: customTitle } : {}) };
   const fullTitle = stripLegacyTitlePrefix(effective.title) || '未命名会话';
@@ -109,15 +158,30 @@ export function topicRootCard(
   const projectText = shortenHomePath(session.project);
   const statusLabel = session.status === 'read_only' && options?.externallyWorking
     ? '终端运行中'
-    : sessionStatusLabel(session.status);
+    : session.status === 'read_only' && cliHeld
+      ? '终端空闲'
+      : sessionStatusLabel(session.status);
   const providerLabel = providerDisplayLabel(session.native.provider);
   const metaLine = `${providerLabel} · \`${formatInlineCode(projectText)}\` · ${statusLabel}`;
+  let text = `**${escapeCardMarkdown(fullTitle)}**\n${metaLine}`;
+  if (hasTopicDetailOptions(options)) {
+    const controlSummary = formatSessionControlSummary(session, options);
+    const shortId = session.native?.nativeSessionId?.trim().slice(0, 8) ?? '';
+    const updated = formatBeijingShort(session.updatedAt);
+    const infoParts = [
+      `控制方：${controlSummary}`,
+      ...(shortId ? [`会话 \`${formatInlineCode(shortId)}\``] : []),
+      ...(options?.queuedCount && options.queuedCount > 0 ? [`排队 ${options.queuedCount} 条`] : []),
+      ...(updated ? [`最近活动 ${updated}`] : []),
+    ];
+    text = `${text}\n${infoParts.join(' · ')}`;
+  }
   return {
     schema: '2.0',
     title: displayTopicTitle(effective),
     subtitle: `${projectText} · ${statusLabel}`,
     headerTags: [{ text: providerLabel, color: providerBadgeColor(session.native.provider) }],
-    text: `**${escapeCardMarkdown(fullTitle)}**\n${metaLine}`,
+    text,
     ...(template ? { template } : {}),
     actions: [],
   };
@@ -160,12 +224,13 @@ export async function recordNewTopicRootTitle(
   scope: string,
   session: Session,
   creationDeliveryId: string,
+  options?: TopicRootCardOptions,
 ): Promise<void> {
   const rootId = await lookupRoot(port, destination, creationDeliveryId);
   if (!rootId || !isCurrentTitleScope(db, destination, session.sessionId, scope)) return;
   migrateTitleColumns(db);
   const customTitle = getCustomTopicTitle(db, destination, session.sessionId);
-  const cardSig = rootCardSignature(topicRootCard(session, customTitle));
+  const cardSig = rootCardSignature(topicRootCard(session, customTitle, options));
   db.prepare(`
     INSERT OR IGNORE INTO channel_topic_titles
       (destination,session_id,binding_scope,root_message_id,synced_title,synced_status,synced_custom_title)
@@ -191,7 +256,7 @@ export async function syncTopicRootTitle(
   session: Session,
   stampCard: (card: ChannelCard) => ChannelCard,
   guard: () => Promise<void>,
-  options?: { externallyWorking?: boolean },
+  options?: TopicRootCardOptions,
 ): Promise<void> {
   const rootId = await lookupRoot(port, destination);
   if (!rootId) return;
@@ -232,10 +297,16 @@ export async function syncTopicRootTitle(
     const sameSession = lastApplied?.session_id === session.sessionId;
     const privacyMaskingTransition = !customTitle && isGenericSessionTitle(session.title) && Boolean(lastTitleCore) && !isGenericSessionTitle(lastTitleCore);
     const initialTitleTransition = !customTitle && Boolean(lastTitleCore) && isGenericSessionTitle(lastTitleCore) && !isGenericSessionTitle(session.title);
-    const lastExternallyWorking = lastApplied?.synced_title.split('\n')[1]?.endsWith(' · 终端运行中') ?? false;
+    const lastSubtitle = lastApplied?.synced_title.split('\n')[1] ?? '';
+    const lastExternallyWorking = lastSubtitle.endsWith(' · 终端运行中');
     const externallyWorking = session.status === 'read_only' && options?.externallyWorking === true;
+    const hasDetails = hasTopicDetailOptions(options);
+    const currentControl = hasDetails ? formatSessionControlSummary(session, options) : '';
+    const lastControl = lastApplied?.synced_title.match(/^控制方：([^·\n]+)/mu)?.[1]?.trim() ?? '';
     if (!unsettled && lastApplied && sameSession && !privacyMaskingTransition && !initialTitleTransition &&
-        lastStatus === effectiveStatus && lastExternallyWorking === externallyWorking && lastApplied.synced_custom_title === normalizedCustom) return;
+        lastStatus === effectiveStatus && lastExternallyWorking === externallyWorking &&
+        lastControl === currentControl &&
+        lastApplied.synced_custom_title === normalizedCustom) return;
     if (row && row.retry_after > Date.now()) return;
 
     const rememberTitle = () => db.prepare(`

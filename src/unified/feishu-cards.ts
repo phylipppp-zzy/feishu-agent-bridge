@@ -79,9 +79,32 @@ export interface ChannelCard {
   table?: ChannelCardTable;
   actions: ChannelCardAction[];
 }
-export function sessionCard(session: Session, accessMode: 'unbound' | 'read_only' | 'interactive' = 'unbound',
-  statusLabel = sessionStatusLabel(session.status)): ChannelCard {
-  const connected = session.control.input === 'available' && session.status !== 'read_only' && session.status !== 'unreachable';
+export interface SessionCardOptions {
+  externalHolder?: { pid: number; tty?: string } | null;
+  externallyWorking?: boolean;
+}
+function formatBeijingShort(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const bj = new Date(ts + 8 * 3600 * 1000);
+  return Number.isFinite(bj.getTime()) ? bj.toISOString().slice(5, 16).replace('T', ' ') : null;
+}
+export function sessionCard(
+  session: Session,
+  accessMode: 'unbound' | 'read_only' | 'interactive' = 'unbound',
+  statusLabel?: string,
+  options?: SessionCardOptions,
+): ChannelCard {
+  const connected = session.control?.input === 'available' && session.status !== 'read_only' && session.status !== 'unreachable';
+  const cliHolder = options?.externalHolder ?? null;
+  const effectiveStatusLabel = statusLabel ?? (
+    session.status === 'read_only' && options?.externallyWorking
+      ? '终端运行中'
+      : session.status === 'read_only' && cliHolder
+        ? '终端空闲'
+        : sessionStatusLabel(session.status)
+  );
   const controls: ChannelCard['actions'] = accessMode === 'unbound'
     ? [{label:'接入并续聊',value:{action:'bind',sessionId:session.sessionId,mode:'interactive'}}]
     : accessMode === 'read_only' ? [{label:'接入并续聊',value:{action:'upgrade'}}]
@@ -89,18 +112,35 @@ export function sessionCard(session: Session, accessMode: 'unbound' | 'read_only
   const access = accessMode === 'interactive'
     ? connected ? '\n✅ 已接入，现在可直接发送消息续聊' : '\n⚠️ 连接暂不可用，可尝试重新接入。'
     : accessMode === 'read_only' ? '\n只读接入，可直接查看历史与文件。' : '';
-  const template = accessMode === 'interactive' ? connected ? 'green' : 'orange'
-    : accessMode === 'read_only' ? 'grey' : sessionStatusTemplate(session.status);
+  const template = accessMode === 'interactive'
+    ? (connected ? 'green' : 'orange')
+    : accessMode === 'read_only'
+      ? (options?.externallyWorking ? 'blue' : cliHolder ? 'green' : 'grey')
+      : sessionStatusTemplate(session.status);
   const command = accessMode === 'unbound' ? null : formatResumeCommand(session.native);
   const providerLabel = providerDisplayLabel(session.native.provider);
   const shortProject = shortenHomePath(session.project);
+  const shortId = session.native?.nativeSessionId?.trim().slice(0, 8) ?? '';
+  const updated = formatBeijingShort(session.updatedAt);
+  const controlLabel = cliHolder
+    ? `💻 CLI 终端控制（${cliHolder.tty?.trim() || `PID ${cliHolder.pid}`}）`
+    : accessMode === 'interactive'
+      ? (connected ? '📱 飞书控制' : '📱 飞书待重连')
+      : accessMode === 'read_only'
+        ? '⚪ 未接管（发消息自动接入）'
+        : '⚪ 未接入';
+  const infoParts = [
+    `🎛️ 控制方：${controlLabel}`,
+    ...(shortId ? [`会话 \`${formatInlineCode(shortId)}\``] : []),
+    ...(updated ? [`最近活动 ${updated}`] : []),
+  ];
   return {
     schema: '2.0',
     title: session.title,
-    subtitle: `${shortProject} · ${statusLabel}`,
+    subtitle: `${shortProject} · ${effectiveStatusLabel}`,
     headerTags: [{ text: providerLabel, color: providerBadgeColor(session.native.provider) }],
     ...(template ? { template } : {}),
-    text: `🤖 **${providerLabel}** · 📂 \`${formatInlineCode(shortProject)}\` · ${statusLabel}${access}${command ? `\n电脑端接回：\`${command}\`` : ''}`,
+    text: `🤖 **${providerLabel}** · 📂 \`${formatInlineCode(shortProject)}\` · ${effectiveStatusLabel}\n${infoParts.join(' · ')}${access}${command ? `\n电脑端接回：\`${command}\`` : ''}`,
     actions: [
       { label:'查看历史', value:{action:'history'} },
       ...(accessMode === 'interactive' && connected ? [{ label:'切换模型', value:{action:'models'} }] : []),

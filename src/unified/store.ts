@@ -673,6 +673,60 @@ export class UnifiedStore {
       definiteFailure: false, reason: 'previous hosted connection ended' });
     this.putTurnInTransaction({ ...turn, status: 'failed', endedAt: new Date().toISOString() });
   }
+  reconcileStaleRunningTurns(sessionId: string): boolean {
+    return this.transaction(() => {
+      this.session(sessionId);
+      let changed = false;
+      const closedTurnIds = new Set<string>();
+      for (const turn of this.listTurns(sessionId)) {
+        if (!isTerminalTurn(turn.status)) {
+          this.failPreviousHostedTurn(turn);
+          closedTurnIds.add(turn.turnId);
+          changed = true;
+        }
+      }
+      const currentGeneration = this.connectionGeneration(sessionId);
+      const boundInFlight = this.db.prepare(`
+        SELECT ot.turn_id, ot.operation_id, o.connection_generation
+        FROM operation_turns ot JOIN outbox o USING(operation_id)
+        WHERE ot.session_id=? AND o.state='in_flight'
+      `).all(sessionId);
+      for (const row of boundInFlight) {
+        const turnId = String(row.turn_id);
+        const opId = String(row.operation_id);
+        if (closedTurnIds.has(turnId) || Number(row.connection_generation) < currentGeneration) {
+          if (!closedTurnIds.has(turnId)) {
+            this.failPreviousHostedTurn({ turnId, sessionId, inputId: opId, startedAt: null, model: null, outputIds: [] });
+            closedTurnIds.add(turnId);
+          }
+          const out = this.getOutbox(opId);
+          const op = this.getOperation(opId);
+          if (out.state === 'in_flight' && (op.status === 'unknown' || canTransitionOperation(op.status, 'unknown'))) {
+            this.markUnknownInTransaction(opId);
+          }
+          changed = true;
+        }
+      }
+      const stalePriorOutbox = this.db.prepare(`
+        SELECT operation_id FROM outbox
+        WHERE json_extract(context,'$.targetId')=? AND state='in_flight' AND connection_generation<?
+      `).all(sessionId, currentGeneration);
+      for (const row of stalePriorOutbox) {
+        const opId = String(row.operation_id);
+        const op = this.getOperation(opId);
+        if (op.status === 'unknown' || canTransitionOperation(op.status, 'unknown')) {
+          this.markUnknownInTransaction(opId);
+          changed = true;
+        }
+      }
+      const latest = this.session(sessionId);
+      if (latest.status === 'running' && !this.hasOpenInteraction(sessionId)) {
+        this.updateSessionInTransaction({ ...latest, status: 'idle', revision: latest.revision + 1 }, latest);
+        changed = true;
+      }
+      return changed;
+    });
+  }
   unsettledHostedOperationIds(sessionId: string): string[] {
     return this.db.prepare(`SELECT operation_id FROM outbox WHERE state IN ('in_flight','unknown') AND json_extract(context,'$.targetId')=?
       UNION ALL SELECT operation_id FROM steer_outbox_v1 WHERE state IN ('in_flight','unknown') AND json_extract(context,'$.targetId')=?`)

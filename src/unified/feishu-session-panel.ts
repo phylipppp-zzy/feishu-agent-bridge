@@ -52,20 +52,46 @@ export function noticePanel(session: Session, settings: NoticeSettings, legacy?:
   ]};
 }
 
+function formatBeijingShort(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const bj = new Date(ts + 8 * 3600 * 1000);
+  return Number.isFinite(bj.getTime()) ? bj.toISOString().slice(5, 16).replace('T', ' ') : null;
+}
+
 export function buildSessionPanel(
   session: Session,
   notice: Panel,
   work: Awaited<ReturnType<UnifiedService['getWorkState']>> | null,
-  options?: { quota?: AgyQuotaSnapshot | null; contextUsage?: ContextUsageInfo | null; modelBadge?: string; canReleaseLockedControl?: boolean },
+  options?: {
+    quota?: AgyQuotaSnapshot | null;
+    contextUsage?: ContextUsageInfo | null;
+    modelBadge?: string;
+    canReleaseLockedControl?: boolean;
+    externalHolder?: { pid: number; tty?: string } | null;
+    externallyWorking?: boolean;
+  },
 ): ChannelCard {
   const command = formatResumeCommand(session.native);
   const providerLabel = providerDisplayLabel(session.native.provider);
   const shortPath = shortenHomePath(session.project);
+  const shortId = session.native?.nativeSessionId?.trim().slice(0, 8) ?? '';
+  const updated = formatBeijingShort(session.updatedAt);
   const modelLabel = options?.modelBadge?.trim() || formatCompactModelBadge(options?.contextUsage?.model);
   const ctxBadge = formatContextUsageBadge(options?.contextUsage);
+  const cliHolder = options?.externalHolder ?? null;
+  const controlOwnerText = cliHolder
+    ? `💻 CLI 终端控制（${cliHolder.tty?.trim() || `PID ${cliHolder.pid}`}）`
+    : work
+      ? (session.control?.input === 'available' ? '📱 飞书控制' : '📱 飞书待重连')
+      : '⚪ 未接管（发消息自动接入）';
   const contextLines = [
     `🤖 Agent：${providerLabel}`,
     `📂 路径：\`${formatInlineCode(shortPath)}\``,
+    ...(shortId ? [`🔑 会话：\`${formatInlineCode(shortId)}\``] : []),
+    `🎛️ 控制方：${controlOwnerText}`,
+    ...(updated ? [`🕒 最近活动：${updated}`] : []),
     ...(modelLabel ? [`🧠 模型：\`${formatInlineCode(modelLabel)}\``] : []),
     ...(ctxBadge ? [`📏 上下文：${ctxBadge.text}`] : []),
   ];
@@ -79,12 +105,18 @@ export function buildSessionPanel(
   const details = [...(lockedReason ? [lockedReason,
     control?.value.release === true ? lockedSessionGuidance : contactControllerGuidance] : []),
     ...(command ? [`电脑端接回：\`${command}\``] : []), ...quotaLines, notice.text];
-  if (!work) return {
-    title:'只读会话',
-    template:'grey',
-    text:[...contextLines, '状态：只读', ...details].join('\n'),
-    actions:[{label:'一键接入并续聊',value:{action:'upgrade'}},...notice.actions],
-  };
+  if (!work) {
+    const roStatus = options?.externallyWorking
+      ? '终端运行中'
+      : cliHolder ? '终端空闲' : '只读';
+    const roTemplate: ChannelCard['template'] = options?.externallyWorking ? 'blue' : cliHolder ? 'green' : 'grey';
+    return {
+      title: cliHolder ? '会话状态（CLI 控制）' : '只读会话',
+      template: roTemplate,
+      text: [...contextLines, `状态：${roStatus}`, ...details].join('\n'),
+      actions: [{ label: '一键接入并续聊', value: { action: 'upgrade' } }, ...notice.actions],
+    };
+  }
 
   const base = {revision:session.revision,controlGeneration:session.control.generation};
   const available = session.control.input === 'available';
