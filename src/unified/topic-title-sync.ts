@@ -102,10 +102,14 @@ export interface TopicExternalHolder {
   tty?: string;
 }
 
-export interface TopicRootCardOptions {
+export interface SessionPresentationOptions {
   externallyWorking?: boolean;
   accessMode?: 'read_only' | 'interactive';
   externalHolder?: TopicExternalHolder | null;
+  recoveryQuarantined?: boolean;
+}
+
+export interface TopicRootCardOptions extends SessionPresentationOptions {
   queuedCount?: number;
   activeBackgroundCount?: number;
 }
@@ -114,28 +118,45 @@ function hasTopicDetailOptions(options?: TopicRootCardOptions): boolean {
   return options !== undefined && (
     options.accessMode !== undefined ||
     options.externalHolder !== undefined ||
+    options.recoveryQuarantined === true ||
     options.queuedCount !== undefined ||
     options.activeBackgroundCount !== undefined
   );
 }
 
-export function formatSessionControlSummary(
+export function projectSessionPresentation(
   session: Session,
-  options?: Pick<TopicRootCardOptions, 'externalHolder' | 'accessMode'>,
-): string {
-  if (options?.externalHolder) {
-    return '💻 CLI 终端控制';
-  }
-  if (options?.accessMode === 'read_only') {
-    return '⚪ 未接管（发消息自动接入）';
-  }
-  if (session.control?.input === 'available' && session.status !== 'read_only' && session.status !== 'unreachable') {
-    return '📱 飞书控制';
-  }
-  if (options?.accessMode === 'interactive') {
-    return '📱 飞书待重连';
-  }
-  return '⚪ 未接管（发消息自动接入）';
+  options?: SessionPresentationOptions,
+) {
+  const { status } = session;
+  const isCliHeld = Boolean(options?.externalHolder);
+  const readOnly = status === 'read_only';
+  const inputAvailable = session.control?.input === 'available';
+  const reason = session.control?.reason ?? '';
+  const isReconnectWarning = !isCliHeld && (status === 'unreachable' || options?.recoveryQuarantined === true ||
+    (!inputAvailable && /disconnect|recovery|quarantine|unavailable|provider host exited/i.test(reason) &&
+      !/retired cleanly|on-demand attach/i.test(reason)));
+  const cliRunning = readOnly && options?.externallyWorking === true && !isReconnectWarning;
+  const isDormant = !isCliHeld && !isReconnectWarning && !cliRunning &&
+    options?.accessMode === 'interactive' && !inputAvailable && (readOnly || status === 'idle');
+
+  const controllerSummary = isCliHeld ? '💻 CLI 终端控制'
+    : isReconnectWarning ? '⚠️ 飞书待重连'
+    : isDormant ? '⚪ 休眠待唤醒（发消息自动接入）'
+    : inputAvailable && !readOnly && options?.accessMode !== 'read_only' ? '📱 飞书控制'
+    : '⚪ 未接管（发消息自动接入）';
+  const statusLabel = cliRunning ? '终端运行中'
+    : readOnly && isCliHeld ? '终端空闲'
+    : isReconnectWarning ? '连接不可用'
+    : isDormant ? '休眠待唤醒'
+    : readOnly ? '只读镜像'
+    : sessionStatusLabel(status);
+  const template = cliRunning ? 'blue'
+    : readOnly && isCliHeld ? 'green'
+    : isReconnectWarning ? 'orange'
+    : isDormant ? 'grey'
+    : sessionStatusTemplate(status);
+  return { controllerSummary, statusLabel, template, isCliHeld, isDormant, isReconnectWarning } as const;
 }
 
 export function topicRootCard(
@@ -143,28 +164,26 @@ export function topicRootCard(
   customTitle?: string | null,
   options?: TopicRootCardOptions,
 ): ChannelCard {
-  const cliHeld = Boolean(options?.externalHolder);
-  const effectiveStatus: Session['status'] = session.status === 'read_only' && options?.externallyWorking ? 'running' : session.status;
+  const presentation = projectSessionPresentation(session, options);
+  const effectiveStatus = session.status === 'read_only' && options?.externallyWorking && !presentation.isReconnectWarning
+    ? 'running' : session.status;
   const effective = { ...session, status: effectiveStatus, ...(customTitle ? { title: customTitle } : {}) };
   const fullTitle = stripLegacyTitlePrefix(effective.title) || '未命名会话';
   const backgroundCount = options?.activeBackgroundCount ?? 0;
   const showBackground = backgroundCount > 0 && !options?.externallyWorking &&
     (effectiveStatus === 'idle' || effectiveStatus === 'read_only');
-  const template = showBackground && effectiveStatus === 'idle' ? 'green' : sessionStatusTemplate(effectiveStatus);
+  const template = showBackground && !presentation.isReconnectWarning && !presentation.isDormant
+    ? effectiveStatus === 'idle' ? 'green' : 'grey'
+    : presentation.template;
   const projectText = shortenHomePath(session.project);
-  const baseStatusLabel = session.status === 'read_only' && options?.externallyWorking
-    ? '终端运行中'
-    : session.status === 'read_only' && cliHeld
-      ? '终端空闲'
-      : sessionStatusLabel(session.status);
+  const baseStatusLabel = presentation.statusLabel;
   const statusLabel = showBackground ? `${baseStatusLabel} · 后台 ${backgroundCount} 个任务运行中` : baseStatusLabel;
   const providerLabel = providerDisplayLabel(session.native.provider);
   const metaLine = `${providerLabel} · \`${formatInlineCode(projectText)}\` · ${statusLabel}`;
   let text = `**${escapeCardMarkdown(fullTitle)}**\n${metaLine}`;
   if (hasTopicDetailOptions(options)) {
-    const controlSummary = formatSessionControlSummary(session, options);
     const infoParts = [
-      `控制方：${controlSummary}`,
+      `控制方：${presentation.controllerSummary}`,
       ...(options?.queuedCount && options.queuedCount > 0 ? [`排队 ${options.queuedCount} 条`] : []),
     ];
     text = `${text}\n${infoParts.join(' · ')}`;
@@ -257,7 +276,9 @@ export async function syncTopicRootTitle(
   migrateTitleColumns(db);
   const customTitle = getCustomTopicTitle(db, destination, session.sessionId);
   const normalizedCustom = customTitle ?? '';
-  const effectiveStatus = session.status === 'read_only' && options?.externallyWorking ? 'running' : session.status;
+  const presentation = projectSessionPresentation(session, options);
+  const externallyWorking = session.status === 'read_only' && options?.externallyWorking === true && !presentation.isReconnectWarning;
+  const effectiveStatus = externallyWorking ? 'running' : session.status;
   const card = topicRootCard(session, customTitle, options);
   const cardSig = rootCardSignature(card);
   const titleKey = [destination, session.sessionId, scope] as const;
@@ -294,9 +315,7 @@ export async function syncTopicRootTitle(
     const backgroundSuffix = / · 后台 [1-9]\d* 个任务运行中$/u;
     const sameBackground = lastSubtitle.match(backgroundSuffix)?.[0] === card.subtitle?.match(backgroundSuffix)?.[0];
     const lastExternallyWorking = lastSubtitle.endsWith(' · 终端运行中');
-    const externallyWorking = session.status === 'read_only' && options?.externallyWorking === true;
-    const hasDetails = hasTopicDetailOptions(options);
-    const currentControl = hasDetails ? formatSessionControlSummary(session, options) : '';
+    const currentControl = hasTopicDetailOptions(options) ? presentation.controllerSummary : '';
     const lastControl = lastApplied?.synced_title.match(/^控制方：([^·\n]+)/mu)?.[1]?.trim() ?? '';
     if (!unsettled && lastApplied && sameSession && !privacyMaskingTransition && !initialTitleTransition &&
         lastStatus === effectiveStatus && lastExternallyWorking === externallyWorking && sameBackground &&

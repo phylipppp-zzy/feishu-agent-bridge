@@ -59,7 +59,7 @@ async function verifyControlHandoff(ctx) {
       const before = adapter.controls.length;
       const callback = await ctx.click(panel, '释放控制');
       await ctx.settle();
-      trace.check('收到「已确认」，原面板显示重新接入和电脑端续聊命令', () => {
+      trace.check('收到「已确认」，原面板显示一键接入并续聊和电脑端续聊命令', () => {
         assert.deepEqual(callback.result, { toast: { type: 'success', content: '已确认' } });
         assert.deepEqual(adapter.controls.slice(before), [{ ref: topic.ref, action: 'release' }]);
         assert.equal(runtime.store.getSession(topic.sessionId).control.input, 'unavailable');
@@ -68,13 +68,13 @@ async function verifyControlHandoff(ctx) {
         assert.deepEqual(patches.map(({ id, method }) => ({ id, method })), [{ id: panel.id, method: 'im.message.patch' }]);
         const [patched] = patches;
         assertResumeCommand(patched, command);
-        assert.ok(patched.card.buttons.some(({ label }) => label === '重新接入'));
+        assert.ok(patched.card.buttons.some(({ label }) => label === '一键接入并续聊'));
         assert.ok(patched.card.buttons.every(({ label }) => label !== '释放控制'));
       });
     });
-    await trace.step(`11.6 在 ${name} 原面板点击「重新接入」并续聊`, async () => {
+    await trace.step(`11.6 在 ${name} 原面板点击「一键接入并续聊」并续聊`, async () => {
       const before = adapter.resumes.length;
-      await ctx.click(wire.messages.get(panel.id), '重新接入');
+      await ctx.click(wire.messages.get(panel.id), '一键接入并续聊');
       await ctx.settle();
       const turn = await ctx.start(topic, '接着刚才的会话继续');
       await ctx.finish(topic, '已在原会话继续。');

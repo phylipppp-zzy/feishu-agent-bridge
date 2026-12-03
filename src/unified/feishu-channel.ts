@@ -6,7 +6,7 @@ import type { QueuedInterruptTarget, UnifiedService } from './adapter.js';
 import type { Answer, Artifact, ChannelInputScope, Identity, Interaction, Operation, Provider, WriteContext, Session, SessionSnapshot, Message, Turn, Event } from './contracts.js';
 import { payloadDigest, shouldAutoQueueInput } from './contracts.js';
 import { contractError } from './errors.js';
-import { encodeCursor, StoreError } from './store.js';
+import { encodeCursor, StoreError, type UnifiedStore } from './store.js';
 import { decodeQuestionForm } from './feishu-question-forms.js';
 import { historyTextCard, listAllArtifacts, sessionModelPage, showSessionList } from './feishu-channel-lists.js';
 import { formatInterruptedTurn } from './card-formatters.js';
@@ -30,7 +30,7 @@ import type { ReadonlyLiveTurnView } from './agy/readonly-live-turn.js';
 import { formatCompactModelBadge, isSubagentActiveStatus, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
 import { buildArtifactTreeCard, buildProjectFilesCard } from './artifact-tree-card.js';
 import { addQueuedInputActions, inputConfirmationCard, needsOperationNotice, operationFromReceipt, patchOperationCard, pendingSessionAuthorization, publishOperationFeedback, suppressInputFailure, SUPPRESSED_COMPLETED_ACTIONS } from './feishu-operation-notices.js';
-import { BindingExpired, ReadAuthorizationRevoked, TOPIC_TITLE_SCHEMA, setCustomTopicTitle, syncTopicRootTitle } from './topic-title-sync.js';
+import { BindingExpired, ReadAuthorizationRevoked, TOPIC_TITLE_SCHEMA, projectSessionPresentation, setCustomTopicTitle, syncTopicRootTitle } from './topic-title-sync.js';
 import { targetBindingScope, type BindingRow as TaskBindingRow, type TargetRow as TaskTargetRow } from './task-topic/types.js';
 import {
   buildAdminHelpCard,
@@ -175,7 +175,7 @@ export class FeishuChannel {
   private readonly observedHealth=new Set<string>();
   private readonly healthFaults=new Set<string>(); private readonly diagnosticFaults=new Set<string>();
   private readonly destinationLocks = new Map<string, Promise<void>>();
-  constructor(private readonly service: UnifiedService, private readonly port: FeishuPort, private readonly authorize: Authorize, dbPath: string, private readonly authorizeBindingAdmin?: AuthorizeBindingAdmin, private readonly requireReadonlyHydration=false, private readonly channelOptions: { defaultCreateProject?: string; allowedProjectRoots?: readonly string[]; enabledProviders?: readonly Provider[]; autoTakeControlOnInput?: boolean; isBridgeInputTurn?: (sessionId: string, turnId: string) => boolean; isHostedRetired?: (sessionId: string) => boolean; canReconcileReleasedReadonly?: (session: Session) => boolean; readAgySessionHolder?: (session: Session) => AgySessionHolder | null; reconcileStaleRunningBeforeInput?: (session: Session) => Promise<boolean>; onInteractionChanged?: (sessionId:string,interactionId:string) => void; onProgressWake?: (destination: string) => void; readQuota?: () => Promise<AgyQuotaSnapshot | null> | AgyQuotaSnapshot | null; readAgyStatus?: () => Promise<AgyStatusSnapshot> | AgyStatusSnapshot; readReadonlyLiveTurn?: (session: Session) => Promise<ReadonlyLiveTurnView | null> | ReadonlyLiveTurnView | null; readActiveSubagents?: (session: Session) => Promise<readonly SessionSubagentActivity[] | undefined> | readonly SessionSubagentActivity[] | undefined } = {}) {
+  constructor(private readonly service: UnifiedService & { store?: Pick<UnifiedStore, 'recoveryQuarantined'> }, private readonly port: FeishuPort, private readonly authorize: Authorize, dbPath: string, private readonly authorizeBindingAdmin?: AuthorizeBindingAdmin, private readonly requireReadonlyHydration=false, private readonly channelOptions: { defaultCreateProject?: string; allowedProjectRoots?: readonly string[]; enabledProviders?: readonly Provider[]; autoTakeControlOnInput?: boolean; isBridgeInputTurn?: (sessionId: string, turnId: string) => boolean; isHostedRetired?: (sessionId: string) => boolean; canReconcileReleasedReadonly?: (session: Session) => boolean; readAgySessionHolder?: (session: Session) => AgySessionHolder | null; reconcileStaleRunningBeforeInput?: (session: Session) => Promise<boolean>; onInteractionChanged?: (sessionId:string,interactionId:string) => void; onProgressWake?: (destination: string) => void; readQuota?: () => Promise<AgyQuotaSnapshot | null> | AgyQuotaSnapshot | null; readAgyStatus?: () => Promise<AgyStatusSnapshot> | AgyStatusSnapshot; readReadonlyLiveTurn?: (session: Session) => Promise<ReadonlyLiveTurnView | null> | ReadonlyLiveTurnView | null; readActiveSubagents?: (session: Session) => Promise<readonly SessionSubagentActivity[] | undefined> | readonly SessionSubagentActivity[] | undefined } = {}) {
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS channel_bindings (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, binding_id TEXT NOT NULL, owner_source TEXT NOT NULL, owner_subject TEXT NOT NULL, revision INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS channel_inbox_scope (event_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_pending_scope (operation_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_inbox (event_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, action TEXT NOT NULL, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_receipts (event_id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT); CREATE TABLE IF NOT EXISTS channel_cursors (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, cursor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_deliveries (delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL); CREATE INDEX IF NOT EXISTS channel_deliveries_state ON channel_deliveries(state); CREATE TABLE IF NOT EXISTS channel_interaction_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL, interaction_id TEXT NOT NULL, revision INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(destination,session_id,interaction_id)); CREATE TABLE IF NOT EXISTS channel_known_messages (destination TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(destination,session_id,message_id)); CREATE TABLE IF NOT EXISTS channel_preferences (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, enabled INTEGER NOT NULL, event_types TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_pending (operation_id TEXT PRIMARY KEY, destination TEXT NOT NULL, session_id TEXT, kind TEXT NOT NULL, mode TEXT, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_readonly_live_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL, binding_scope TEXT NOT NULL, anchor_id TEXT NOT NULL, card_id TEXT NOT NULL, signature TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(destination,session_id,binding_scope));`);
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_delivery_diagnostics (delivery_id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform_code INTEGER)');
@@ -1090,7 +1090,7 @@ export class FeishuChannel {
       }
       let externalHolder = this.readExternalHolder(session);
       let externallyWorking = false;
-      if (mode === 'read_only') {
+      if (mode === 'read_only' || session.status === 'read_only') {
         const live = session.native.provider === 'agy' && this.channelOptions.readReadonlyLiveTurn
           ? await Promise.resolve(this.channelOptions.readReadonlyLiveTurn(session)).catch(() => null)
           : null;
@@ -1100,11 +1100,13 @@ export class FeishuChannel {
         externallyWorking = Boolean(live?.running) || this.topicTitleIsRunning(e.destination, bound, executionScope);
       }
       const panelOptions = {
+        accessMode: mode,
+        recoveryQuarantined: this.service.store?.recoveryQuarantined(bound) ?? false,
+        externallyWorking,
         ...(quota !== undefined ? { quota } : {}),
         ...(contextUsage ? { contextUsage } : {}),
         ...(modelBadge ? { modelBadge } : {}),
         ...(externalHolder ? { externalHolder } : {}),
-        ...(mode === 'read_only' ? { externallyWorking } : {}),
         ...(lockedSessionReason(session) ? {canReleaseLockedControl: mode === 'interactive' && await this.canManageBinding(e)} : {}),
       };
       await reply(buildSessionPanel(session,this.noticePanel(e.destination,bound,executionScope,session),work,panelOptions));
@@ -1212,7 +1214,20 @@ export class FeishuChannel {
       await reply(url ? {title:'文件已发送',text:'可打开原消息查看文件。',actions:[{label:'定位原文件消息',value:{},url}]} : {title:'文件发送状态未知',text:'尚无法定位原消息，请稍后查看；不会重复上传。',actions:[]});
       return {deliveryId:id,status:url ? 'located' : 'unknown',...(url ? {url} : {})};
     }
-    if(a.action==='notice_settings') {await guard(); const old=this.noticeSettings(e.destination,bound,executionScope); const priorPush=this.allowTurnPush(e.destination,bound,executionScope); if(old.revision!==a.settingsRevision) throw {detail:contractError('stale_revision','stale notification settings')}; const next={...old,...(a.field==='legacy'?{}:{[a.field]:a.value}),revision:old.revision+1}; const policyCursor = await this.noticePolicyCursor(bound, a.field !== 'waiting' && a.field !== 'failed', guard); this.db.exec('BEGIN IMMEDIATE'); try {if(a.field==='legacy') this.db.prepare("UPDATE channel_preferences SET event_types='[]' WHERE destination=? AND session_id=?").run(e.destination,bound); if(a.field==='paused' && !a.value) {this.db.prepare('UPDATE channel_preferences SET enabled=1 WHERE destination=? AND session_id=?').run(e.destination,bound);this.db.prepare("DELETE FROM channel_notice_markers WHERE destination=? AND session_id=? AND binding_scope=? AND category='waiting'").run(e.destination,bound,executionScope);} this.db.prepare('INSERT OR REPLACE INTO channel_notice_settings VALUES (?,?,?,?,?,?,?,?)').run(e.destination,bound,executionScope,Number(next.paused),Number(next.completed),Number(next.waiting),Number(next.failed),next.revision);if (policyCursor !== undefined) this.turnCards.noticePolicy([e.destination,bound,executionScope],this.noticePolicySequence(bound,policyCursor),priorPush,this.allowTurnPush(e.destination,bound,executionScope));this.db.exec('COMMIT');} catch(error) {this.db.exec('ROLLBACK');throw error;} const panel=this.noticePanel(e.destination,bound,executionScope,session);if(e.cardMessageId) await updateReply(buildSessionPanel(session,panel,this.accessMode(e.destination)==='interactive' ? await this.service.getWorkState(bound) : null));else await reply({title:'通知设置',...panel});return next; }
+    if(a.action==='notice_settings') {await guard(); const old=this.noticeSettings(e.destination,bound,executionScope); const priorPush=this.allowTurnPush(e.destination,bound,executionScope); if(old.revision!==a.settingsRevision) throw {detail:contractError('stale_revision','stale notification settings')}; const next={...old,...(a.field==='legacy'?{}:{[a.field]:a.value}),revision:old.revision+1}; const policyCursor = await this.noticePolicyCursor(bound, a.field !== 'waiting' && a.field !== 'failed', guard); this.db.exec('BEGIN IMMEDIATE'); try {if(a.field==='legacy') this.db.prepare("UPDATE channel_preferences SET event_types='[]' WHERE destination=? AND session_id=?").run(e.destination,bound); if(a.field==='paused' && !a.value) {this.db.prepare('UPDATE channel_preferences SET enabled=1 WHERE destination=? AND session_id=?').run(e.destination,bound);this.db.prepare("DELETE FROM channel_notice_markers WHERE destination=? AND session_id=? AND binding_scope=? AND category='waiting'").run(e.destination,bound,executionScope);} this.db.prepare('INSERT OR REPLACE INTO channel_notice_settings VALUES (?,?,?,?,?,?,?,?)').run(e.destination,bound,executionScope,Number(next.paused),Number(next.completed),Number(next.waiting),Number(next.failed),next.revision);if (policyCursor !== undefined) this.turnCards.noticePolicy([e.destination,bound,executionScope],this.noticePolicySequence(bound,policyCursor),priorPush,this.allowTurnPush(e.destination,bound,executionScope));this.db.exec('COMMIT');} catch(error) {this.db.exec('ROLLBACK');throw error;}
+      const panel = this.noticePanel(e.destination, bound, executionScope, session);
+      if (e.cardMessageId) {
+        const accessMode = this.accessMode(e.destination);
+        const work = accessMode === 'interactive' ? await this.service.getWorkState(bound) : null;
+        await updateReply(buildSessionPanel(session, panel, work, {
+          accessMode,
+          externalHolder: this.readExternalHolder(session),
+          externallyWorking: this.topicTitleIsRunning(e.destination, bound, executionScope),
+          recoveryQuarantined: this.service.store?.recoveryQuarantined(bound) ?? false,
+        }));
+      } else await reply({ title: '通知设置', ...panel });
+      return next;
+    }
     if (a.action === 'notifications') {
       if (session.revision !== a.revision || session.control.generation !== a.controlGeneration) throw new Error('stale revision');
       const prior = this.allowTurnPush(e.destination,bound,executionScope);
@@ -1251,6 +1266,7 @@ export class FeishuChannel {
       await syncTopicRootTitle(this.db, this.port, e.destination, executionScope, session, card => this.stampCard(e.destination, card), guard, {
         externallyWorking,
         accessMode: mode,
+        recoveryQuarantined: this.service.store?.recoveryQuarantined(bound) ?? false,
         externalHolder,
         ...(queuedCount !== undefined ? { queuedCount } : {}),
         ...(activeBackgroundCount !== undefined ? { activeBackgroundCount } : {}),
@@ -1383,7 +1399,11 @@ export class FeishuChannel {
       const currentSession = await this.service.getSession(bound);
       const externalHolder = this.readExternalHolder(currentSession);
       const options = {
-        ...(externalHolder ? { externalHolder } : {}),
+        accessMode: this.accessMode(e.destination),
+        externallyWorking: this.topicTitleIsRunning(e.destination, bound, executionScope),
+        externalHolder,
+        recoveryQuarantined: this.service.store?.recoveryQuarantined(bound) ?? false,
+        lockedReleaseGeneration: lockedReleaseGeneration ?? null,
         ...(lockedSessionReason(currentSession) ? {canReleaseLockedControl:await this.canManageBinding(e)} : {}),
       };
       await updateReply(buildSessionPanel(currentSession,this.noticePanel(e.destination,bound,executionScope,currentSession),await this.service.getWorkState(bound),options));
@@ -1507,7 +1527,17 @@ export class FeishuChannel {
     const publishFeedback = (operation: Operation) => publishOperationFeedback(this.db,this.service,this.authorize,scopeKey,operation,syncGuard,
       async session => {
         const externalHolder = this.readExternalHolder(session);
-        return buildSessionPanel(session,this.noticePanel(destination,sessionId,scope,session),await this.service.getWorkState(sessionId),externalHolder ? { externalHolder } : undefined);
+        const lockedRelease = operation.action === 'releaseControl' ? this.db.prepare(`
+          SELECT json_extract(r.result,'$.lockedReleaseGeneration') AS generation
+          FROM channel_receipts r JOIN channel_inbox_scope s USING (event_id)
+          WHERE s.scope=? AND r.state='completed' AND json_extract(r.result,'$.operationId')=?
+        `).get(scope, operation.operationId) as { generation: number | null } | undefined : undefined;
+        return buildSessionPanel(session,this.noticePanel(destination,sessionId,scope,session),await this.service.getWorkState(sessionId), {
+          accessMode: row.access_mode, externalHolder,
+          externallyWorking: this.topicTitleIsRunning(destination, sessionId, scope),
+          recoveryQuarantined: this.service.store?.recoveryQuarantined(sessionId) ?? false,
+          lockedReleaseGeneration: lockedRelease?.generation ?? null,
+        });
       },
       (envelope,card,suffix,guard) => this.deliverOrUpdate(envelope,card,suffix,guard,false));
     const syncTitle = async (session: Session, externallyWorking: boolean) => {
@@ -1522,6 +1552,7 @@ export class FeishuChannel {
         {
           externallyWorking,
           accessMode: row.access_mode,
+          recoveryQuarantined: this.service.store?.recoveryQuarantined(sessionId) ?? false,
           externalHolder,
           ...(queuedCount !== undefined ? { queuedCount } : {}),
           ...(activeBackgroundCount !== undefined ? { activeBackgroundCount } : {}),
@@ -2058,7 +2089,8 @@ export class FeishuChannel {
       } catch (error) { this.db.exec('ROLLBACK'); throw error; }
       return result(liveRunning);
     };
-    const deliverCliPrompts = async (session: Session, candidates: readonly Message[]) => {
+    const deliverCliPrompts = async (snapshot: SessionSnapshot, candidates: readonly Message[]) => {
+      const { session } = snapshot;
       if (!isCliReadonly(session) || !candidates.length) return;
       const ordered = [...candidates].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
       for (const message of ordered) {
@@ -2090,22 +2122,17 @@ export class FeishuChannel {
         }
         if (claimed) {
           const providerLabel = providerDisplayLabel(session.native.provider);
-          const statusLabels: Record<Session['status'], string> = {
-            read_only: '只读镜像',
-            running: '运行中',
-            idle: '空闲',
-            waiting_approval: '等待审批',
-            waiting_question: '等待回答',
-            interrupted: '已中断',
-            failed: '执行失败',
-            unreachable: '暂不可达',
-          };
-          const statusText = statusLabels[session.status] ?? session.status;
+          const { statusLabel } = projectSessionPresentation(session, {
+            accessMode: row.access_mode,
+            externalHolder: this.readExternalHolder(session),
+            externallyWorking: isExternallyWorking(snapshot),
+            recoveryQuarantined: this.service.store?.recoveryQuarantined(sessionId) ?? false,
+          });
           const cliCard: ChannelCard = {
             schema: '2.0',
-            title: `💻 CLI 指令 · ${providerLabel} · ${statusText}`,
+            title: `💻 CLI 指令 · ${providerLabel} · ${statusLabel}`,
             template: 'blue',
-            text: `${body}\n\n---\n**会话状态**：${statusText}（电脑终端发起 · 发消息可自动接管续聊）`,
+            text: `${body}\n\n---\n**会话状态**：${statusLabel}（电脑终端发起 · 发消息可自动接管续聊）`,
             actions: [{ label: '查看状态', value: { action: 'panel' } }],
           };
           await this.port.send(destination, this.stampCard(destination, cliCard), deliveryId, syncGuard);
@@ -2129,7 +2156,7 @@ export class FeishuChannel {
       const push = { ...snapshot, messages: snapshot.messages.filter(m => m.sessionId === sessionId && canDeliver(m)) };
       for (const m of push.messages) if (overrides.has(m.messageId) &&
         (m.role === 'assistant' || isCliPrompt(push.session, m))) pendingCut.add(m.messageId);
-      await deliverCliPrompts(push.session, push.messages);
+      await deliverCliPrompts(snapshot, push.messages);
       const ro = await syncReadonlyLiveCard(push.session, snapshot, events, canDeliver, recoveryTurns);
       const candidates = push.messages.filter(m => m.role === 'assistant' && unseen(m) && !ro.handledIds.has(m.messageId));
       const handled = await this.turnCards.sync(scopeKey, snapshot, events, candidates, allowedPush, recovery ? undefined : expiredFrom, {
