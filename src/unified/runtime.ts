@@ -29,7 +29,6 @@ import { type AgyQuotaSnapshot } from './agy-quota.js';
 import { AgyAcpTransport } from './agy-transport.js';
 import { agyFileFingerprint } from './agy/catalog-summaries.js';
 import { createCachedAgyHolderReader, defaultAgyConversationsDir, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
-import { parseRunnerState } from './session-host/server.js';
 import type { AgySessionStatusItem } from './agy/session-status.js';
 import { providerTitlePrefix } from './feishu-cards.js';
 import { DecisionSyncStore } from './decision-sync.js';
@@ -1054,9 +1053,8 @@ export class UnifiedRuntime {
       const probe = await provider.probe(session.native);
       if (probe.status !== 'alive' || probe.instanceId !== cursor.instanceId || !probe.nativeActive ||
           probe.activeTurnId !== null || probe.pendingInteractionCount !== 0) return false;
-      const state = parseRunnerState(probe.state);
-      if (state.activeTurn || state.pendingInteraction !== null || state.pendingWakeup ||
-          state.pendingSubagent || state.residual !== 'none') return false;
+      const state = probe.state as { idle?: boolean; seq?: number } | null;
+      if (state?.idle !== true || state.seq !== cursor.lastSeq) return false;
       const latest = this.store.getHostedCursor(sessionId);
       if (latest?.instanceId !== cursor.instanceId || latest.lastSeq !== cursor.lastSeq ||
           this.store.getSession(sessionId).revision !== session.revision ||

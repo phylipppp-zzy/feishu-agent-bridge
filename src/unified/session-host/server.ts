@@ -551,7 +551,9 @@ export class SessionHostServer {
     return {
       version: 1, instanceId: this.options.instanceId, ref: this.ref, releaseDir: this.options.releaseDir,
       hostNonce: challenge.hostNonce, hostMac: handshakeMac(this.options.secret, 'host', challenge),
-      capabilities: { ...this.options.runner.capabilities as object, ...(this.options.capabilities ?? hostCapabilities) }, state: { activeTurn: this.state.activeTurn, residual: this.state.residual },
+      capabilities: { ...this.options.runner.capabilities as object, ...(this.options.capabilities ?? hostCapabilities) },
+      state: { activeTurn: this.state.activeTurn, residual: this.state.residual,
+        idle: this.retirementBlocker() === null, seq: this.seq },
     };
   }
 

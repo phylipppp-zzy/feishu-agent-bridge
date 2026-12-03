@@ -205,6 +205,7 @@ test('authenticates both peers, rejects reused or forged challenges, and keeps h
   const { paths, secret, connect, journal } = await fixture(t);
   const client = await connect({ bridgeEpoch: 10 });
   assert.equal(client.hello.instanceId, instanceId);
+  assert.deepEqual(client.hello.state, { activeTurn: false, residual: 'none', idle: true, seq: 0 });
   assert.equal(journal.getState('bridgeEpoch'), undefined);
   assert.equal((await client.attach()).mode, 'snapshot');
   assert.equal(journal.getState('bridgeEpoch'), 10);
