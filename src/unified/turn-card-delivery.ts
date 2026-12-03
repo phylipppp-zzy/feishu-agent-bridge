@@ -1381,21 +1381,23 @@ export class TurnCardDelivery {
       if (replayTurns.has(id) || options?.skipTurnIds?.has(id) || options?.recoveryTurns && !options.recoveryTurns.has(id)) continue;
       const turn = turns.get(id);
       if (turn?.status === 'queued' || turn?.inputId && this.compactBaselines.has(turn.inputId)) continue;
-      const seq = timing.get(id)?.liveStartSequence;
-      const started = timing.get(id)?.startedMs ?? timestampMs(turn?.startedAt);
-      const anchor = (turn?.inputId ? anchorById.get(turn.inputId) : undefined) ?? lastUserByTurn.get(id) ??
-        savedOwners.get(id) ??
-        (seq != null ? anchors.findLast(a => (snapshot.messageDeliveryMeta?.[a.messageId]?.eligibleEventSeq ?? Infinity) <= seq) : undefined) ??
-        (started !== null ? anchors.findLast(a =>
-          (timestampMs(turns.get(a.turnId)?.startedAt) ?? Infinity) <= started) : undefined) ??
-        (id.startsWith('wakeup:') ? (anchors.length === 1 ? latestAnchor : undefined) : owners.get(id));
-      if (!anchor) {
-        if (id.startsWith('wakeup:') && !this.slot([...key, id]) && !this.replySlot([...key, id])) {
+      const wakeup = id.startsWith('wakeup:');
+      let anchor = (turn?.inputId ? anchorById.get(turn.inputId) : undefined) ?? lastUserByTurn.get(id) ?? savedOwners.get(id);
+      if (!anchor && wakeup) {
+        // AGY starts a wakeup when the callback arrives, possibly after a newer user instruction.
+        if (anchors.length === 1) anchor = latestAnchor;
+        else if (!this.slot([...key, id]) && !this.replySlot([...key, id])) {
           ids.delete(id);
-          for (const message of replies.get(id) ?? []) handled.add(message.messageId);
+          continue;
         }
-        continue;
+      } else if (!anchor) {
+        const seq = timing.get(id)?.liveStartSequence;
+        const started = timing.get(id)?.startedMs ?? timestampMs(turn?.startedAt);
+        anchor = (seq != null ? anchors.findLast(a => (snapshot.messageDeliveryMeta?.[a.messageId]?.eligibleEventSeq ?? Infinity) <= seq) : undefined) ??
+          (started !== null ? anchors.findLast(a => (timestampMs(turns.get(a.turnId)?.startedAt) ?? Infinity) <= started) : undefined) ??
+          owners.get(id);
       }
+      if (!anchor) continue;
       const group = rounds.get(anchor) ?? [];
       group.push(id);
       rounds.set(anchor, group);

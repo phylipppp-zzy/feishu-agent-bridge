@@ -826,12 +826,13 @@ test('user anchors group internal turns and wakeups through restart, then send o
 test('a first-seen wakeup without ownership evidence does not appear under the next user anchor', async t => {
   const x = dualCardFixture(t);
   const a = { ...x.message('A'), messageId: 'a', role: 'user' as const, sequence: 1 };
-  const next = { ...x.turn, turnId: 'next', startedAt: null };
+  const next = { ...x.turn, turnId: 'next', startedAt: '2026-12-03T00:01:00Z' };
   const b = { ...a, messageId: 'b', turnId: next.turnId, sequence: 2 };
   const late = { ...x.message('late wakeup'), turnId: 'wakeup:late', sequence: 3 };
   const tools = [{ turnId: next.turnId, callId: 'b-tool', tool: 'shell',
     summary: 'B tool', phase: 'running' as const, sequence: 1, connectionGeneration: 1 }];
-  await x.round([a, b, late], [x.turn, next], tools);
+  const wakeup = { ...x.turn, turnId: late.turnId, inputId: null, startedAt: '2026-12-03T00:02:00Z' };
+  await x.round([a, b, late], [x.turn, next, wakeup], tools);
   assert.ok(x.writes.some(w => JSON.stringify(w.card).includes('B tool')));
   assert.ok(x.writes.every(w => !JSON.stringify(w.card).includes('late wakeup')));
 });
