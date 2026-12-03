@@ -80,6 +80,7 @@ export interface HistoryRefreshOptions {
   purpose?: HistoryRefreshPurpose;
   continuousBoundaryProven?: boolean;
   previousKnownMessageIds?: ReadonlySet<string>;
+  trackNativeBoundary?: boolean;
 }
 
 type IngestionSnapshot = Pick<SessionSnapshot, 'messages' | 'turns'> & { session?: Session | null };
@@ -1181,6 +1182,9 @@ export class UnifiedStore {
       sessionId,
     );
   }
+  isBridgeInputTurn(sessionId: string, turnId: string): boolean {
+    return !!this.row('SELECT 1 FROM operation_turns WHERE session_id=? AND turn_id=?', sessionId, turnId);
+  }
   unknownOperationIds(): string[] {
     const rows = this.db.prepare("SELECT id FROM operations WHERE json_extract(value,'$.status')='unknown' ORDER BY rowid").all() as Array<{ id: string }>;
     return rows.map(r => String(r.id));
@@ -1469,7 +1473,7 @@ export class UnifiedStore {
     }));
   }
   private ingestHistoryInTransaction(current: Session, observed: IngestionSnapshot,
-    mode: { kind: 'attach'; baseline: boolean } | ({ kind: 'history' } & HistoryRefreshOptions) |
+    mode: { kind: 'attach'; baseline: boolean } | ({ kind: 'history'; nativeBoundary?: ReadonlySet<string>; nativeIds?: readonly string[] } & HistoryRefreshOptions) |
       { kind: 'snapshot'; evidence: VerifiedHostedLiveEvidence | undefined; active: boolean }): void {
     const { sessionId } = current;
     const source = observed.session;
@@ -1498,14 +1502,15 @@ export class UnifiedStore {
       current.status === 'read_only' && current.control.input !== 'available';
     const appended = new Set<string>();
     if (polling && mode.kind === 'history' && mode.continuousBoundaryProven === true) {
-      const prior = new Set([...persisted.keys(), ...(mode.previousKnownMessageIds ?? [])]);
-      const ids = observed.messages.map(message => message.messageId);
+      const prior = new Set(mode.nativeBoundary ?? [...persisted.keys(), ...(mode.previousKnownMessageIds ?? [])]);
+      const ids = mode.nativeIds ?? observed.messages.map(message => message.messageId);
+      const hadPrior = prior.size > 0;
       let boundary = -1;
       for (const [index, id] of ids.entries()) {
-        prior.delete(id);
-        if (persisted.has(id)) boundary = index;
+        const known = prior.delete(id);
+        if (mode.nativeBoundary ? known : persisted.has(id)) boundary = index;
       }
-      if (!prior.size && (boundary >= 0 || persisted.size === 0) && new Set(ids).size === ids.length) {
+      if (!prior.size && (boundary >= 0 || !hadPrior) && new Set(ids).size === ids.length) {
         for (const id of ids.slice(boundary + 1)) if (!persisted.has(id)) appended.add(id);
       }
     }
@@ -1573,31 +1578,53 @@ export class UnifiedStore {
     const previous = old.blocks[0], next = incoming.blocks[0];
     return previous?.type === 'text' && next?.type === 'text' && previous.text !== next.text && previous.text.includes(next.text);
   }
+  private readonly nativeHistoryCuts = new Map<string, {
+    connection: number; control: number; ids: ReadonlySet<string>;
+  }>();
+  clearNativeHistoryCut(sessionId: string): void { this.nativeHistoryCuts.delete(sessionId); }
+
   /** Commit the snapshot only while the read's native identity and control scope still hold. */
   applyHistoryRefresh(expected: Session, generation: number, observed: SessionSnapshot,
-    { localDiskRead = false, purpose = 'initial_hydrate', ...boundary }: HistoryRefreshOptions & { localDiskRead?: boolean } = {}): boolean { return this.transaction(() => {
-    const id = expected.sessionId, current = this.session(id);
-    const readonly = current.status === 'read_only' && current.control.input !== 'available';
-    const quarantine = this.getRecoveryQuarantine(id);
-    if (this.isDetached(id) || (quarantine && (!readonly ||
-        (current.native.provider === 'agy' && !quarantine.releaseConfirmed && !localDiskRead))) ||
-        this.connectionGeneration(id) !== generation ||
-        current.control.generation !== expected.control.generation || current.control.input !== expected.control.input ||
-        (current.status === 'read_only') !== (expected.status === 'read_only') ||
-        current.project !== expected.project || payloadDigest(current.native) !== payloadDigest(expected.native)) return false;
-    if (readonly) {
-      const title = observed.session.title?.trim() || current.title;
-      const candidateTime = Date.parse(observed.session.updatedAt ?? ''), currentTime = Date.parse(current.updatedAt ?? '');
-      const updatedAt = Number.isFinite(candidateTime) && (!Number.isFinite(currentTime) || candidateTime > currentTime) ? observed.session.updatedAt : current.updatedAt;
-      if (title !== current.title || updatedAt !== current.updatedAt) {
-        const next = {...current,title,...(updatedAt ? {updatedAt} : {}),revision:current.revision+1};
-        this.run('UPDATE sessions SET value=?,revision=? WHERE id=?',JSON.stringify(next),next.revision,id);
-        this.eventFor(id,id,next.revision,'session.updated',null,next);
+    { localDiskRead = false, purpose = 'initial_hydrate', trackNativeBoundary = false, ...boundary }: HistoryRefreshOptions & { localDiskRead?: boolean } = {}): boolean {
+    const id = expected.sessionId, control = expected.control.generation;
+    const cut = this.nativeHistoryCuts.get(id);
+    const nativeBoundary = trackNativeBoundary && purpose === 'readonly_poll' &&
+      cut?.connection === generation && cut.control === control ? cut.ids : undefined;
+    // AGY returns a transcript followed by ACP-local messages. Only transcript IDs
+    // establish the native suffix, including IDs reconciled away during ingestion.
+    const nativeIds = trackNativeBoundary ? observed.messages.filter(message => expected.native.provider === 'agy'
+      ? isAgyTranscriptMessage(message) : message.source === expected.native.provider).map(message => message.messageId) : undefined;
+    const committed = this.transaction(() => {
+      const current = this.session(id);
+      const readonly = current.status === 'read_only' && current.control.input !== 'available';
+      const quarantine = this.getRecoveryQuarantine(id);
+      if (this.isDetached(id) || (quarantine && (!readonly ||
+          (current.native.provider === 'agy' && !quarantine.releaseConfirmed && !localDiskRead))) ||
+          this.connectionGeneration(id) !== generation ||
+          current.control.generation !== expected.control.generation || current.control.input !== expected.control.input ||
+          (current.status === 'read_only') !== (expected.status === 'read_only') ||
+          current.project !== expected.project || payloadDigest(current.native) !== payloadDigest(expected.native)) return false;
+      if (readonly) {
+        const title = observed.session.title?.trim() || current.title;
+        const candidateTime = Date.parse(observed.session.updatedAt ?? ''), currentTime = Date.parse(current.updatedAt ?? '');
+        const updatedAt = Number.isFinite(candidateTime) && (!Number.isFinite(currentTime) || candidateTime > currentTime) ? observed.session.updatedAt : current.updatedAt;
+        if (title !== current.title || updatedAt !== current.updatedAt) {
+          const next = {...current,title,...(updatedAt ? {updatedAt} : {}),revision:current.revision+1};
+          this.run('UPDATE sessions SET value=?,revision=? WHERE id=?',JSON.stringify(next),next.revision,id);
+          this.eventFor(id,id,next.revision,'session.updated',null,next);
+        }
       }
+      this.ingestHistoryInTransaction(current, observed, { kind: 'history', ...boundary,
+        purpose: trackNativeBoundary && !nativeBoundary ? 'initial_hydrate' : purpose,
+        ...(nativeBoundary && nativeIds ? { nativeBoundary, nativeIds } : {}),
+      });
+      return true;
+    });
+    if (committed && nativeIds && new Set(nativeIds).size === nativeIds.length) {
+      this.nativeHistoryCuts.set(id, { connection: generation, control, ids: new Set([...nativeBoundary ?? [], ...nativeIds]) });
     }
-    this.ingestHistoryInTransaction(current, observed, { kind: 'history', purpose, ...boundary });
-    return true;
-  }); }
+    return committed;
+  }
   setConnectionGeneration(sessionId: string, expected: number, next: number): void {
     this.transaction(() => this.setConnectionGenerationInTransaction(sessionId,expected,next));
   }

@@ -11,6 +11,7 @@ import { parseCursorSeqStrict } from '../src/unified/turn-card-delivery.js';
 import { FeishuChannel, type FeishuPort } from '../src/unified/feishu-channel.js';
 import { hostedProjection } from '../src/unified/hosted-restore.js';
 import { matchRegisteredReplyFiles } from '../src/unified/reply-artifacts.js';
+import { createIntegratedRuntime } from '../src/unified/runtime.js';
 import { UnifiedCore } from '../src/unified/service.js';
 import { SessionHostJournal } from '../src/unified/session-host/journal.js';
 import { sessionKey } from '../src/unified/session-host/protocol.js';
@@ -377,6 +378,145 @@ test('unknown CLI prompt claim survives restart without becoming known', async t
   assert.equal(f.output.filter(x => x.id.startsWith('cli-prompt:')).length, 2);
   assert.equal(f.db.prepare("SELECT state FROM channel_deliveries WHERE delivery_id LIKE 'cli-prompt:%'").get()?.state, 'sent');
   assert.equal(f.db.prepare("SELECT revision FROM channel_known_messages WHERE message_id='cli'").get()?.revision, 1);
+});
+test('interactive AGY topic mirrors only continuous CLI history and can take control again', async t => {
+  const project = mkdtempSync(join(tmpdir(), 'interactive-cli-mirror-'));
+  const coreDb = join(project, 'core.sqlite'), channelDb = join(project, 'channel.sqlite');
+  const destination = 'topic:cli';
+  const available = { status: 'available' } as const;
+  const interactive: Session = {
+    sessionId: id, native, project, title: 'AGY', status: 'idle', revision: 0,
+    capabilities: { view: available, send: available, queue: available, answer: available, approve: available,
+      steer: { status: 'unsupported', reason: 'ACP' }, interrupt: available, handoff: available, files: available, config: available },
+    control: { serviceId: native.serviceId, owner: native.serviceId, generation: 2, input: 'available', operationId: null, reason: null },
+  };
+  const readonly: Session = {
+    ...interactive, status: 'read_only', revision: 1,
+    control: { ...interactive.control, owner: null, generation: 1, input: 'unavailable', reason: 'external CLI' },
+  };
+  const formerPrompt = msg('acp-user', 'acp-turn', 'sent from Feishu', 'user');
+  const formerReply = msg('acp-reply', 'acp-turn', 'old Feishu answer');
+  const imported = [
+    msg('old-user', 'step-1', 'old CLI command', 'user'), msg('old-reply', 'step-2', 'old CLI answer'),
+    msg('native-old-user', 'step-3', 'sent from Feishu', 'user'), msg('native-old-reply', 'step-4', 'old Feishu answer'),
+  ];
+  let messages = [...imported];
+  let session = readonly;
+  let resumes = 0;
+  const submitted: string[] = [];
+  const unexpected = async () => { throw new Error('unexpected provider call'); };
+  const platform: PlatformPort = {
+    provider: 'agy', onObservation: () => () => {},
+    list: async () => ({ items: [session], nextCursor: null }),
+    read: async () => ({ session, messages, interactions: [], connectionGeneration: resumes }),
+    async resume() {
+      resumes++;
+      session = interactive;
+      return { status: 'submitted', nativeReference: native.nativeSessionId, connectionGeneration: resumes };
+    },
+    async input(_native, mode, blocks, guard) {
+      guard.assertCurrent();
+      assert.equal(mode, 'new');
+      assert.equal(blocks[0]?.type, 'text');
+      submitted.push(blocks[0].text);
+      return { status: 'submitted', nativeReference: 'resumed-turn' };
+    },
+    listModels: async () => [], listArtifacts: async () => [],
+    create: unexpected, respond: unexpected, control: unexpected, interrupt: unexpected,
+    updateSettings: unexpected, readArtifact: unexpected,
+  };
+  const sent: Array<{ id: string; title: string; text: string }> = [];
+  const port: FeishuPort = {
+    isTopicDestination: d => d === destination,
+    async send(target, card, deliveryId) {
+      assert.equal(target, destination);
+      sent.push({ id: deliveryId, title: card.title, text: card.text });
+      return 'card-' + sent.length;
+    },
+    update: async () => {}, sendFile: async () => {},
+    lookupDelivery: async deliveryId => sent.some(row => row.id === deliveryId) ? 'sent' : 'not_sent',
+  };
+  const open = () => createIntegratedRuntime({
+    coreDb, channelDb, artifactStatePath: join(project, 'artifacts'), catalogSources: [],
+    allowedProjectRoots: [project], outputRoots: [project], allowedDestinations: [destination],
+    ownerOpenId: identity.subject, hostId: native.hostId, agy: { serviceId: native.serviceId },
+    claudeServiceId: 'claude', claudeStateDir: project, codexServiceId: 'codex', codexEndpoint: 'codex-proxy://default',
+    intervalMs: 100, autoTakeControlOnInput: true, approvalPolicy: { enabled: false },
+  }, port, [platform]);
+  let runtime = await open();
+  t.after(async () => { await runtime.close(); rmSync(project, { recursive: true, force: true }); });
+  runtime.store.insertSession(readonly);
+  const original = { targetId: id, operationId: 'original-input', idempotencyKey: 'original-input',
+    expectedRevision: readonly.revision, controlGeneration: readonly.control.generation, identity };
+  runtime.store.registerOperation(original, 'submitInput', { mode: 'new', blocks: formerPrompt.blocks });
+  runtime.store.putTurn(finished(formerPrompt.turnId));
+  assert.ok(runtime.store.claimOutbox(original.operationId));
+  runtime.store.acceptSubmission(original.operationId, formerPrompt.turnId);
+  runtime.store.putMessage(formerPrompt, null);
+  runtime.store.putMessage(formerReply, null);
+  const seedCore = new DatabaseSync(coreDb);
+  seedCore.prepare('INSERT INTO interactive_intent VALUES (?)').run(id);
+  seedCore.close();
+  const db = new DatabaseSync(channelDb);
+  t.after(() => db.close());
+  db.prepare("INSERT INTO channel_bindings VALUES (?,?,?,?,?,1,'interactive')")
+    .run(destination, id, 'cli-binding', identity.source, identity.subject);
+  const scope = JSON.stringify(db.prepare('SELECT session_id,binding_id,revision,access_mode FROM channel_bindings').get());
+  db.prepare('INSERT INTO channel_cursors VALUES (?,?,?,?)').run(destination, id, encodeCursor(id, 0), scope);
+  await runtime.close();
+  runtime = await open();
+  assert.ok(runtime.channel.recoveryBoundary(destination, id, scope));
+  await runtime.tick();
+  assert.equal(sent.length, 0);
+  const startupCut = runtime.store.eventWatermark(id);
+
+  messages.splice(1, 0, msg('older-page', 'line-2', 'late appearance of older transcript data'));
+  messages.push(msg('cli-user', 'step-5', 'fresh CLI command', 'user'), msg('cli-reply', 'step-6', 'fresh CLI answer'));
+  runtime.store.putMessage({ ...msg('feishu-user', 'feishu-turn', 'local input', 'user'), source: 'feishu' }, null);
+  runtime.store.putMessage({ ...formerPrompt, revision: 2, blocks: [{ type: 'text', text: 'updated Feishu input' }] }, 1);
+  await runtime.tick();
+  const meta = runtime.store.snapshot(id).value.messageDeliveryMeta!;
+  assert.equal(meta['older-page']?.deliveryEligible, false);
+  for (const key of ['cli-user', 'cli-reply']) {
+    assert.equal(meta[key]?.basis, 'readonly_continuous_append', key);
+    assert.equal(meta[key]?.deliveryEligible, true, key);
+    assert.ok(meta[key]!.eligibleEventSeq! > startupCut);
+    assert.ok(runtime.store.matchesMessageDeliveryEvidence(runtime.store.findMessage(id, key)!));
+  }
+  assert.equal(runtime.channel.readonlyHydrated(destination, id), true);
+  await runtime.tick();
+  const prompts = () => sent.filter(row => row.id.startsWith('cli-prompt:'));
+  const replies = () => sent.filter(row => row.id.startsWith('turn-reply:'));
+  assert.equal(prompts().length, 1);
+  assert.match(prompts()[0]!.title, /💻 CLI 指令/);
+  assert.match(prompts()[0]!.text, /fresh CLI command/);
+  assert.deepEqual(replies().map(row => row.text), ['fresh CLI answer']);
+  assert.equal(runtime.channel.accessMode(destination), 'interactive');
+  assert.equal(runtime.store.hasInteractiveIntent(id), true);
+
+  // An ambiguous CLI receipt must still be reconciled when the event cursor is caught up.
+  const promptId = prompts()[0]!.id;
+  db.prepare("UPDATE channel_deliveries SET state='unknown' WHERE delivery_id=?").run(promptId);
+  db.prepare("DELETE FROM channel_known_messages WHERE message_id='cli-user'").run();
+  await runtime.channel.sync(destination);
+  assert.equal(db.prepare('SELECT state FROM channel_deliveries WHERE delivery_id=?').get(promptId)?.state, 'sent');
+  assert.equal(prompts().length, 1);
+
+  await runtime.close();
+  messages.push(msg('offline-user', 'step-7', 'while bridge stopped', 'user'), msg('offline-reply', 'step-8'));
+  runtime = await open();
+  await runtime.tick();
+  assert.equal(prompts().length, 1);
+  assert.equal(replies().length, 1);
+
+  await runtime.handleTrusted({ destination, identity, eventId: 'resume-from-feishu' },
+    { action: 'input', text: 'continue from Feishu', mode: 'new' });
+  await runtime.tick();
+  assert.deepEqual(submitted, ['continue from Feishu']);
+  assert.equal(resumes, 1);
+  assert.equal(runtime.store.getSession(id).control.input, 'available');
+  assert.equal(runtime.channel.accessMode(destination), 'interactive');
+  assert.equal(prompts().length, 1);
 });
 test('upgrade carries forward the prior consumed cut and delivers the gap', async t => {
   const f = fixture(t);
