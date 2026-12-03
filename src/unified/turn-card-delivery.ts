@@ -1388,8 +1388,14 @@ export class TurnCardDelivery {
         (seq != null ? anchors.findLast(a => (snapshot.messageDeliveryMeta?.[a.messageId]?.eligibleEventSeq ?? Infinity) <= seq) : undefined) ??
         (started !== null ? anchors.findLast(a =>
           (timestampMs(turns.get(a.turnId)?.startedAt) ?? Infinity) <= started) : undefined) ??
-        owners.get(id) ?? (anchors.length === 1 && id.startsWith('wakeup:') ? latestAnchor : undefined);
-      if (!anchor) continue;
+        (id.startsWith('wakeup:') ? (anchors.length === 1 ? latestAnchor : undefined) : owners.get(id));
+      if (!anchor) {
+        if (id.startsWith('wakeup:') && !this.slot([...key, id]) && !this.replySlot([...key, id])) {
+          ids.delete(id);
+          for (const message of replies.get(id) ?? []) handled.add(message.messageId);
+        }
+        continue;
+      }
       const group = rounds.get(anchor) ?? [];
       group.push(id);
       rounds.set(anchor, group);
