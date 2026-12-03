@@ -1,10 +1,11 @@
 import type { UnifiedService } from './adapter.js';
 import type { AgyQuotaSnapshot } from './agy-quota.js';
-import { formatInlineCode, formatResumeCommand, sessionStatusLabel, sessionStatusTemplate, shortenHomePath } from './card-formatters.js';
+import { formatInlineCode, formatResumeCommand, shortenHomePath } from './card-formatters.js';
 import type { Session } from './contracts.js';
 import { formatContextUsageBadge, type ContextUsageInfo } from './context-usage.js';
 import { providerDisplayLabel, type ChannelCard } from './feishu-cards.js';
 import { formatQuotaSummary } from './health-card.js';
+import { projectSessionPresentation, type SessionPresentationOptions } from './topic-title-sync.js';
 import { formatCompactModelBadge } from './turn-progress-card.js';
 
 type Panel = Pick<ChannelCard, 'text' | 'actions'>;
@@ -64,13 +65,12 @@ export function buildSessionPanel(
   session: Session,
   notice: Panel,
   work: Awaited<ReturnType<UnifiedService['getWorkState']>> | null,
-  options?: {
+  options?: SessionPresentationOptions & {
     quota?: AgyQuotaSnapshot | null;
     contextUsage?: ContextUsageInfo | null;
     modelBadge?: string;
     canReleaseLockedControl?: boolean;
-    externalHolder?: { pid: number; tty?: string } | null;
-    externallyWorking?: boolean;
+    lockedReleaseGeneration?: number | null;
   },
 ): ChannelCard {
   const command = formatResumeCommand(session.native);
@@ -80,12 +80,11 @@ export function buildSessionPanel(
   const updated = formatBeijingShort(session.updatedAt);
   const modelLabel = options?.modelBadge?.trim() || formatCompactModelBadge(options?.contextUsage?.model);
   const ctxBadge = formatContextUsageBadge(options?.contextUsage);
+  const presentation = projectSessionPresentation(session, { accessMode: work ? 'interactive' : 'read_only', ...options });
   const cliHolder = options?.externalHolder ?? null;
   const controlOwnerText = cliHolder
-    ? `💻 CLI 终端控制（${cliHolder.tty?.trim() || `PID ${cliHolder.pid}`}）`
-    : work
-      ? (session.control?.input === 'available' ? '📱 飞书控制' : '📱 飞书待重连')
-      : '⚪ 未接管（发消息自动接入）';
+    ? `${presentation.controllerSummary}（${cliHolder.tty?.trim() || `PID ${cliHolder.pid}`}）`
+    : presentation.controllerSummary;
   const contextLines = [
     `🤖 Agent：${providerLabel}`,
     `📂 路径：\`${formatInlineCode(shortPath)}\``,
@@ -99,27 +98,32 @@ export function buildSessionPanel(
     ? formatQuotaSummary(options.quota)
     : [];
   const lockedReason = lockedSessionReason(session);
-  const handoff = work && session.capabilities?.handoff?.status === 'available' ? controlButton(session) : null;
+  const handoff = work && !options?.recoveryQuarantined && session.capabilities?.handoff?.status === 'available' ? controlButton(session) : null;
   const control = lockedReason && handoff?.value.release === true && options?.canReleaseLockedControl === false
     ? null : handoff;
+  const recoveringReleasedControl = control !== null && session.status === 'read_only' &&
+    session.control.owner === null && session.control.input === 'unavailable' &&
+    options?.lockedReleaseGeneration === session.control.generation - 1;
   const details = [...(lockedReason ? [lockedReason,
     control?.value.release === true ? lockedSessionGuidance : contactControllerGuidance] : []),
     ...(command ? [`电脑端接回：\`${command}\``] : []), ...quotaLines, notice.text];
-  if (!work) {
-    const roStatus = options?.externallyWorking
-      ? '终端运行中'
-      : cliHolder ? '终端空闲' : '只读';
-    const roTemplate: ChannelCard['template'] = options?.externallyWorking ? 'blue' : cliHolder ? 'green' : 'grey';
+  if (!work || (session.status === 'read_only' && !lockedReason)) {
+    const roStatus = !work && session.status !== 'read_only' && !presentation.isReconnectWarning && !presentation.isDormant
+      ? '只读' : presentation.statusLabel;
     return {
-      title: cliHolder ? '会话状态（CLI 控制）' : '只读会话',
-      template: roTemplate,
+      title: presentation.isCliHeld ? '会话状态（CLI 控制）' : work ? '会话控制' : '只读会话',
+      template: roStatus === '只读' ? 'grey' : presentation.template ?? 'grey',
       text: [...contextLines, `状态：${roStatus}`, ...details].join('\n'),
-      actions: [{ label: '一键接入并续聊', value: { action: 'upgrade' } }, ...notice.actions],
+      actions: [
+        ...(!lockedReason && !recoveringReleasedControl ? [{ label: '一键接入并续聊', value: { action: 'upgrade' } }] : []),
+        ...notice.actions,
+        ...(control && (lockedReason || recoveringReleasedControl || control.value.release === true) ? [control] : []),
+      ],
     };
   }
 
   const base = {revision:session.revision,controlGeneration:session.control.generation};
-  const available = session.control.input === 'available';
+  const available = session.control.input === 'available' && !options?.recoveryQuarantined;
   const running = work.runningTurns;
   const queued = work.queuedInputs;
   const actions: ChannelCard['actions'] = [];
@@ -146,8 +150,8 @@ export function buildSessionPanel(
     label:archived ? '恢复归档' : '归档',value:{action:'archive',archived:!archived,...base},
   });
   if (control) actions.push(control);
-  const status = archived ? '已归档' : available ? sessionStatusLabel(session.status) : '连接不可用';
+  const status = archived ? '已归档' : presentation.statusLabel;
   const text = [...contextLines, `状态：${status}`, ...details, ...(queued.length ? [`排队中：${queued.length} 条`] : [])].join('\n');
-  const template = archived ? 'grey' : available ? sessionStatusTemplate(session.status) : 'orange';
+  const template = archived ? 'grey' : presentation.template;
   return {title:'会话控制',text,actions,...(template ? {template} : {})};
 }

@@ -177,9 +177,9 @@ for (const [provider,command] of [['claude','claude --resume native'],['codex','
   await channel.handle(env('models'),{action:'models'}); const model=toFeishuCard(cards.at(-1)!) as {elements:Array<{actions?:Array<{value:unknown}>}>}; await channel.handle(env('model-choice'),parseFeishuAction(model.elements[1]!.actions![0]!.value));
   await channel.handle({...env('release'),cardMessageId:'existing-panel'},parseFeishuAction(ownedPanel.actions.find(button=>button.label==='释放控制')!.value));
   const released=patched.get('existing-panel')!;
-  assert.match(released.text,/状态：连接不可用/);
+  assert.match(released.text,/状态：休眠待唤醒/);
   assert.ok(released.text.split('\n').includes(`电脑端接回：\`${command}\``));
-  assert.ok(released.actions.some(button=>button.label==='重新接入'));
+  assert.ok(released.actions.some(button=>button.label==='一键接入并续聊'));
   await assert.rejects(channel.handle(env('attach'),parseFeishuText(`/attach ${provider} host service native interactive`)),/use upgrade/); assert.ok(calls.includes('settings'));
   await assert.rejects(channel.handle(env('other','other'),{action:'unbind'}),/binding management unauthorized/);
   await assert.rejects(channel.handle(env('other2','other'),{action:'bind',sessionId:'s'}),/binding management unauthorized/);
@@ -324,6 +324,7 @@ for (const releaseMode of ['async','sync','early-async'] as const) test(`locked 
   };
   await click('release','释放控制');
   if (releaseMode!=='async') assert.equal(synchronizedDuringRelease,true);
+  assert.ok(cards.get(cardMessageId)!.actions.every(button=>button.value.action!=='upgrade'));
   assert.equal(cards.get(cardMessageId)!.actions.find(button=>button.label==='切换到飞书')?.value.bindingId,rejected.actions[0]!.value.bindingId);
   const released=store.getSession('s');
   store.updateSession({...released,revision:released.revision+1},released.revision,released.control.generation);

@@ -5,13 +5,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Capabilities, Operation, Session, SessionSnapshot } from '../src/unified/contracts.js';
+import type { Capabilities, Message, Operation, Session, SessionSnapshot } from '../src/unified/contracts.js';
 import type { UnifiedService } from '../src/unified/adapter.js';
 import { sessionCard, type ChannelCard } from '../src/unified/feishu-cards.js';
 import { FeishuChannel, type FeishuPort } from '../src/unified/feishu-channel.js';
 import { buildSessionPanel } from '../src/unified/feishu-session-panel.js';
 import { UnifiedStore } from '../src/unified/store.js';
-import { TOPIC_TITLE_SCHEMA, syncTopicRootTitle, topicRootCard } from '../src/unified/topic-title-sync.js';
+import { projectSessionPresentation, TOPIC_TITLE_SCHEMA, syncTopicRootTitle, topicRootCard } from '../src/unified/topic-title-sync.js';
 import { createCachedAgyHolderReader, readAgyNativeStepActivity, scanAgySessionHolders } from '../src/unified/agy/process-guard.js';
 import { readDelegatedSessionActivity } from '../src/unified/agy/delegated-status.js';
 import { stage3HostCapabilities } from '../src/unified/session-host/protocol.js';
@@ -78,7 +78,7 @@ test('topicRootCard shows controller, status and queued count', () => {
   assert.match(cliIdle.text, /终端空闲\n控制方：💻 CLI 终端控制$/);
 
   const unheld = topicRootCard(makeReadOnlySession(), null, { accessMode: 'read_only', externalHolder: null });
-  assert.match(unheld.text, /只读\n控制方：⚪ 未接管（发消息自动接入）$/);
+  assert.match(unheld.text, /只读镜像\n控制方：⚪ 未接管（发消息自动接入）$/);
 });
 
 test('background activity keeps the main conversation green or grey', () => {
@@ -91,7 +91,7 @@ test('background activity keeps the main conversation green or grey', () => {
   const unheld = topicRootCard(readOnly, null, { activeBackgroundCount: 2 });
   assert.match(unheld.title, /^⚪ /u);
   assert.equal(unheld.template, 'grey');
-  assert.match(unheld.text, /只读 · 后台 2 个任务运行中/);
+  assert.match(unheld.text, /只读镜像 · 后台 2 个任务运行中/);
 
   const externalHolder = { pid: 4201 };
   const cliIdle = topicRootCard(readOnly, null, { externalHolder, activeBackgroundCount: 2 });
@@ -238,6 +238,103 @@ test('buildSessionPanel and sessionCard clearly show controller and real status 
   const cardFeishu = sessionCard(makeSession({ status: 'idle' }), 'interactive');
   assert.equal(cardFeishu.template, 'green');
   assert.match(cardFeishu.text, /🎛️ 控制方：📱 飞书控制\n/);
+});
+
+test('root and panel distinguish dormant, disconnected and CLI-controlled interactive sessions', () => {
+  const notice = { text: '通知：开启', actions: [{ label: '暂停通知', value: { action: 'notice_settings' } }] };
+  const work = { runningTurns: [], queuedInputs: [], canArchive: false };
+  const options = { accessMode: 'interactive' } as const;
+  const readOnly = makeReadOnlySession();
+  for (const status of ['read_only', 'idle'] as const) {
+    const session = { ...readOnly, status, control: { ...readOnly.control, reason: 'session awaits on-demand attach after host restart' } };
+    for (const card of [topicRootCard(session, null, options), buildSessionPanel(session, notice, work, options)]) {
+      assert.match(card.text, /⚪ 休眠待唤醒（发消息自动接入）/);
+      assert.doesNotMatch(card.text, /飞书待重连/);
+    }
+  }
+  for (const [session, evidence] of [
+    [makeSession({ status: 'unreachable' }), options],
+    [makeSession(), { ...options, recoveryQuarantined: true }],
+    [{ ...readOnly, control: { ...readOnly.control, reason: 'provider disconnected' } }, options],
+  ] as const) {
+    for (const card of [topicRootCard(session, null, evidence), buildSessionPanel(session, notice, work, evidence)]) {
+      assert.match(card.text, /⚠️ 飞书待重连/);
+      assert.doesNotMatch(card.text, /发消息自动接入/);
+    }
+  }
+  for (const externallyWorking of [true, false]) {
+    const evidence = { ...options, externalHolder: { pid: 77 }, externallyWorking };
+    const root = topicRootCard(readOnly, null, evidence);
+    const panel = buildSessionPanel(readOnly, notice, work, evidence);
+    for (const card of [root, panel]) {
+      assert.match(card.text, /💻 CLI 终端控制/);
+      assert.ok(card.text.includes(externallyWorking ? '终端运行中' : '终端空闲'));
+    }
+    assert.deepEqual(panel.actions, [{ label: '一键接入并续聊', value: { action: 'upgrade' } }, ...notice.actions]);
+  }
+  const handoffReady = makeReadOnlySession({ capabilities: { ...readOnlyCaps, handoff: avail } });
+  assert.deepEqual(buildSessionPanel(handoffReady, notice, work, options).actions,
+    [{ label: '一键接入并续聊', value: { action: 'upgrade' } }, ...notice.actions]);
+});
+
+test('channel delivers CLI prompts with the same status as the root and /panel', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-prompt-presentation-'));
+  const channelDb = join(dir, 'channel.sqlite');
+  const store = new UnifiedStore(join(dir, 'core.sqlite'));
+  const session = makeReadOnlySession();
+  store.insertSession(session);
+  const messages: Message[] = [];
+  const sent: ChannelCard[] = [];
+  const roots: ChannelCard[] = [];
+  const holder = { pid: 77, tty: '/dev/pts/7', cmdline: 'agy', kind: 'external_cli' } as const;
+  let cliHeld = true;
+  const service = {
+    store,
+    getSession: async () => session,
+    getSnapshot: async () => ({ cursor: String(messages.length), value: { session, messages, interactions: [] } }),
+    subscribeEvents: async () => ({ status: 'events', cursor: String(messages.length), events: [] }),
+    getWorkState: async () => ({ runningTurns: [], queuedInputs: [], canArchive: false }),
+  } as unknown as UnifiedService & { store: UnifiedStore };
+  const port: FeishuPort = {
+    isTopicDestination: () => true,
+    rootMessageId: () => 'root',
+    send: async (_destination, card) => { sent.push(card); return String(sent.length); },
+    update: async (_destination, _id, card) => { roots.push(card); },
+    sendFile: async () => {},
+  };
+  const channel = new FeishuChannel(service, port, async () => true, channelDb, undefined, false, {
+    readAgySessionHolder: () => cliHeld ? holder : null,
+  });
+  t.after(() => { channel.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const destination = 'topic:cli-prompt';
+  const identity = { source: 'feishu', subject: 'u1' };
+  const db = new DatabaseSync(channelDb);
+  db.prepare("INSERT INTO channel_bindings VALUES (?,?,?,?,?,1,'interactive')")
+    .run(destination, session.sessionId, 'binding', identity.source, identity.subject);
+  db.close();
+
+  await channel.sync(destination);
+  messages.push({ messageId: 'cli-user', sessionId: session.sessionId, turnId: 'cli-turn', role: 'user',
+    blocks: [{ type: 'text', text: 'CLI prompt' }], sequence: 1, revision: 1, final: true, source: 'agy' });
+  await channel.sync(destination);
+  await channel.handle({ destination, identity, eventId: 'panel' }, { action: 'panel' });
+  const { statusLabel } = projectSessionPresentation(session, { accessMode: 'interactive', externalHolder: holder });
+  assert.equal(statusLabel, '终端空闲');
+  const cliCard = sent.find(card => card.title.startsWith('💻 CLI 指令'));
+  assert.equal(cliCard?.title, `💻 CLI 指令 · Antigravity · ${statusLabel}`);
+  assert.ok(cliCard.text.includes(`**会话状态**：${statusLabel}`));
+  assert.ok(roots.at(-1)?.text.includes(statusLabel));
+  const panel = sent.at(-1);
+  assert.ok(panel);
+  assert.ok(panel.text.includes(`状态：${statusLabel}`));
+  assert.ok(panel.actions.some(action => action.label === '一键接入并续聊'));
+
+  cliHeld = false;
+  store.quarantineRecovery(session.sessionId, 'release outcome unknown');
+  await channel.sync(destination);
+  await channel.handle({ destination, identity, eventId: 'quarantined-panel' }, { action: 'panel' });
+  assert.match(roots.at(-1)?.text ?? '', /⚠️ 飞书待重连/);
+  assert.match(sent.at(-1)?.text ?? '', /⚠️ 飞书待重连/);
 });
 
 test('turn delivery advances elapsed time with content and skips elapsed-only patches', async t => {
