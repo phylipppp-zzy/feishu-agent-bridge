@@ -28,11 +28,7 @@ import { AgyCatalog } from './agy-catalog.js';
 import { AgyQuotaClient, type AgyQuotaSnapshot } from './agy-quota.js';
 import { AgyAcpTransport } from './agy-transport.js';
 import { agyFileFingerprint } from './agy/catalog-summaries.js';
-import { resolveAgySummariesDbPaths } from './agy/catalog-types.js';
 import { createCachedAgyHolderReader, defaultAgyConversationsDir, readAgyNativeStepActivity, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
-import { AgyCliWaitingDetector } from './agy/cli-waiting-detector.js';
-import { readDelegatedSessionActivity } from './agy/delegated-status.js';
-import { readReadonlyAgyLiveTurn } from './agy/readonly-live-turn.js';
 import { collectAgyStatusSnapshot } from './agy/session-status.js';
 import { providerTitlePrefix } from './feishu-cards.js';
 import { DecisionSyncStore } from './decision-sync.js';
@@ -243,7 +239,7 @@ export class UnifiedRuntime {
   private legacyEventKeysSlimmed = false;
   private unknownDeliveryChangeSince: number | undefined;
   private baselinePreparing=false; private readonly recoveryFailedSessions=new Set<string>(); private readonly unavailableProviders=new Set<Provider>(); private readonly providerEverConnected=new Set<Provider>(); private readonly providerWasDisconnected=new Set<Provider>(); private readonly lowQuotaActive=new Set<Provider>(); private lastUnknownDeliverySnapshot={deliveries:0,inbox:0}; private readonly alertedUnknownOperations=new Set<string>(); private readonly inFlightUnknownOpAlerts=new Set<string>(); private readonly restartPending:string[]; private recoveryFailure:string|null=null; private recoveryStarted:Promise<void>|undefined; private timer:ReturnType<typeof setTimeout>|undefined; private usageTimer:ReturnType<typeof setTimeout>|undefined; private polling=false; private inPollCycle=false; private wakePending=false; private wakeScheduled=false; private lastActivityAt=Date.now(); private readonly pollRunner=()=>void this.runPollCycle(); private running:Promise<void>|undefined; private lastError:string|null=null; private closed=false; private closing=false; private closePromise:Promise<void>|undefined; private readonly intakes=new Set<Promise<unknown>>(); private readonly hubTasks=new Set<Promise<unknown>>(); private readonly lock:DatabaseSync; private readonly providers:PlatformPort[]; private readonly sendPort:Pick<FeishuPort,'send'|'update'>; private readonly port:FeishuPort & {authorizedDestination?:(destination:string)=>boolean;lookupTaskTopic?:(destination:string,owner:string)=>unknown;createTaskTopic?:(chatId:string,taskId:string,operationId:string,owner:string)=>Promise<TaskTopicToken>;drainInbound?:(handle:(e:TrustedEnvelope,a:ChannelAction,scope?:string)=>Promise<unknown>)=>Promise<void>;resourceIssues?:()=>Array<{eventId:string;state:string;attempts:number;reason:string}>};
-  constructor(readonly config:RuntimeConfig, port:FeishuPort, providers:PlatformPort[], private readonly options:{runtimeObservationShadow?:false|Partial<RuntimeObservationShadowOptions>;canDiscover?:(s:Session)=>boolean;resolveDiscoveryProject?:(native:Omit<Session['native'],'nativeSessionId'>,project:string|null)=>string|null;allowDiscovered?:(id:string)=>boolean;canInspectCandidate?:(native:Session['native'],project:string)=>boolean;requireReadonlyHydration?:boolean;allowedProjectRoots?:readonly string[];refresh?:(runtime:UnifiedRuntime)=>Promise<void>;cleanup?:()=>void;isTrustedAgyCliHolder?:(holder:{pid:number;tty:string;cmdline:string;kind:'external_cli'|'bridge_acp';exe?:string})=>boolean;usageHub?:{now?:()=>number;collectSnapshot?:()=>Promise<UsageDashboardPayload|void>;refreshCooldownMs?:number;collectTimeoutMs?:number}}={}) {
+  constructor(readonly config:RuntimeConfig, port:FeishuPort, providers:PlatformPort[], private readonly options:{runtimeObservationShadow?:false|Partial<RuntimeObservationShadowOptions>;canDiscover?:(s:Session)=>boolean;resolveDiscoveryProject?:(native:Omit<Session['native'],'nativeSessionId'>,project:string|null)=>string|null;allowDiscovered?:(id:string)=>boolean;canInspectCandidate?:(native:Session['native'],project:string)=>boolean;requireReadonlyHydration?:boolean;allowedProjectRoots?:readonly string[];refresh?:(runtime:UnifiedRuntime)=>Promise<void>;cleanup?:()=>void;usageHub?:{now?:()=>number;collectSnapshot?:()=>Promise<UsageDashboardPayload|void>;refreshCooldownMs?:number;collectTimeoutMs?:number}}={}) {
     this.providers=providers; this.port=port; validateRuntimeConfig(config);
     const channelPath=resolve(config.channelDb); const canonical=existsSync(channelPath) ? realpathSync(channelPath) : join(realpathSync(dirname(channelPath)),basename(channelPath));
     this.lock=new DatabaseSync(`${canonical}.runtime-lock`);
@@ -302,23 +298,6 @@ export class UnifiedRuntime {
             ...(agyConfig?.brainDir !== undefined ? { brainDir: agyConfig.brainDir } : {}),
             conversationsDir: agyConversationsDir, scanHolders: getCachedAgyHolders,
           }),
-          ...(agyConfig && agyConfig.enabled !== false ? {
-            readActiveSubagents: (session: Session) => {
-              if (session.native.provider !== 'agy') return undefined;
-              return readDelegatedSessionActivity(session.native.nativeSessionId, session.project, {
-                ...(agyConfig.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
-                conversationsDir: agyConversationsDir,
-              });
-            },
-            readReadonlyLiveTurn: (session: Session) => {
-              if (session.native.provider !== 'agy') return null;
-              return readReadonlyAgyLiveTurn(session.native.nativeSessionId, session.project, {
-                ...(agyConfig.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
-                ...(agyConfig.brainDir !== undefined ? { brainDir: agyConfig.brainDir } : {}),
-                conversationsDir: agyConversationsDir, scanHolders: getCachedAgyHolders,
-              });
-            },
-          } : {}),
         }); } catch(error) { this.core.close(); throw error; }
         this.core.validateSteerScope = (scope,sessionId) => {
           if (!owner({source:scope.ownerSource,subject:scope.ownerSubject})) return false;
@@ -384,11 +363,10 @@ export class UnifiedRuntime {
             });
           }
           if (config.pendingHub?.enabled) {
-            const agyWaitingDetector = new AgyCliWaitingDetector();
             const cliNoticeTtlMs = config.intervalMs >= 1000 ? 20_000 : 0;
             let cachedCliNotices: {
               expiresAt: number;
-              result: PendingCliNotice[] | { notices: PendingCliNotice[]; unknownRefIds: string[] };
+              result: PendingCliNotice[];
               isStillValid: () => boolean;
             } | undefined;
             this._pendingHub = new PendingHub({
@@ -414,7 +392,6 @@ export class UnifiedRuntime {
                   return discoverySourceAllowed(config, ref, sources) ? trustedDiscoveryProject(project, roots) : null;
                 });
                 const notices: PendingCliNotice[] = [];
-                const unknownRefIds: string[] = [];
 
                 const presenceDirs = [join(config.claudeStateDir, 'presence')];
                 const defaultPresenceDir = join(homedir(), '.local', 'state', 'feishu-claude-bridge', 'presence');
@@ -423,7 +400,6 @@ export class UnifiedRuntime {
                   presenceDirs.push(defaultPresenceDir);
                 }
                 const fingerprints = cliNoticeTtlMs ? new Map<string, string | null>() : undefined;
-                const holderPids = new Set<number>();
                 for (const dir of presenceDirs) fingerprints?.set(dir, agyFileFingerprint(dir));
                 const records = await readWaitingClaudePresence(presenceDirs, Date.now());
                 if (fingerprints) {
@@ -457,72 +433,11 @@ export class UnifiedRuntime {
                   }
                 }
 
-                if (config.agy && config.agy.enabled !== false) {
-                  const agyNative = { provider: 'agy' as const, hostId: config.hostId, serviceId: config.agy.serviceId };
-                  const conversationsDir = config.agy.conversationsDir ?? defaultAgyConversationsDir(config.agy.brainDir);
-                  const agyScan = agyWaitingDetector.scan({
-                    ...(config.agy.summariesDbPath !== undefined ? { summariesDbPath: config.agy.summariesDbPath } : {}),
-                    ...(config.agy.brainDir !== undefined ? { brainDir: config.agy.brainDir } : {}),
-                    conversationsDir,
-                    ...(config.allowedProjectRoots !== undefined ? { allowedProjectRoots: config.allowedProjectRoots } : {}),
-                    ...(options.isTrustedAgyCliHolder !== undefined ? { isTrustedHolder: options.isTrustedAgyCliHolder } : {}),
-                  });
-                  if (fingerprints) {
-                    const watchDb = (path: string) => {
-                      fingerprints.set(path, agyFileFingerprint(path));
-                      fingerprints.set(`${path}-wal`, agyFileFingerprint(`${path}-wal`));
-                    };
-                    for (const item of agyScan.notices) {
-                      holderPids.add(item.holder.pid);
-                      watchDb(join(conversationsDir, `${item.waitingConversationId}.db`));
-                    }
-                    for (const id of agyScan.unknownConversationIds) watchDb(join(conversationsDir, `${id}.db`));
-                    if (agyScan.unknownConversationIds.length) {
-                      for (const path of resolveAgySummariesDbPaths(config.agy.summariesDbPath)) watchDb(path);
-                    }
-                  }
-                  for (const unknownId of agyScan.unknownConversationIds) {
-                    unknownRefIds.push(`cli_notice:agy:${unknownId}`);
-                  }
-                  if (agyScan.notices.length) {
-                    const agySessions = new Map(this.store.listSessions()
-                      .filter(({ native }) => native.provider === 'agy' && native.hostId === config.hostId &&
-                        native.serviceId === config.agy!.serviceId)
-                      .map(session => [session.native.nativeSessionId, session]));
-                    for (const item of agyScan.notices) {
-                      const rootSession = agySessions.get(item.rootConversationId);
-                      if (rootSession && (rootSession.control.input === 'available' || this.store.isDetached(rootSession.sessionId) ||
-                        options.canDiscover && !options.canDiscover(rootSession))) continue;
-                      const project = resolveProject(agyNative, item.rootProject);
-                      if (!project) continue;
-                      const rootTitle = rootSession ? this.core.presentSession(rootSession).title : item.rootTitle;
-                      const title = item.subagentName ? `${rootTitle} · 子代理 ${item.subagentName}` : rootTitle;
-                      const ttyPart = item.holder.tty ? ` (${item.holder.tty})` : '';
-                      const parts = [
-                        item.toolSummary
-                          ? `终端步骤 #${item.waitingStepIdx} 等待确认/输入：${item.toolSummary}`
-                          : `终端步骤 #${item.waitingStepIdx} 等待确认/输入。`,
-                        `持有终端：PID ${item.holder.pid}${ttyPart} · 切回命令：agy --conversation ${item.rootConversationId}`,
-                      ];
-                      notices.push({
-                        provider: 'agy',
-                        nativeSessionId: item.waitingConversationId,
-                        title,
-                        summary: parts.join('\n'),
-                        project,
-                        sourceSessionId: rootSession?.sessionId ?? null,
-                      });
-                    }
-                  }
-                }
-
-                const result = unknownRefIds.length ? { notices, unknownRefIds } : notices;
                 if (fingerprints) {
                   cachedCliNotices = {
                     expiresAt: Date.now() + cliNoticeTtlMs,
-                    result,
+                    result: notices,
                     isStillValid: () => {
-                      for (const pid of holderPids) if (!isPidAlive(pid)) return false;
                       for (const [path, fingerprint] of fingerprints) {
                         if (agyFileFingerprint(path) !== fingerprint) return false;
                       }
@@ -530,7 +445,7 @@ export class UnifiedRuntime {
                     },
                   };
                 }
-                return result;
+                return notices;
               },
               resolveTopicLink: async (sessionId, hubDest) => {
                 if (this._taskChannel && this.port.topicLinkForTask) {
@@ -1577,15 +1492,6 @@ export class UnifiedRuntime {
 }
 const canonicalPath=(path:string):string => { const p=resolve(path); return existsSync(p) ? realpathSync(p) : join(realpathSync(dirname(p)),basename(p)); };
 const inside=(child:string,root:string):boolean => {const rel=relative(root,child);return rel==='' || (!isAbsolute(rel) && rel!=='..' && !rel.startsWith(`..${sep}`));};
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
 
 function canonicalDirectory(path: string | null): string | null {
   if (!path || !isAbsolute(path)) return null;

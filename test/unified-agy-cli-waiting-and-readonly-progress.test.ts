@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { AgyCliWaitingDetector, CORTEX_STEP_STATUS_WAITING, isTrustedAgyCliHolder } from '../src/unified/agy/cli-waiting-detector.js';
+import { AgyCliWaitingDetector, CORTEX_STEP_STATUS_WAITING } from '../src/unified/agy/cli-waiting-detector.js';
 import { readAgySummaries, readAgySummaryHierarchy } from '../src/unified/agy/catalog-summaries.js';
 import { readReadonlyAgyLiveTurn, type ReadonlyLiveTurnView } from '../src/unified/agy/readonly-live-turn.js';
 import type { AgySessionHolder } from '../src/unified/agy/process-guard.js';
@@ -90,34 +89,6 @@ function writeTranscript(brainDir: string, cid: string, lines: Array<Record<stri
   const logsDir = join(brainDir, cid, '.system_generated', 'logs');
   mkdirSync(logsDir, { recursive: true });
   writeFileSync(join(logsDir, 'transcript.jsonl'), lines.map(l => JSON.stringify(l)).join('\n') + '\n', 'utf8');
-}
-
-function waitForLine(child: ReturnType<typeof spawn>, expected: string, timeoutMs = 8000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error(`timed out waiting for "${expected}", got: ${buf}`));
-    }, timeoutMs);
-    const onData = (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
-      if (buf.split(/\r?\n/).includes(expected)) {
-        cleanup();
-        resolve();
-      }
-    };
-    const onExit = (code: number | null) => {
-      cleanup();
-      reject(new Error(`child exited (${code}) before "${expected}", buf: ${buf}`));
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      child.stdout?.off('data', onData);
-      child.off('exit', onExit);
-    };
-    child.stdout?.on('data', onData);
-    child.on('exit', onExit);
-  });
 }
 
 test('Gate 1: AgyCliWaitingDetector rejects stale historical status=9, resolves grandchild subagents, and enforces workspace roots', () => {
@@ -364,228 +335,6 @@ test('Gate 1: PendingHub syncLock serializes concurrent syncs and patches cli_no
   }
 });
 
-test('Gate 2: Real child process /proc + real SQLite WAL (without checkpoint or process exit) triggers and withdraws AGY CLI notice in PendingHub', async () => {
-  if (process.platform !== 'linux') return;
-  const root = mkdtempSync(join(tmpdir(), 'agy-wal-proc-g2-'));
-  let child: ReturnType<typeof spawn> | undefined;
-  try {
-    const project = join(root, 'repo');
-    const brainDir = join(root, 'brain');
-    const convDir = join(root, 'conversations');
-    const summariesDb = join(root, 'conversation_summaries.db');
-    mkdirSync(project, { recursive: true });
-    mkdirSync(brainDir, { recursive: true });
-    mkdirSync(convDir, { recursive: true });
-
-    const rootCid = 'root-live-wal-1';
-    const subCid = 'sub-live-wal-1';
-    createSummariesDb(summariesDb, [
-      {
-        conversation_id: rootCid,
-        title: 'Live WAL Test Session',
-        workspace_uris: JSON.stringify([`file://${project}`]),
-        status: 'CASCADE_RUN_STATUS_RUNNING',
-        not_fully_idle: 1,
-      },
-      {
-        conversation_id: subCid,
-        agent_name: 'wal-subagent',
-        parent_conversation_id: rootCid,
-        nesting_depth: 1,
-        workspace_uris: JSON.stringify([`file://${project}`]),
-        status: 'CASCADE_RUN_STATUS_RUNNING',
-        not_fully_idle: 1,
-      },
-    ]);
-    writeTranscript(brainDir, subCid, [
-      {
-        step_index: 4,
-        source: 'MODEL',
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"' } }],
-      },
-    ]);
-
-    const subDbPath = join(convDir, `${subCid}.db`);
-    const holderScript = `
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(${JSON.stringify(subDbPath)});
-      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
-      db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL)');
-      db.prepare('INSERT OR REPLACE INTO steps VALUES (5, 132, 9)').run();
-      process.stdout.write('READY_WAITING\\n');
-      process.stdin.setEncoding('utf8');
-      process.stdin.on('data', (chunk) => {
-        if (chunk.includes('RESOLVE_WAL')) {
-          db.prepare('UPDATE steps SET status=3 WHERE idx=5').run();
-          process.stdout.write('WAL_RESOLVED_STILL_ALIVE\\n');
-        } else if (chunk.includes('EXIT')) {
-          db.close();
-          process.exit(0);
-        }
-      });
-    `;
-    child = spawn(process.execPath, ['-e', holderScript], { argv0: 'agy', stdio: ['pipe', 'pipe', 'pipe'] });
-    await waitForLine(child, 'READY_WAITING');
-
-    // Negative control: plain node process holding a waiting DB must NOT trigger a false AGY CLI notice.
-    const untrustedCid = 'untrusted-node-conv';
-    const exitCid = 'exit-withdraw-conv';
-    createSummariesDb(summariesDb, [
-      {
-        conversation_id: rootCid,
-        title: 'Live WAL Test Session',
-        workspace_uris: JSON.stringify([`file://${project}`]),
-        status: 'CASCADE_RUN_STATUS_RUNNING',
-        not_fully_idle: 1,
-      },
-      {
-        conversation_id: subCid,
-        agent_name: 'wal-subagent',
-        parent_conversation_id: rootCid,
-        nesting_depth: 1,
-        workspace_uris: JSON.stringify([`file://${project}`]),
-        status: 'CASCADE_RUN_STATUS_RUNNING',
-        not_fully_idle: 1,
-      },
-      {
-        conversation_id: untrustedCid,
-        title: 'Plain Node Holder',
-        workspace_uris: JSON.stringify([`file://${project}`]),
-        status: 'CASCADE_RUN_STATUS_RUNNING',
-        not_fully_idle: 1,
-      },
-      {
-        conversation_id: exitCid,
-        title: 'Exit Withdraw Session',
-        workspace_uris: JSON.stringify([`file://${project}`]),
-        status: 'CASCADE_RUN_STATUS_RUNNING',
-        not_fully_idle: 1,
-      },
-    ]);
-    const untrustedDbPath = join(convDir, `${untrustedCid}.db`);
-    const exitDbPath = join(convDir, `${exitCid}.db`);
-    const simpleHolderScript = (dbFile: string) => `
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(${JSON.stringify(dbFile)});
-      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
-      db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL)');
-      db.prepare('INSERT OR REPLACE INTO steps VALUES (2, 132, 9)').run();
-      process.stdout.write('READY\\n');
-      process.stdin.setEncoding('utf8');
-      process.stdin.on('data', (chunk) => { if (chunk.includes('EXIT')) { db.close(); process.exit(0); } });
-    `;
-    const untrustedChild = spawn(process.execPath, ['-e', simpleHolderScript(untrustedDbPath)], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const exitChild = spawn(process.execPath, ['-e', simpleHolderScript(exitDbPath)], { argv0: 'agy', stdio: ['pipe', 'pipe', 'pipe'] });
-    await Promise.all([waitForLine(untrustedChild, 'READY'), waitForLine(exitChild, 'READY')]);
-
-    const sent: Array<{ id: string; card: ChannelCard }> = [];
-    const updated: Array<{ id: string; card: ChannelCard }> = [];
-    let msgSeq = 0;
-    const port: FeishuPort = {
-      isTopicDestination: d => d.startsWith('topic:'),
-      send: async (_d, card) => {
-        const id = `om_live_${++msgSeq}`;
-        sent.push({ id, card });
-        return id;
-      },
-      update: async (_d, id, card) => {
-        updated.push({ id, card });
-      },
-      sendFile: async () => {},
-    };
-
-    const config: RuntimeConfig = {
-      coreDb: join(root, 'core.sqlite'),
-      channelDb: join(root, 'channel.sqlite'),
-      ownerOpenId: 'owner-1',
-      allowedDestinations: ['chat-1'],
-      hostId: 'host-1',
-      claudeServiceId: 'claude-svc',
-      codexServiceId: 'codex-svc',
-      claudeStateDir: join(root, 'claude-state'),
-      codexEndpoint: 'codex-proxy://default',
-      intervalMs: 1000,
-      allowedProjectRoots: [project],
-      outputRoots: [],
-      agy: {
-        enabled: true,
-        serviceId: 'agy-svc',
-        summariesDbPath: summariesDb,
-        brainDir,
-        conversationsDir: convDir,
-      },
-      pendingHub: { enabled: true, destination: 'chat-1' },
-      approvalPolicy: { enabled: false },
-    };
-
-    // Verify default /proc/<pid>/exe trust check rejects a node process even when it spoofs argv0='agy',
-    // while accepting authentic live and in-place self-updated `agy.<ts>.old (deleted)` executables.
-    assert.equal(isTrustedAgyCliHolder({ pid: 1, tty: '/dev/pts/1', cmdline: 'agy', kind: 'external_cli', exe: '/home/zhangzy/.gemini/bin/agy' }), true);
-    assert.equal(isTrustedAgyCliHolder({ pid: 2, tty: '/dev/pts/1', cmdline: 'agy', kind: 'external_cli', exe: '/home/zhangzy/.local/bin/agy.1795718458729403771.old (deleted)' }), true);
-    assert.equal(isTrustedAgyCliHolder({ pid: 3, tty: '/dev/pts/1', cmdline: 'agy', kind: 'external_cli', exe: '/usr/bin/node' }), false);
-    assert.equal(isTrustedAgyCliHolder({ pid: 4, tty: '/dev/pts/1', cmdline: 'agy', kind: 'external_cli' }), false);
-    const strictDefaultDetector = new AgyCliWaitingDetector();
-    const spoofedScan = strictDefaultDetector.scan({
-      summariesDbPath: summariesDb,
-      brainDir,
-      conversationsDir: convDir,
-      allowedProjectRoots: [project],
-    });
-    assert.equal(spoofedScan.notices.length, 0, 'default /proc/<pid>/exe verification must reject node spoofing argv0=agy');
-
-    const trustedTestPids = new Set([child.pid, exitChild.pid]);
-    const rt = new UnifiedRuntime(config, port, [], {
-      isTrustedAgyCliHolder: (h) => trustedTestPids.has(h.pid),
-    });
-    try {
-      // Phase 1: Real /proc detects both trusted `agy` holders (subCid & exitCid) and ignores plain `node` holder (untrustedCid).
-      const s1 = await rt.pendingHub!.sync();
-      assert.equal(s1.activeCount, 2);
-      assert.equal(rt.pendingHub!.getRef(`cli_notice:agy:${untrustedCid}`), null, 'untrusted plain node holder must not trigger reminder');
-      const ref = rt.pendingHub!.getRef(`cli_notice:agy:${subCid}`);
-      assert.ok(ref && ref.card_active === 1 && ref.hub_card_message_id);
-      const hubMsgId = ref.hub_card_message_id;
-      const deliveredCard = sent.find(s => s.id === hubMsgId)!.card;
-      assert.match(deliveredCard.title, /Live WAL Test Session · 子代理 wal-subagent/);
-      assert.match(deliveredCard.text, /run_command · git status/);
-      assert.equal(deliveredCard.actions.filter(a => !a.url).length, 0, 'must have zero approve/deny buttons');
-
-      // Phase 2A: Keep child ALIVE and FD open; update WAL 9 -> 3 WITHOUT checkpointing!
-      child.stdin!.write('RESOLVE_WAL\n');
-      await waitForLine(child, 'WAL_RESOLVED_STILL_ALIVE');
-      assert.equal(child.exitCode, null, 'holder process must still be alive during WAL verification');
-
-      const s2 = await rt.pendingHub!.sync();
-      assert.equal(s2.activeCount, 1);
-      assert.deepEqual(s2.withdrawnRefs, [`cli_notice:agy:${subCid}`]);
-      assert.equal(rt.pendingHub!.getRef(`cli_notice:agy:${subCid}`)!.card_active, 0);
-      const withdrawnPatch = updated.filter(u => u.id === hubMsgId).at(-1);
-      assert.ok(withdrawnPatch);
-      assert.match(withdrawnPatch.card.title, /提醒已撤回/);
-
-      // Phase 2B: Separate process-exit withdrawal (DB still has status=9, holder exits)
-      const exitPromise = new Promise<void>((res) => exitChild.once('exit', () => res()));
-      exitChild.stdin!.write('EXIT\n');
-      await exitPromise;
-      const s3 = await rt.pendingHub!.sync();
-      assert.equal(s3.activeCount, 0);
-      assert.deepEqual(s3.withdrawnRefs, [`cli_notice:agy:${exitCid}`]);
-    } finally {
-      if (untrustedChild.exitCode === null) { untrustedChild.stdin?.write('EXIT\n'); untrustedChild.kill('SIGTERM'); }
-      if (exitChild.exitCode === null) { exitChild.stdin?.write('EXIT\n'); exitChild.kill('SIGTERM'); }
-      await rt.close();
-    }
-  } finally {
-    if (child && child.exitCode === null) {
-      child.stdin?.write('EXIT\n');
-      child.kill('SIGTERM');
-    }
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('Gate 2: read-only CLI process and reply share delivery with history sync, including late replies', async t => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ro-live-g2-'));
   try {
@@ -704,6 +453,9 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
     const prevInterval = process.env.FEISHU_PATCH_INTERVAL_MS;
     process.env.FEISHU_PATCH_INTERVAL_MS = '1';
     const rt = new UnifiedRuntime(config, port, [fakeProvider]);
+    // Supply live evidence from the test's isolated fixture; production does not query these AGY databases.
+    Reflect.get(rt.channel, 'channelOptions').readReadonlyLiveTurn = () =>
+      readReadonlyAgyLiveTurn(cid, project, { summariesDbPath: summariesDb, brainDir });
     try {
       rt.store.insertSession(roSession);
       rt.channel.importMigrationBinding('mig-ro-1', {
@@ -1289,6 +1041,9 @@ test('Gate 2: read-only multi-turn refresh isolates replies and reconciles an am
     const prevInterval = process.env.FEISHU_PATCH_INTERVAL_MS;
     process.env.FEISHU_PATCH_INTERVAL_MS = '1';
     const rt = new UnifiedRuntime(config, port, [fakeProvider]);
+    // Supply live evidence from the test's isolated fixture; production does not query these AGY databases.
+    Reflect.get(rt.channel, 'channelOptions').readReadonlyLiveTurn = () =>
+      readReadonlyAgyLiveTurn(cid, project, { summariesDbPath: summariesDb, brainDir });
     try {
       rt.store.insertSession(roSession);
       rt.channel.importMigrationBinding('mig-ro-mt', {

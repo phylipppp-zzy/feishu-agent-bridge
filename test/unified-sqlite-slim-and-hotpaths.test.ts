@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import fs, { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -424,79 +422,36 @@ function runtimeConfig(root: string, overrides: Partial<RuntimeConfig> = {}): Ru
   };
 }
 
-test('PendingHub caches unchanged CLI polls and refreshes on WAL writes and holder exit', { skip: process.platform !== 'linux' }, async t => {
+test('PendingHub polls Claude presence without opening AGY summaries', { skip: process.platform !== 'linux' }, async t => {
   const root = tempDir(t);
   const presenceDir = join(root, 'presence');
   mkdirSync(presenceDir);
   const summariesDbPath = join(root, 'summaries.db');
   const summaries = openSummariesDb(t, summariesDbPath);
-  const waiting = ['wal-holder', 'exit-holder'].map(id => {
-    summaries.prepare('INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, nesting_depth) VALUES (?, ?, ?, 0)')
-      .run(id, id, JSON.stringify([pathToFileURL(root).href]));
-    const path = join(root, `${id}.db`);
-    const db = new DatabaseSync(path);
-    t.after(() => db.close());
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL);
-      INSERT INTO steps VALUES (1, 132, 9)`);
-    return { path, db };
-  });
-  // Keep the SQLite writers open in this process so holder exit cannot checkpoint either WAL.
-  const fds = waiting.map(({ path }) => openSync(path, 'r'));
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-    stdio: ['ignore', 'ignore', 'ignore', ...fds],
-  });
-  for (const fd of fds) closeSync(fd);
-  await once(holder, 'spawn');
-  const stopHolder = async () => {
-    if (holder.exitCode !== null || holder.signalCode !== null) return;
-    const exited = once(holder, 'exit');
-    holder.kill();
-    await exited;
-  };
-  t.after(stopHolder);
+  summaries.prepare('INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, nesting_depth) VALUES (?, ?, ?, 0)')
+    .run('agy-cli', 'AGY CLI', JSON.stringify([pathToFileURL(root).href]));
   const runtime = new UnifiedRuntime(runtimeConfig(root, {
     allowedProjectRoots: [root],
     catalogSources: [{ provider: 'claude', directory: root, hostId: 'host', serviceId: 'claude' }],
     pendingHub: { enabled: true, destination: 'chat-main' },
     agy: { serviceId: 'agy', summariesDbPath, conversationsDir: root, brainDir: join(root, 'brain') },
-  }), offlinePort, [], { isTrustedAgyCliHolder: candidate => candidate.pid === holder.pid });
+  }), offlinePort, []);
   t.after(() => runtime.close());
   const hub = runtime.pendingHub!;
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
-  const procRead = t.mock.method(fs, 'readdirSync');
+  const opened = t.mock.method(DatabaseSync.prototype, 'prepare');
   const presenceRead = t.mock.method(fsPromises, 'readdir');
   syncBuiltinESMExports();
-  t.after(() => { procRead.mock.restore(); presenceRead.mock.restore(); syncBuiltinESMExports(); });
-  const scans = () => [
-    procRead.mock.calls.filter(call => call.arguments[0] === '/proc').length,
-    presenceRead.mock.calls.filter(call => call.arguments[0] === presenceDir).length,
-  ];
-
-  assert.equal((await hub.sync()).activeCount, 2);
-  assert.equal((await hub.sync()).activeCount, 2);
-  assert.deepEqual(scans(), [1, 1]);
-
-  const wal = waiting[0]!;
-  const mainBefore = agyFileFingerprint(wal.path);
-  const walBefore = agyFileFingerprint(`${wal.path}-wal`);
-  wal.db.exec('UPDATE steps SET status=3 WHERE idx=1');
-  assert.equal(agyFileFingerprint(wal.path), mainBefore);
-  assert.notEqual(agyFileFingerprint(`${wal.path}-wal`), walBefore);
-  assert.deepEqual(await hub.sync(), { activeCount: 1, withdrawnRefs: ['cli_notice:agy:wal-holder'] });
-
-  const exitPaths = [waiting[1]!.path, `${waiting[1]!.path}-wal`];
-  const beforeExit = exitPaths.map(agyFileFingerprint);
-  await stopHolder();
-  assert.deepEqual(exitPaths.map(agyFileFingerprint), beforeExit);
-  assert.deepEqual(await hub.sync(), { activeCount: 0, withdrawnRefs: ['cli_notice:agy:exit-holder'] });
-  now += 19_999;
+  t.after(() => { opened.mock.restore(); presenceRead.mock.restore(); syncBuiltinESMExports(); });
+  const presenceScans = () => presenceRead.mock.calls.filter(call => call.arguments[0] === presenceDir).length;
   assert.equal((await hub.sync()).activeCount, 0);
-  assert.deepEqual(scans(), [3, 3]);
-  now += 1;
   assert.equal((await hub.sync()).activeCount, 0);
-  assert.deepEqual(scans(), [4, 4]);
+  assert.equal(presenceScans(), 1);
+  assert.ok(!opened.mock.calls.some(call => /conversation_summaries|FROM steps/i.test(String(call.arguments[0]))));
+  now += 20_000;
+  assert.equal((await hub.sync()).activeCount, 0);
+  assert.equal(presenceScans(), 2);
 
   const presencePath = join(presenceDir, 'claude-waiting.json');
   const presence = { version: 1, sessionId: 'claude-waiting', event: 'PermissionRequest',
