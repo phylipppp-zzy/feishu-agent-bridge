@@ -49,7 +49,7 @@ async function fetchAcpSessionTitles(ctx: AdapterContext): Promise<void> {
 }
 
 async function refreshAcpSessionTitles(ctx: AdapterContext): Promise<void> {
-  if (!ctx.transport.connected || ctx.isClosed()) return;
+  if (ctx.catalog.usesAcp || !ctx.transport.connected || ctx.isClosed()) return;
   if (ctx.acpTitlesRefresh) return ctx.acpTitlesRefresh;
   if (ctx.acpTitlesExpiresAt !== undefined && Date.now() < ctx.acpTitlesExpiresAt) return;
 
@@ -193,7 +193,7 @@ export async function discoverExistingSessions(
 
   if (cursor === null) {
     const all = (await ctx.catalog.refreshAsync())
-      .filter(s => s.isTopLevel && s.projectAllowed && s.project !== '' && (s.stepCount > 0 || s.lastModifiedAt !== null));
+      .filter(s => s.isTopLevel && s.projectAllowed && s.project !== '' && (ctx.catalog.usesAcp || s.stepCount > 0 || s.lastModifiedAt !== null));
     ids = all.map(s => s.conversationId);
     snapshotKey = randomUUID();
     if (ids.length > limit) {
@@ -239,7 +239,7 @@ export async function discoverExistingSessions(
     }
     const createdInfo = await resolveCreatedAtInfo(ctx, summary);
     const createdAt = createdInfo.createdAt ?? summary.lastUserInputAt ?? summary.lastModifiedAt ?? undefined;
-    if (!createdAt) continue;
+    if (!createdAt && !ctx.catalog.usesAcp) continue;
     items.push({
       ...ctx.buildSession(id, summary, undefined, createdAt),
       status: 'read_only',

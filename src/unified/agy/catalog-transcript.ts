@@ -341,6 +341,7 @@ export async function readAgyTranscriptCreatedAt(
     brainDirs?: readonly string[];
     appDataDir?: string;
     maxHeaderBytes?: number;
+    compactOnly?: boolean;
   } = {},
 ): Promise<string | null> {
   assertValidConversationId(conversationId);
@@ -350,7 +351,7 @@ export async function readAgyTranscriptCreatedAt(
 
   const candidates = [
     join(canonicalSessionDir, '.system_generated', 'logs', 'transcript.jsonl'),
-    join(canonicalSessionDir, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    ...(options.compactOnly ? [] : [join(canonicalSessionDir, '.system_generated', 'logs', 'transcript_full.jsonl')]),
   ];
 
   let firstReadError: unknown;
@@ -628,7 +629,7 @@ async function readTranscript(
   const fullPath = join(canonicalSessionDir, '.system_generated', 'logs', 'transcript_full.jsonl');
 
   const [compactStat, fullStat] = cache
-    ? await Promise.all([transcriptStat(compactPath), transcriptStat(fullPath)]) : [null, null];
+    ? await Promise.all([transcriptStat(compactPath), options.compactOnly ? null : transcriptStat(fullPath)]) : [null, null];
   const fullStatSig = transcriptStatSignature(fullStat);
   const prior = cache?.get(conversationId);
   let append: Awaited<ReturnType<typeof readTranscriptAppend>> = null;
@@ -679,7 +680,7 @@ async function readTranscript(
   }
   primaryBuf = compactBuf;
 
-  if (primaryBuf === null) {
+  if (primaryBuf === null && !options.compactOnly) {
     try {
       fullBufCache = await readRegularFileWithinRoot(fullPath, canonicalSessionDir, maxBytes);
     } catch (err) {
@@ -741,7 +742,7 @@ async function readTranscript(
   }
   const loadFullIndex = async (): Promise<FullTranscriptIndex | null> => {
     if (fullIndex !== undefined) return fullIndex;
-    if (usedFullFallback) {
+    if (usedFullFallback || options.compactOnly) {
       fullIndex = null;
       return null;
     }
@@ -960,7 +961,7 @@ async function readTranscript(
   };
 
   if (cacheable && retainedBytes <= maxCacheBytes) {
-    const [currentCompact, currentFull] = await Promise.all([transcriptStat(compactPath), transcriptStat(fullPath)]);
+    const [currentCompact, currentFull] = await Promise.all([transcriptStat(compactPath), options.compactOnly ? null : transcriptStat(fullPath)]);
     if (primaryBuf.length + (base?.byteOffset ?? 0) === compactStat.size &&
         transcriptStatSignature(currentCompact) === transcriptStatSignature(compactStat) &&
         transcriptStatSignature(currentFull) === fullStatSig) {

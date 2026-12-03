@@ -280,6 +280,7 @@ export interface AgyCatalogOptions {
 }
 
 export interface AgyReadTranscriptOptions {
+  compactOnly?: boolean;
   brainDir?: string;
   brainDirs?: readonly string[];
   appDataDir?: string;

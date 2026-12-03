@@ -393,6 +393,7 @@ export class AgyAdapter implements PlatformPort {
   /** Keep provider-side silent completion detection available to the host scheduler. */
   reconcileHostedTurns(ref: NativeSessionRef, now = Date.now()): void {
     const id = this.check(ref);
+    if (this.catalog.usesAcp) return;
     this.reconcileSilentCompletedTurns(now);
     const project = this.knownSessions.get(id)?.cwd;
     if (!project) return;
@@ -412,6 +413,7 @@ export class AgyAdapter implements PlatformPort {
   }
 
   private pruneExpiredHostedWakeup(id: string, now: number = Date.now()): void {
+    if (this.catalog.usesAcp) return;
     const setAt = this.hostedWakeups?.get(id);
     if (setAt === undefined) return;
     const turn = this.activeTurns.get(id);
@@ -1033,7 +1035,7 @@ export class AgyAdapter implements PlatformPort {
     const now = new Date().toISOString();
     const model = this.sessionSettings.get(id)?.model ?? null;
     let baselineUserStepIndex: number | null = null;
-    try {
+    if (!this.catalog.usesAcp) try {
       const dbPath = (this.catalog as { dbPath?: string }).dbPath;
       const hierarchy = readAgySummaryHierarchy(dbPath);
       const row = hierarchy.byId.get(id);
@@ -1404,6 +1406,7 @@ export class AgyAdapter implements PlatformPort {
   }
 
   private reconcileSilentCompletedTurns(now: number): void {
+    if (this.catalog.usesAcp) return;
     const SILENCE_MS = 45_000;
     const normalizeText = (s: string) => s.replace(/\r\n?/g, '\n').trim();
     const dbPath = (this.catalog as { dbPath?: string }).dbPath;

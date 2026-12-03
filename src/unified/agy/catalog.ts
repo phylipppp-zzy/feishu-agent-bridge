@@ -1,5 +1,9 @@
+import { realpathSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import type { AgyAcpTransport } from '../agy-transport.js';
 import type { Page } from '../contracts.js';
 import {
+  ALL_CONTROL_CHARS_RE, CONVERSATION_ID_RE, isInside, isPlainRecord, parseAgyTimestamp,
   decodeCursor,
   encodeCursor,
   sha256,
@@ -28,7 +32,54 @@ export class AgyCatalog {
   private refreshing?: Promise<AgyDiscoveredSession[]>;
   private version = 0;
 
-  constructor(private readonly options: AgyCatalogOptions = {}) {}
+  private nextAcpRefresh = 0;
+
+  constructor(private readonly options: AgyCatalogOptions = {}, private readonly acp?: Pick<AgyAcpTransport,
+    'agentCapabilities' | 'connect' | 'connected' | 'connectionGeneration' | 'request'>) {}
+
+  get usesAcp(): boolean { return this.acp !== undefined; }
+
+  private async readAcpSessions(acp: NonNullable<AgyCatalog['acp']>): Promise<AgyDiscoveredSession[]> {
+    if (!acp.connected) await acp.connect();
+    const capabilities = acp.agentCapabilities?.sessionCapabilities ?? acp.agentCapabilities?.session_capabilities;
+    if (!isPlainRecord(capabilities?.list)) return [];
+    const generation = acp.connectionGeneration;
+    const roots = (this.options.allowedProjectRoots ?? []).flatMap(root => {
+      try { return [realpathSync(root)]; } catch { return []; }
+    });
+    const sessions = new Map<string, AgyDiscoveredSession>();
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+    do {
+      const result = await acp.request('session/list', cursor ? { cursor } : {}, 15_000);
+      if (!acp.connected || acp.connectionGeneration !== generation || !isPlainRecord(result) ||
+          !Array.isArray(result.sessions)) throw new Error('AGY ACP session list unavailable');
+      for (const entry of result.sessions) {
+        if (!isPlainRecord(entry) || typeof entry.sessionId !== 'string' || !CONVERSATION_ID_RE.test(entry.sessionId) || entry.sessionId === '.' || entry.sessionId.includes('..') ||
+            typeof entry.cwd !== 'string' || !isAbsolute(entry.cwd)) continue;
+        const dirs = [entry.cwd, ...(Array.isArray(entry.additionalDirectories) ? entry.additionalDirectories : [])];
+        let workspaces: string[];
+        try { workspaces = dirs.map(dir => {
+          if (typeof dir !== 'string' || !isAbsolute(dir)) throw new Error('invalid workspace');
+          return realpathSync(dir);
+        }); } catch { continue; }
+        const project = workspaces[0]!;
+        if (this.options.allowedProjectRoots !== undefined && !workspaces.every(dir => roots.some(root => isInside(dir, root)))) continue;
+        const title = typeof entry.title === 'string' ? entry.title.replace(ALL_CONTROL_CHARS_RE, '').trim().slice(0, 160) : '';
+        sessions.set(entry.sessionId, { conversationId: entry.sessionId, title, rawTitle: title, preview: '',
+          project, workspacePaths: workspaces, projectAllowed: true, stepCount: 0, status: 'unspecified',
+          rawStatus: '', source: 'acp', projectId: '', appDataDir: '', groupId: '',
+          lastModifiedAt: parseAgyTimestamp(entry.updatedAt), lastUserInputAt: null, lastUserInputStepIndex: -1,
+          notFullyIdle: false, killed: false, subagentCount: 0, activeSubagentCount: 0, isTopLevel: true });
+      }
+      const next = result.nextCursor;
+      if (typeof next !== 'string' || !next) break;
+      if (seenCursors.has(next)) throw new Error('AGY ACP repeated session-list cursor');
+      seenCursors.add(next);
+      cursor = next;
+    } while (true);
+    return [...sessions.values()].sort((a, b) => (b.lastModifiedAt ?? '').localeCompare(a.lastModifiedAt ?? ''));
+  }
 
   get dbPath(): string | undefined {
     return this.options.dbPath;
@@ -39,6 +90,7 @@ export class AgyCatalog {
   }
 
   refresh(): AgyDiscoveredSession[] {
+    if (this.acp) return this.items();
     const titles = new Map<string, AgyTitleCacheEntry>();
     const list = readAgySummaries(this.options, { previous: this.titles, next: titles });
     this.version++;
@@ -48,8 +100,14 @@ export class AgyCatalog {
   refreshAsync(): Promise<AgyDiscoveredSession[]> {
     if (this.refreshing) return this.refreshing;
     const version = this.version;
-    const refresh = refreshAgyCatalog(this.options, this.titles).then(({ list, titles }) =>
-      version === this.version ? this.replace(list, titles) : this.items());
+    if (this.acp && Date.now() < this.nextAcpRefresh) return Promise.resolve(this.items());
+    const refresh = this.acp
+      ? this.readAcpSessions(this.acp).then(list => {
+        this.nextAcpRefresh = Date.now() + 15_000;
+        return this.replace(list, new Map());
+      })
+      : refreshAgyCatalog(this.options, this.titles).then(({ list, titles }) =>
+        version === this.version ? this.replace(list, titles) : this.items());
     this.refreshing = refresh;
     void refresh.finally(() => { delete this.refreshing; }).catch(() => {});
     return refresh;
@@ -120,7 +178,7 @@ export class AgyCatalog {
     conversationId: string,
     options: Omit<AgyReadTranscriptOptions, 'brainDir'> = {},
   ): Promise<AgyTranscriptReadResult> {
-    const readOpts: AgyReadTranscriptOptions = { ...options };
+    const readOpts: AgyReadTranscriptOptions = { ...options, ...(this.acp ? { compactOnly: true } : {}) };
     if (this.options.brainDir !== undefined) readOpts.brainDir = this.options.brainDir;
     if (readOpts.brainDirs === undefined && this.options.brainDirs !== undefined) {
       readOpts.brainDirs = this.options.brainDirs;
@@ -157,6 +215,7 @@ export class AgyCatalog {
   ): Promise<string | null> {
     const resolvedAppDataDir = appDataDir ?? this.sessions.get(conversationId)?.appDataDir;
     return readAgyTranscriptCreatedAt(conversationId, {
+      ...(this.acp ? { compactOnly: true } : {}),
       ...(this.options.brainDir !== undefined ? { brainDir: this.options.brainDir } : {}),
       ...(this.options.brainDirs !== undefined ? { brainDirs: this.options.brainDirs } : {}),
       ...(resolvedAppDataDir ? { appDataDir: resolvedAppDataDir } : {}),

@@ -34,6 +34,40 @@ test('deriveAgySessionTitle skips role placeholders', () => {
   assert.equal(deriveAgySessionTitle(id, ' [assistant] ', 'First prompt'), 'First prompt');
 });
 
+test('ACP catalog uses authorized workspaces and never falls back to configured SQLite or full logs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'feishu-agy-acp-catalog-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, 'project');
+  const logs = join(root, 'brain', 'test-session', '.system_generated', 'logs');
+  await mkdir(project);
+  await mkdir(logs, { recursive: true });
+  const dbPath = join(root, 'forbidden.db');
+  await writeFile(dbPath, 'not a database');
+  await writeFile(join(logs, 'transcript_full.jsonl'), JSON.stringify({ source: 'USER', type: 'USER_INPUT',
+    content: 'full-only', created_at: '2026-12-01T00:00:00Z' }) + '\n');
+  const requested: unknown[] = [];
+  const acp = {
+    connected: true, connectionGeneration: 1, agentCapabilities: { sessionCapabilities: { list: {} } },
+    async connect() { return { protocolVersion: 1 }; },
+    async request(method: string, params: unknown) {
+      assert.equal(method, 'session/list');
+      requested.push(params);
+      if (requested.length === 1) return { sessions: [{ sessionId: 'other', cwd: root },
+        { sessionId: 'mixed', cwd: project, additionalDirectories: [root] }], nextCursor: 'next' };
+      return { sessions: [{ sessionId: 'test-session', cwd: project, title: 'Official title', updatedAt: '2026-12-02T00:00:00Z' }] };
+    },
+  };
+  const catalog = new AgyCatalog({ dbPath, brainDir: join(root, 'brain'), allowedProjectRoots: [project] }, acp);
+  assert.deepEqual((await catalog.refreshAsync()).map(s => s.conversationId), ['test-session']);
+  assert.deepEqual(requested, [{}, { cursor: 'next' }]);
+  assert.equal(catalog.get('test-session')?.title, 'Official title');
+  assert.equal((await catalog.readTranscript('test-session')).messages.length, 0);
+  assert.equal(await catalog.readTranscriptCreatedAt('test-session'), null);
+  const unsupported = new AgyCatalog({ dbPath }, { ...acp, agentCapabilities: {} });
+  assert.deepEqual(await unsupported.refreshAsync(), []);
+  assert.equal(requested.length, 2);
+});
+
 function createSummaryDb(dbPath: string, rows: Array<Record<string, unknown>>): void {
   const db = new DatabaseSync(dbPath);
   try {

@@ -1,7 +1,7 @@
 import type { ApprovalScope } from '../../approval-policy.js';
 import { AgyAdapter } from '../../agy/adapter.js';
 import { AgyCatalog } from '../../agy-catalog.js';
-import { AgyQuotaClient } from '../../agy-quota.js';
+import type { AgyQuotaClient } from '../../agy-quota.js';
 import { AgyAcpTransport } from '../../agy-transport.js';
 import type { NativeSessionRef } from '../../contracts.js';
 import { AdapterSessionHostRunner } from '../hosted-port.js';
@@ -31,14 +31,14 @@ export class AgySessionHostRunner extends AdapterSessionHostRunner {
       approvalPolicy: { enabled: false, ...options.approvalPolicy },
       onHostedStateChange: () => notify?.(),
     };
-    const transport = options.transport;
+    const transportOptions = options.transport;
     // Keep bootstrap configuration limited to the provider's arguments and locations.
+    const transport = new AgyAcpTransport({
+      ...transportOptions, env: process.env, sandbox: transportOptions?.sandbox ?? true, defaultMode: transportOptions?.defaultMode ?? 'auto',
+    });
     const adapter = options.createAdapter?.(adapterOptions) ?? new AgyAdapter(
-      new AgyAcpTransport({
-        ...transport, env: process.env, sandbox: transport?.sandbox ?? true, defaultMode: transport?.defaultMode ?? 'auto',
-      }),
-      new AgyCatalog(options.catalog), options.hostId, options.serviceId,
-      options.quota ? new AgyQuotaClient(options.quota) : undefined, adapterOptions,
+      transport, new AgyCatalog(options.catalog, transport), options.hostId, options.serviceId,
+      undefined, adapterOptions,
     );
     super(adapter, options.ref);
     this.agy = adapter;
