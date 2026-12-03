@@ -908,7 +908,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
       await rt.channel.sync('topic:ro-1');
       assert.equal(sent.filter(s => s.card.title === 'Antigravity (CLI) · 回复').length, 1);
 
-      // Idle grace settles a new process before history has any final assistant message.
+      // The process stays open until history contains a final assistant message.
       const setRun = (running: boolean, step = 10) => createSummariesDb(summariesDb, [{
         conversation_id: cid, title: 'CLI Research Run',
         workspace_uris: JSON.stringify([`file://${project}`]),
@@ -929,9 +929,8 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
       await rt.channel.sync('topic:ro-1');
       offset += 31_000;
       await rt.channel.sync('topic:ro-1');
-      const placeholder = sent.findLast(s => s.card.title === 'Antigravity (CLI) · 回复');
-      assert.ok(placeholder && placeholder.id !== reply.id);
-      assert.equal(placeholder.card.text, '已完成 1 项工具操作。');
+      assert.equal(sent.filter(s => s.card.title === 'Antigravity (CLI) · 回复').length, 1);
+      assert.ok(!updated.some(u => u.id === nextProcess.id && /过程已归档/.test(u.card.text)));
 
       rt.store.applyHistoryRefresh(rt.store.getSession(roSession.sessionId), 0, {
         session: roSession,
@@ -951,7 +950,7 @@ test('Gate 2: read-only CLI process and reply share delivery with history sync, 
       }, { purpose: 'readonly_poll', continuousBoundaryProven: true });
       offset += 31_000;
       await rt.channel.sync('topic:ro-1');
-      assert.equal(updated.findLast(u => u.id === placeholder.id)?.card.text, '迟到的第二轮最终正文');
+      assert.equal(sent.findLast(s => s.card.title === 'Antigravity (CLI) · 回复')?.card.text, '迟到的第二轮最终正文');
       assert.equal(sent.filter(s => s.card.title === 'Antigravity (CLI) · 回复').length, 2);
       replay('step-13', 'second-late-final');
       await rt.channel.sync('topic:ro-1');
@@ -1435,16 +1434,16 @@ function readonlyDeliveryFixture(t: import('node:test').TestContext) {
     restart() { channel.close(); channel = open(); },
     unbind: () => channel.handle({ destination, identity, eventId: 'unbind' }, { action: 'unbind' }),
     readCount: () => liveReadCount,
-    start(step: number) {
-      const anchorId = `cli-live:cli-test:user-${step}`;
-      live = { state: 'running', anchorId, running: true, previewText: '', activeSubagents: [], signature: anchorId,
+    start(step: number | 'active', previewText = '') {
+      const anchorId = `cli-live:cli-test:${step === 'active' ? step : `user-${step}`}`;
+      live = { state: 'running', anchorId, running: true, previewText, activeSubagents: [], signature: anchorId + previewText,
         tools: [{ turnId: anchorId, callId: 'tool', tool: 'read_file', summary: 'Read notes.md', phase: 'running' }] };
     },
     stop() { live = null; },
     message(step: number, text: string, role: Message['role'] = 'assistant') {
       const turnId = `step-${step}`;
       const message: Message = { messageId: turnId, sessionId, turnId, sequence: step, revision: 1, role,
-        blocks: [{ type: 'text', text }], source: 'transcript', final: true };
+        blocks: [{ type: 'text', text }], source: role === 'user' ? 'agy' : 'transcript', final: true };
       messages.push(message);
       recordEvent('message.updated', message.messageId, message);
     },
@@ -1459,6 +1458,52 @@ function readonlyDeliveryFixture(t: import('node:test').TestContext) {
   };
 }
 
+for (const threshold of ['size', 'age'] as const) {
+  test(`CLI user message keeps one process across native anchors and rolls over on ${threshold}`, async t => {
+    const x = readonlyDeliveryFixture(t);
+    const processSends = () => x.writes.filter(w => w.delivery.startsWith('stream:'));
+    await x.sync();
+    x.message(1, 'run from the terminal', 'user');
+    x.start('active', 'first CLI phase');
+    await x.sync();
+    const first = processSends()[0];
+    assert.ok(first);
+    if (threshold === 'age') {
+      x.stop();
+      await x.sync();
+      t.mock.timers.tick(31_000);
+      await x.sync();
+      assert.ok(x.writes.every(w => !w.delivery.startsWith('turn-process-final:')) && !x.replies().length);
+      assert.ok(x.db.prepare('SELECT 1 FROM channel_readonly_live_cards').get());
+    }
+    x.message(2, 'intermediate CLI output');
+    x.start(1, 'next CLI phase');
+    t.mock.timers.tick(2500);
+    await x.sync();
+    assert.equal(processSends().length, 1);
+    assert.equal(x.writes.at(-1)?.id, first.id);
+    assert.deepEqual(x.replies(), []);
+    x.start(1, '进'.repeat(threshold === 'size' ? 6000 : 1));
+    t.mock.timers.tick(threshold === 'age' ? 20 * 60_000 : 2500);
+    await x.sync();
+    const archive = x.writes.find(w => w.id === first.id && w.delivery.startsWith('turn-process-final:'));
+    assert.match(archive?.card.title ?? '', /已归档（见续卡）/);
+    assert.match(archive?.card.executionLog?.lines.join('\n') ?? '', /intermediate CLI output/);
+    assert.match(processSends()[1]?.card.title ?? '', /续/);
+    x.stop();
+    x.message(3, 'CLI final result');
+    await x.sync();
+    x.restart();
+    await x.sync();
+    assert.deepEqual(x.replies().map(w => w.card.text), ['CLI final result']);
+    assert.equal(x.replies()[0]?.card.executionLog, undefined);
+    x.message(4, 'new terminal command', 'user');
+    x.start('active', 'new round');
+    await x.sync();
+    assert.equal(processSends().at(-1)?.card.text, 'new round');
+    assert.doesNotMatch(processSends().at(-1)?.card.executionLog?.lines.join('\n') ?? '', /intermediate CLI output/);
+  });
+}
 test('readonly routes retry pending finalization with no new events or unseen messages', async t => {
   const x = readonlyDeliveryFixture(t);
   x.start(1);
@@ -1496,6 +1541,21 @@ test('readonly routes retry pending finalization with no new events or unseen me
   assert.match(patched?.card.footer ?? '', /⏱/);
 });
 
+test('generic readonly anchor does not reuse an already routed CLI prompt', async t => {
+  const x = readonlyDeliveryFixture(t);
+  await x.sync();
+  x.message(1, 'old prompt', 'user');
+  x.start(1);
+  await x.sync();
+  x.stop();
+  x.message(2, 'old final');
+  await x.sync();
+  x.start('active');
+  await x.sync();
+  const slot = x.db.prepare('SELECT anchor_id,process_input FROM channel_readonly_live_cards').get();
+  assert.equal(slot?.anchor_id, 'cli-live:cli-test:active');
+  assert.equal(JSON.parse(String(slot?.process_input)).userMessageId, undefined);
+});
 test('ambiguous readonly process creation releases its slot and never resends the process', async t => {
   const x = readonlyDeliveryFixture(t);
   const send = x.port.send;

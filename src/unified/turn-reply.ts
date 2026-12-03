@@ -39,9 +39,10 @@ export function resolveTurnReplyFromAnchor(snapshot: SessionSnapshot, anchorId: 
   return { turnId, message: aggregateTurnAssistantMessage(messages, turnId)! };
 }
 
-export async function readTurnReply(service: UnifiedService, sessionId: string, anchorId: string): Promise<Message | undefined> {
+export async function readTurnReply(service: UnifiedService, sessionId: string, anchorId: string, exact = false): Promise<Message | undefined> {
   const snapshot = (await service.getSnapshot?.(sessionId))?.value;
-  const message = (snapshot && resolveTurnReplyFromAnchor(snapshot, anchorId)?.message) ??
+  const message = (exact ? snapshot?.messages.find(m => m.messageId === anchorId && m.sessionId === sessionId && m.role === 'assistant') :
+    snapshot && resolveTurnReplyFromAnchor(snapshot, anchorId)?.message) ??
     await service.getMessage?.(sessionId, anchorId);
   if (message?.sessionId === sessionId && message.role === 'assistant') return message;
 }

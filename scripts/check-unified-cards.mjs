@@ -10,7 +10,7 @@ import { parseEnvironment } from '../dist/src/installer.js';
 import { installSafeLogging } from '../dist/src/safe-log.js';
 import { encodeCard } from '../dist/src/unified/feishu-card-wire.js';
 import { packCardCallbacks } from '../dist/src/unified/feishu-callback-values.js';
-import { turnProgressCard } from '../dist/src/unified/turn-progress-card.js';
+import { turnFinalReplyCard, turnProcessCard, turnProgressCard } from '../dist/src/unified/turn-progress-card.js';
 import { summarizeTool } from '../dist/src/unified/tool-progress.js';
 import { renderPendingItemCard } from '../dist/src/unified/hubs/pending-cards.js';
 import { renderUsageDashboardCard } from '../dist/src/unified/hubs/usage-cards.js';
@@ -99,7 +99,7 @@ const agyCliNoticeSubagent = {
 };
 
 const channelCards = {
-  turnRunningV2WithInterimAndWorkers: turnProgressCard({
+  turnRunningV2WithInterimAndWorkers: turnProcessCard({
     provider: 'agy',
     status: 'running',
     schema: '2.0',
@@ -112,6 +112,8 @@ const channelCards = {
     files: [],
     turnId: 't-1',
     activeSubagents,
+    processHistory: ['已完成第一阶段排查。'],
+    startedAtMs: Date.now() - 42_000,
     modelBadge: 'neon medium',
     contextUsage: { usedTokens: 510_744, maxTokens: 1_048_576, model: 'gemini-4-neon-medium' },
   }),
@@ -128,11 +130,12 @@ const channelCards = {
     modelBadge: 'neon medium',
     contextUsage: { usedTokens: 510_744, maxTokens: 1_048_576, model: 'gemini-4-neon-medium' },
   }),
-  turnCompletedV2CollapsedPanel: turnProgressCard({
+  turnArchivedV2WithHistory: turnProcessCard({
     provider: 'agy',
     status: 'completed',
     schema: '2.0',
-    message: finalMessage,
+    message: undefined,
+    processHistory: ['已并行核查子代理和 Codex MCP 的回报。'],
     tools: [
       { turnId: 't-1', callId: 'phase:thinking', phase: 'succeeded', tool: 'thinking', summary: '🧠 已定位根因并完成回归测试。' },
       ...delegatedTools,
@@ -142,6 +145,10 @@ const channelCards = {
     turnId: 't-1',
     modelBadge: 'carbon high',
     contextUsage: { usedTokens: 860_000, maxTokens: 1_048_576, model: 'gemini-4-carbon-high' },
+  }),
+  turnFinalReplyV2: turnFinalReplyCard({
+    provider: 'agy', status: 'completed', schema: '2.0', message: finalMessage,
+    tools: delegatedTools, duration: 95_000, files: [], modelBadge: 'carbon high',
   }),
   turnCompactDoneV2: turnProgressCard({
     provider: 'agy',

@@ -109,6 +109,8 @@ export type TurnCardState = CardState & {
   completedAtMs?: number | null | undefined;
   stopAction?: ChannelCardAction | undefined;
   isWakeup?: boolean | undefined;
+  processHistory?: readonly string[];
+  continuation?: boolean;
 };
 
 function formatRunningNote(active: readonly ToolProgress[]): string | undefined {
@@ -315,21 +317,23 @@ export function turnProcessCard(state: TurnCardState): ChannelCard {
   const running = !isTerminalTurn(status);
   const { prefix, headerTags, isCompact, isWakeup, model } = turnHeader(state, running);
   const { realTools, count, failedCount } = countTools(tools, toolCounts);
-  const lines = stepLines(realTools, count);
+  const history = state.processHistory;
+  const lines = [...stepLines(realTools, count), ...(history ?? [])];
   const thinking = extractThinkingSummary(tools);
   const runningTools = running ? tools.filter(tool => tool.phase === 'running') : [];
   const runningNote = formatRunningNote(runningTools.filter(tool => tool.tool !== 'thinking'));
   const executionLog = {
-    count, lines, failedCount, position: 'top' as const, expanded: running,
+    count: count + (history?.length ?? 0), lines, failedCount, position: 'top' as const, expanded: running && !history,
     ...(running && thinking ? { thinking } : {}),
-    ...(runningNote ? { runningNote } : {}),
+    ...(runningNote && !history ? { runningNote } : {}),
     collapseSummary: true,
   };
   const badge = model ? ` · ${model}` : '';
   const delegatedStatus = formatDelegatedStatus(realTools, running ? state.activeSubagents : undefined);
   if (running) {
     const heading = isCompact ? '正在压缩上下文' : isWakeup ? '后台唤醒进行中' : '进行中';
-    const statusBanner = formatContextStatusLine(contextUsage);
+    const statusBanner = [formatContextStatusLine(contextUsage), history && runningNote ? escapeCardMarkdown(runningNote) : '']
+      .filter(Boolean).join('\n');
     const preview = replyPreview(state.message, false).text;
     const timing = [
       state.startedAtMs == null ? '' : `${formatClockTime(state.startedAtMs)} 开始`,
@@ -342,12 +346,12 @@ export function turnProcessCard(state: TurnCardState): ChannelCard {
             : isCliReadonly ? '💻 电脑终端 CLI 正在运行…' : '正在处理…';
     return {
       schema: state.schema,
-      title: `${prefix} · ${heading}${badge}`,
+      title: `${prefix} · ${heading}${state.continuation ? '（续）' : ''}${badge}`,
       template: 'blue',
       ...(headerTags ? { headerTags } : {}),
       ...(statusBanner ? { statusBanner } : {}),
       executionLog,
-      ...(timing ? { footer: timing } : {}),
+      ...(timing ? history ? { subtitle: timing } : { footer: timing } : {}),
       text: [delegatedStatus, preview].filter(Boolean).join('\n\n---\n\n') || idleBody,
       actions: !isCliReadonly && state.sessionConnected && state.stopAction ? [state.stopAction] : [],
     };
@@ -363,9 +367,14 @@ export function turnProcessCard(state: TurnCardState): ChannelCard {
     template: status === 'failed' ? 'red' : status === 'interrupted' ? 'grey' : 'green',
     ...(headerTags ? { headerTags } : {}),
     executionLog,
-    text: [thinkingBlock, delegatedStatus, '过程已归档，最终回复见下方卡片。'].filter(Boolean).join('\n\n'),
+    text: [thinkingBlock, delegatedStatus, history ? '过程已归档。' : '过程已归档，最终回复见下方卡片。'].filter(Boolean).join('\n\n'),
     actions: [],
   };
+}
+
+export function archiveProcessPage(card: ChannelCard): ChannelCard {
+  return { ...card, title: `${card.title.split(' · ')[0]} · 执行过程已归档（见续卡）`,
+    template: 'grey', actions: [], text: '本段过程已归档，请查看续接过程卡。' };
 }
 
 function formatClockTime(ms: number): string {

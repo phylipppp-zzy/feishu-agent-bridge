@@ -14,7 +14,7 @@ import { buildLockedSessionRecoveryCard, buildSessionPanel, lockedSessionReason,
 import { NewSessionDrafts } from './new-session-drafts.js';
 import { NewSessionFlow, type NewSessionAction } from './new-session-flow.js';
 import { operationCard, providerDisplayLabel, type ChannelCard } from './feishu-cards.js';
-import { aggregateTurnAssistantMessage, readTurnReply } from './turn-reply.js';
+import { readTurnReply } from './turn-reply.js';
 import { escapeCardMarkdown } from './feishu-card-wire.js';
 import { FeishuInteractionCards, isResolvedApproval } from './feishu-interaction-cards.js';
 import { FeishuInbox } from './feishu-inbox.js';
@@ -1175,7 +1175,8 @@ export class FeishuChannel {
       let turnFiles: Artifact[] = [];
       if (a.messageId) {
         try {
-          const msg = await readTurnReply(this.service, bound, a.messageId);
+          const msg = await readTurnReply(this.service, bound, a.messageId,
+            this.turnCards.isExactReplyMessage([e.destination,bound,executionScope], a.messageId));
           if (msg) turnFiles = await this.service.findRegisteredReplyFiles?.(bound, msg.blocks) ?? [];
         } catch { /* Fall back to all session artifacts if reply lookup fails. */ }
       }
@@ -1192,7 +1193,8 @@ export class FeishuChannel {
       return { items: pageItems, nextCursor };
     }
     if (a.action === 'full_reply') {
-      const message = await readTurnReply(this.service, bound, a.messageId);
+      const message = await readTurnReply(this.service, bound, a.messageId,
+        this.turnCards.isExactReplyMessage([e.destination,bound,executionScope], a.messageId));
       if (!message) throw new FileCommandError('此会话中没有该回复。');
       return this.turnCards.sendFullReply([e.destination,bound,executionScope], message, guard, reply, () => { effects.started = true; });
     }
@@ -1661,8 +1663,10 @@ export class FeishuChannel {
       }
       for (const e of events) {
         if (e.type !== 'artifact.available' || !fresh(e.sequence)) continue;
-        const id = (e.data as {turnId?: string} | null)?.turnId;
-        if (id && this.turnCards.hasSentReply([...scopeKey, id])) ids.add(id);
+        const data = e.data as {turnId?: string; messageId?: string} | null;
+        const id = data?.turnId;
+        if (id && (this.turnCards.hasSentReply([...scopeKey, id]) ||
+          data.messageId && this.turnCards.isExactReplyMessage(scopeKey, data.messageId, true))) ids.add(id);
       }
       return ids;
     };
@@ -1684,7 +1688,8 @@ export class FeishuChannel {
       const artifactMessages = new Set(events.flatMap(e => {
         const data = e.data as {messageId?: string; turnId?: string} | null;
         return e.type === 'artifact.available' && fresh(e.sequence) && data?.messageId && data.turnId &&
-          this.turnCards.hasSentReply([...scopeKey, data.turnId]) ? [data.messageId] : [];
+          (this.turnCards.hasSentReply([...scopeKey, data.turnId]) || this.turnCards.isExactReplyMessage(scopeKey, data.messageId, true))
+          ? [data.messageId] : [];
       }));
       return (m: Message) => {
         const id = m.messageId, meta = snapshot.messageDeliveryMeta?.[id];
@@ -1709,10 +1714,6 @@ export class FeishuChannel {
       const raw = Number(process.env.FEISHU_PATCH_INTERVAL_MS);
       return Number.isSafeInteger(raw) && raw > 0 ? raw : 2500;
     })();
-    const readonlyIdleGraceMs = (() => {
-      const raw = Number(process.env.FEISHU_READONLY_IDLE_GRACE_MS ?? '15000');
-      return Number.isSafeInteger(raw) && raw >= 0 ? raw : 15_000;
-    })();
     const isApiRejectionError = (error: unknown): boolean => {
       const failure = error as { deliveryKind?: string; platformCode?: number } | null;
       return Boolean(
@@ -1734,8 +1735,9 @@ export class FeishuChannel {
     type ReadonlyProcess = {
       tools: ReadonlyLiveTurnView['tools'];
       contextUsage?: Exclude<ReadonlyLiveTurnView['contextUsage'], undefined>;
+      userMessageId?: string;
     };
-    type ReadonlyTerminal = ReadonlyProcess & { turn: Turn };
+    type ReadonlyTerminal = ReadonlyProcess & { turn: Turn; processCardId?: string };
     type ReadonlyRoute = Pick<ReadonlyCardRow, 'anchor_id' | 'baseline_msg_seq'> & {
       reply_turn_id: string;
       terminal_input: string;
@@ -1818,15 +1820,30 @@ export class FeishuChannel {
       const canDeliverMessage = canDeliver ?? eligible(snap, events);
       const ordered = snapshotMessages.filter(canDeliverMessage);
       await syncGuard();
-      const hasNewPrompt = (anchor: string) => {
+      const hasNewPrompt = (anchor: string, userMessageId?: string) => {
         const step = anchorStep(anchor);
-        return step !== undefined && ordered.some(m => m.role === 'user' && m.turnId === `step-${step}` && messageEvidence(snap, m));
+        return ordered.some(m => m.role === 'user' && (userMessageId ? m.messageId === userMessageId :
+          step !== undefined && m.turnId === `step-${step}`) && messageEvidence(snap, m));
       };
-      if (recovery && live && !hasNewPrompt(live.anchorId)) {
+      const liveStep = live ? anchorStep(live.anchorId) : undefined;
+      const activeUser = active && (JSON.parse(active.process_input) as ReadonlyProcess).userMessageId;
+      const prompt = snapshotMessages.findLast(m => m.role === 'user');
+      const livePrompt = live && (liveStep !== undefined
+        ? snapshotMessages.findLast(m => isCliPrompt(session, m) && m.turnId === `step-${liveStep}`)
+        : prompt && isCliPrompt(session, prompt) && (prompt.messageId === activeUser ||
+          (events.some(e => owns(e) && e.type === 'message.updated' && e.objectId === prompt.messageId) ||
+            messageEvidence(snap, prompt, consume.ok ? consume.seq : startEventSeq ?? Infinity)) &&
+          !snapshotMessages.some(m => m.sequence > prompt.sequence && m.role === 'assistant' && m.final && isKnown(m)) &&
+          !routes.some(r => `step-${anchorStep(r.anchor_id)}` === prompt.turnId ||
+            (JSON.parse(r.terminal_input) as ReadonlyTerminal).userMessageId === prompt.messageId)) ? prompt : undefined);
+      const eligiblePrompt = livePrompt && canDeliverMessage(livePrompt) ? livePrompt : undefined;
+      const liveAnchor = eligiblePrompt ? `cli-user:${payloadDigest(eligiblePrompt.messageId)}` : live?.anchorId;
+      if (recovery && live && !hasNewPrompt(live.anchorId, eligiblePrompt?.messageId)) {
         liveRunning = false;
         live = null;
       }
-      if (recovery && active && !hasNewPrompt(active.anchor_id) && !recoveryTurns?.has(active.anchor_id)) {
+      if (recovery && active && !hasNewPrompt(active.anchor_id, (JSON.parse(active.process_input) as ReadonlyProcess).userMessageId) &&
+          !recoveryTurns?.has(active.anchor_id)) {
         const id = processCreateId(active.anchor_id);
         if (this.db.prepare('SELECT state FROM channel_deliveries WHERE delivery_id=?').get(id) &&
             await this.reconcileDelivery(id) === 'sent' && !active.card_id) {
@@ -1877,10 +1894,10 @@ export class FeishuChannel {
         }
       }
       const now = Date.now();
-      const terminalWithoutReply = (anchorId: string): Turn | undefined => {
+      const terminalWithoutReply = (anchorId: string, userMessageId?: string): Turn | undefined => {
         const step = anchorStep(anchorId);
-        const promptTurnId = step === undefined ? undefined : `step-${step}`;
-        const prompt = snapshotMessages.find(m => m.role === 'user' && m.turnId === promptTurnId);
+        const prompt = snapshotMessages.find(m => m.role === 'user' && (userMessageId ? m.messageId === userMessageId : m.turnId === `step-${step}`));
+        const promptTurnId = prompt?.turnId ?? (step === undefined ? undefined : `step-${step}`);
         // AGY can emit synthetic completed steps for prompts. A failure or interruption
         // is sufficient terminal evidence when it explicitly identifies this anchor.
         return [...turns.values()].find(turn => (turn.status === 'failed' || turn.status === 'interrupted') &&
@@ -1892,17 +1909,19 @@ export class FeishuChannel {
         liveView: ReadonlyLiveTurnView | null,
         route?: ReadonlyRoute,
         releaseWithoutProcess = false,
+        defer = false,
       ): Promise<boolean> => {
         const last = candidates.findLast(m => m.final);
         const aliases = new Set<string>(route ? JSON.parse(route.source_turn_ids) as string[] : []);
-        const emptyFailure = terminalWithoutReply(slot.anchor_id);
+        const process = 'process_input' in slot ? JSON.parse(slot.process_input) as Partial<ReadonlyProcess> : {};
+        const previous = route ? JSON.parse(route.terminal_input) as ReadonlyTerminal : undefined;
+        const emptyFailure = terminalWithoutReply(slot.anchor_id, process.userMessageId ?? previous?.userMessageId);
         const sourceId = last ? last.turnId || last.messageId : emptyFailure?.turnId;
         const sourceTurn = emptyFailure ?? (sourceId ? turns.get(sourceId) : undefined);
         const sourceTiming = (sourceTurn && timing.get(sourceTurn.turnId)) ?? (sourceId ? timing.get(sourceId) : undefined);
         const turnId = route?.reply_turn_id ?? sourceId ?? slot.anchor_id;
         if (recoveryTurns && ![turnId, ...(sourceId ? [sourceId] : [])].some(id => recoveryTurns.has(id))) return false;
-        const process = 'process_input' in slot ? JSON.parse(slot.process_input) as Partial<ReadonlyProcess> : {};
-        const previous = route ? JSON.parse(route.terminal_input) as ReadonlyTerminal : undefined;
+        const processCardId = 'card_id' in slot ? slot.card_id : previous?.processCardId;
         const terminal: ReadonlyTerminal = {
           ...process,
           ...previous,
@@ -1910,23 +1929,30 @@ export class FeishuChannel {
             turnId, sessionId,
             status: sourceTurn?.status === 'failed' || sourceTurn?.status === 'interrupted' ? sourceTurn.status : previous?.turn.status ?? 'completed',
             inputId: null, outputIds: [], model: sourceTurn?.model ?? previous?.turn.model ?? null,
-            // Imported AGY step timestamps can name a single transcript observation.
             startedAt: sourceTurn?.startedAt && sourceTurn.startedAt !== sourceTurn.endedAt
-              ? sourceTurn.startedAt : previous?.turn.startedAt ?? null,
+              ? sourceTurn.startedAt : previous?.turn.startedAt ?? (process.userMessageId && 'updated_at' in slot
+                ? new Date(slot.updated_at).toISOString() : null),
             endedAt: sourceTurn?.endedAt ?? previous?.turn.endedAt ?? new Date(now).toISOString(),
           },
           tools: liveView?.tools.length ? liveView.tools : previous?.tools ?? process.tools ?? [],
+          ...(!sourceId && processCardId ? { processCardId } : {}),
           ...(liveView?.contextUsage ? { contextUsage: liveView.contextUsage } : {}),
         };
+        if (!sourceId) {
+          mark(candidates, false);
+          if (defer) saveReadonlyRoute.run(...scopeKey, slot.anchor_id, slot.baseline_msg_seq, turnId, JSON.stringify(terminal), '[]');
+          return defer;
+        }
         for (const m of candidates) if (m.final) aliases.add(m.turnId || m.messageId);
         if (sourceId) aliases.add(sourceId);
         for (const alias of aliases) { knownHandled.add(alias); skipTurnIds.add(alias); }
         skipTurnIds.add(turnId);
-        const message = last && sourceId ? aggregateTurnAssistantMessage(candidates, sourceId) : undefined;
+        const message = last;
         const key: [...typeof scopeKey, string] = [...scopeKey, turnId];
         const input = {
           ...terminal, key, message, timing: sourceTiming, provider: session.native.provider, isCliReadonly: true, guard: syncGuard,
-          ...('card_id' in slot && slot.card_id ? { processCardId: slot.card_id } : {}),
+          exactReply: true,
+          ...(processCardId ? { processCardId } : {}),
         };
         let ready = false;
         try {
@@ -1934,13 +1960,16 @@ export class FeishuChannel {
             candidates.some(m => m.final && unseen(m)), opaque);
           await syncGuard();
           if (needsFinalization) {
+            if (terminal.userMessageId) {
+              if (!await this.turnCards.syncRoundProcess(input, terminal.userMessageId, candidates.filter(m => m !== last), true)) return false;
+              delete input.processCardId;
+            }
             saveReadonlyRoute.run(...scopeKey, slot.anchor_id, slot.baseline_msg_seq, turnId, JSON.stringify(terminal), JSON.stringify([...aliases]));
             ready = await this.turnCards.finalizeTurnCard(input);
           } else ready = true;
           mark(candidates, ready);
           return ready;
         } finally {
-          // The persisted route can finish delivery after a transport error, even after the next CLI turn starts.
           if (releaseWithoutProcess && (ready || this.turnCards.hasPendingFinalization(key))) {
             clearReadonlySlot.run(...scopeKey, slot.anchor_id);
           }
@@ -1948,7 +1977,18 @@ export class FeishuChannel {
       };
       const steps = [...new Set([...anchorSteps].map(Number))].sort((a, b) => a - b);
       const nextSteps = new Map(steps.slice(0, -1).map((step, index) => [step, steps[index + 1]]));
-      const scopedMessages = (slot: Pick<ReadonlyCardRow, 'anchor_id' | 'baseline_msg_seq'>, route?: ReadonlyRoute) => {
+      const scopedMessages = (slot: Pick<ReadonlyCardRow, 'anchor_id' | 'baseline_msg_seq'> & { process_input?: string }, route?: ReadonlyRoute) => {
+        const input = slot.process_input ?? route?.terminal_input;
+        const userId = input && (JSON.parse(input) as ReadonlyProcess).userMessageId;
+        if (userId) {
+          const from = snapshotMessages.findIndex(m => m.role === 'user' && m.messageId === userId);
+          if (from !== -1) {
+            const end = snapshotMessages.findIndex((m, i) => i > from && m.role === 'user');
+            const aliases = new Set<string>(route ? JSON.parse(route.source_turn_ids) as string[] : []);
+            return snapshotMessages.slice(from + 1, end === -1 ? undefined : end).filter(m => m.role === 'assistant' &&
+              (aliases.has(m.turnId || m.messageId) || canDeliverMessage(m)));
+          }
+        }
         const nextStep = nextSteps.get(Number(anchorStep(slot.anchor_id)));
         if (!route || !this.turnCards.hasSentReply([...scopeKey, route.reply_turn_id])) {
           return turnScopedMessages(ordered, slot.baseline_msg_seq, slot.anchor_id, nextStep);
@@ -1972,12 +2012,14 @@ export class FeishuChannel {
           await reconcileReadonlyFinalCard(route, candidates, null, route);
         }
       }
-      const activeTerminal = active && terminalWithoutReply(active.anchor_id);
+      const activeProcess = active && JSON.parse(active.process_input) as Partial<ReadonlyProcess> | undefined;
+      const activeTerminal = active && terminalWithoutReply(active.anchor_id, activeProcess?.userMessageId);
       if (activeTerminal) skipTurnIds.add(activeTerminal.turnId);
 
       if (active) {
         const route = routesByAnchor.get(active.anchor_id);
-        const finishing = route || activeTerminal || !liveRunning || live?.anchorId !== active.anchor_id;
+        const matchingLive = activeProcess?.userMessageId ? activeProcess.userMessageId === livePrompt?.messageId : live?.anchorId === active.anchor_id;
+        const finishing = route || activeTerminal || !liveRunning || !matchingLive;
         let releaseWithoutProcess = false;
         // A previous request can have reached Feishu before its returned message ID was journaled.
         const id = processCreateId(active.anchor_id);
@@ -2010,39 +2052,56 @@ export class FeishuChannel {
         }
         if (finishing) {
           const candidates = scopedMessages(active, route);
-          const idleSince = active.idle_since ?? now;
-          if (active.idle_since === null) {
-            this.db.prepare(`UPDATE channel_readonly_live_cards SET idle_since=? WHERE destination=? AND session_id=? AND binding_scope=?`).run(idleSince, ...scopeKey);
-          }
-          if (cliReadonly && this.channelOptions.readReadonlyLiveTurn && !releaseWithoutProcess && !route &&
-            !activeTerminal && !candidates.some(m => m.final) && !liveRunning && now - idleSince < readonlyIdleGraceMs) {
-            mark(candidates, false);
-            return result();
-          }
-          const matchingLive = live?.anchorId === active.anchor_id ? live : null;
-          const ready = await reconcileReadonlyFinalCard(active, candidates, matchingLive, route, releaseWithoutProcess);
-          if (!releaseWithoutProcess) {
-            if (!ready) return result(liveRunning);
+          releaseWithoutProcess ||= !!activeProcess?.userMessageId;
+          const defer = Boolean(liveRunning && liveAnchor && liveAnchor !== active.anchor_id && !matchingLive);
+          const ready = await reconcileReadonlyFinalCard(active, candidates, matchingLive ? live : null, route, releaseWithoutProcess, defer);
+          if (!ready && readonlySlot.get(...scopeKey)) return result(liveRunning);
+          if (!releaseWithoutProcess || defer) {
             clearReadonlySlot.run(...scopeKey, active.anchor_id);
           }
-          if (activeTerminal && live?.anchorId === active.anchor_id) return result();
+          if (activeTerminal && matchingLive) return result();
           active = undefined;
         }
       }
-      if (!liveRunning || !live || routesByAnchor.has(live.anchorId)) return result(liveRunning);
+      if (!liveRunning || !live || !liveAnchor || routesByAnchor.has(liveAnchor)) return result(liveRunning);
       if (!active && (!displayLive || !allowedPush())) return result(liveRunning);
       if (!active) {
         // Capture already delivered output only. New intermediate DONE steps may be present on this very poll.
         const baselineSeq = Math.max(-1, ...ordered.filter(m => m.role === 'assistant' && m.final &&
           !unseen(m)).map(m => m.sequence));
         this.db.prepare(`INSERT OR IGNORE INTO channel_readonly_live_cards
-          (destination,session_id,binding_scope,anchor_id,card_id,signature,updated_at,baseline_msg_seq)
-          VALUES (?,?,?,?,'','',?,?)`).run(...scopeKey, live.anchorId, now, baselineSeq);
+          (destination,session_id,binding_scope,anchor_id,card_id,signature,updated_at,baseline_msg_seq,process_input)
+          VALUES (?,?,?,?,'','',?,?,?)`).run(...scopeKey, liveAnchor, now, baselineSeq,
+          JSON.stringify(eligiblePrompt ? { userMessageId: eligiblePrompt.messageId } : {}));
         active = readonlySlot.get(...scopeKey) as ReadonlyCardRow;
       }
-      mark(scopedMessages(active), false);
+      const processInput = JSON.parse(active.process_input) as Partial<ReadonlyProcess>;
+      const userMessageId = processInput.userMessageId ?? eligiblePrompt?.messageId;
+      if (userMessageId && !processInput.userMessageId) {
+        active.process_input = JSON.stringify({ ...processInput, userMessageId });
+        this.db.prepare(`UPDATE channel_readonly_live_cards SET process_input=? WHERE destination=? AND session_id=? AND binding_scope=?`)
+          .run(active.process_input, ...scopeKey);
+      }
+      const liveMessages = scopedMessages(active);
+      mark(liveMessages, false);
       if (active.idle_since !== null) {
         this.db.prepare(`UPDATE channel_readonly_live_cards SET idle_since=NULL WHERE destination=? AND session_id=? AND binding_scope=?`).run(...scopeKey);
+      }
+      if (userMessageId && allowedPush()) {
+        const preview: Message | undefined = live.previewText ? { messageId: `cli-preview:${userMessageId}`, sessionId,
+          turnId: active.anchor_id, role: 'assistant', blocks: [{ type: 'text', text: live.previewText }],
+          sequence: 0, revision: 0, final: false, source: 'readonly_live' } : undefined;
+        const liveTools = live.tools.map(tool => ({ ...tool, turnId: active!.anchor_id }));
+        await this.turnCards.syncRoundProcess({ key: [...scopeKey, active.anchor_id], provider: session.native.provider,
+          message: preview, tools: liveTools, activeSubagents: live.activeSubagents, isCliReadonly: true, guard: syncGuard,
+          ...(active.card_id ? { processCardId: active.card_id } : {}),
+          timing: { turnId: active.anchor_id, startedMs: active.updated_at, endedMs: null, liveStartSequence: null, liveEndSequence: null },
+          ...(live.contextUsage ? { contextUsage: live.contextUsage } : {}),
+        }, userMessageId, preview ? [...liveMessages, preview] : liveMessages);
+        const stored = JSON.stringify({ userMessageId, tools: liveTools, ...(live.contextUsage ? { contextUsage: live.contextUsage } : {}) });
+        if (active.process_input !== stored) this.db.prepare(`UPDATE channel_readonly_live_cards SET process_input=?
+          WHERE destination=? AND session_id=? AND binding_scope=?`).run(stored, ...scopeKey);
+        return result(liveRunning);
       }
       if (!active.card_id && !hasWork && (!live.previewText || now - active.updated_at < PROCESS_CARD_TEXT_DELAY_MS)) return result(liveRunning);
       if (active.card_id && (active.signature === live.signature || now - active.updated_at < readonlyPatchIntervalMs)) return result(liveRunning);
@@ -2161,7 +2220,7 @@ export class FeishuChannel {
       const candidates = push.messages.filter(m => m.role === 'assistant' && unseen(m) && !ro.handledIds.has(m.messageId));
       const handled = await this.turnCards.sync(scopeKey, snapshot, events, candidates, allowedPush, recovery ? undefined : expiredFrom, {
         isCliReadonly: isCliReadonly(push.session), skipTurnIds: ro.skipTurnIds, eligible: canDeliver, startEventSeq, opaque,
-        recoveryTurns, guard: syncGuard,
+        recoveryTurns, replayIds, guard: syncGuard,
       });
       await syncGuard();
       if (recovery) for (const [id, instance] of recovery.hostedTurns) {

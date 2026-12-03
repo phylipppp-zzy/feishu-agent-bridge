@@ -200,7 +200,8 @@ test('polls and expired cursors leave 32 sent replies alone while a new turn syn
   assert.deepEqual(f.replies('regular'), []);
   assert.deepEqual(f.replies('regular', true), []);
 
-  f.store.putMessage({ ...msg('new reply', 'step-33'), sequence: 33 }, null);
+  f.store.putMessage({ ...msg('new prompt', 'step-33', 'new instruction', 'user'), sequence: 33 }, null);
+  f.store.putMessage({ ...msg('new reply', 'step-33'), sequence: 34 }, null);
   f.store.putTurn(finished('step-33'));
   const prior = f.db.prepare('SELECT cursor FROM channel_cursors WHERE destination=?').get('regular')?.cursor as string;
   f.store.compactEvents(id, f.store.snapshot(id).cursor);

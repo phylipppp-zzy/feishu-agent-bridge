@@ -140,7 +140,7 @@ async function longReplies(ctx) {
       }
       await ctx.finish(codex);
       await waitForPatchWindow(ctx, codex);
-      trace.check('过程卡先折叠归档，随后独立发送完整回复和尾栏', () => {
+      trace.check('过程卡先折叠归档，随后独立发送最后一段回复和尾栏', () => {
         const archive = completionCard(ctx, codex, /执行过程已完成/);
         const reply = completionCard(ctx, codex);
         assert.notEqual(archive.id, reply.id);
@@ -151,14 +151,15 @@ async function longReplies(ctx) {
         assert.equal(reply.card.template, 'green');
         assert.equal(archive.card.collapsiblePanels[0].expanded, false);
         assert.deepEqual(reply.card.collapsiblePanels, []);
-        assert.equal(reply.card.raw.body.elements[0].content, parts.join('\n\n'));
+        assert.equal(reply.card.raw.body.elements[0].content, parts.at(-1));
         assert.equal(reply.card.raw.body.elements[1].tag, 'hr');
         assert.match(reply.card.raw.body.elements[2].content, /🔧 2 步/);
       });
       trace.check('执行步骤保留路径标识符并转义 Markdown 格式字符', () => {
         const { card } = completionCard(ctx, codex, /执行过程已完成/);
         assert.equal(card.collapsiblePanels[0].bodyText,
-          '1. ✅ **Read** · /workspace/feishu-agent-bridge/gui-rl/task_result\n2. ✅ **Read** · &lt;文件&gt; &amp; \\_字面文本\\_');
+          '1. ✅ **Read** · /workspace/feishu-agent-bridge/gui-rl/task_result\n2. ✅ **Read** · &lt;文件&gt; &amp; \\_字面文本\\_\n' +
+          parts.slice(0, -1).map((text, index) => `${index + 3}. ${text}`).join('\n'));
       });
     });
 

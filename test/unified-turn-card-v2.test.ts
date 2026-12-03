@@ -11,6 +11,7 @@ import {
   type ContextUsageInfo,
 } from '../src/unified/context-usage.js';
 import { cardSchema, encodeCard } from '../src/unified/feishu-card-wire.js';
+import { FeishuApiRejected } from '../src/unified/feishu-sdk-port.js';
 import { formatThinkingSummary, readToolProgress } from '../src/unified/tool-progress.js';
 import { parseFeishuAction, parseFeishuText } from '../src/unified/feishu-codec.js';
 import { buildSessionPanel, noticePanel } from '../src/unified/feishu-session-panel.js';
@@ -20,7 +21,7 @@ import { TurnCardDelivery } from '../src/unified/turn-card-delivery.js';
 import { turnFinalReplyCard, turnProcessCard, turnProgressCard, type TurnCardState } from '../src/unified/turn-progress-card.js';
 import type { FeishuPort } from '../src/unified/feishu-channel.js';
 import type { UnifiedService } from '../src/unified/adapter.js';
-import type { Artifact, Event, Message, Session, SessionSnapshot, Turn } from '../src/unified/contracts.js';
+import type { Artifact, Event, Interaction, Message, Session, SessionSnapshot, Turn } from '../src/unified/contracts.js';
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -689,6 +690,8 @@ function dualCardFixture(t: import('node:test').TestContext) {
   const key: [string, string, string] = ['topic', session.sessionId, 'interactive'];
   const writes: Array<{ kind: 'send' | 'patch'; id: string; delivery: string; card: import('../src/unified/feishu-cards.js').ChannelCard }> = [];
   const wakes: string[] = [];
+  const subagents: Array<{ conversationId: string; agentName: string; status: string }> = [];
+  const interactions: Interaction[] = [];
   const service = {
     getContextUsage: async (): Promise<ContextUsageInfo> =>
       ({ usedTokens: 850_000, maxTokens: 1_000_000, cacheReadTokens: 91, totalInputTokens: 100 }),
@@ -708,6 +711,7 @@ function dualCardFixture(t: import('node:test').TestContext) {
   };
   const open = () => new TurnCardDelivery(db, service as unknown as UnifiedService, port, {
     async guard() {}, stamp: (_dest, card) => card, wake: destination => wakes.push(destination),
+    readActiveSubagents: () => subagents,
   });
   let delivery = open();
   t.after(() => { delivery.close(); db.close(); });
@@ -728,7 +732,199 @@ function dualCardFixture(t: import('node:test').TestContext) {
     await delivery.sync(key, snapshot, [...(withEvent ? [event] : []), ...extraEvents],
       withEvent ? messages : [], () => true, expiredFrom, opaque ? { opaque, eligible: () => true } : undefined);
   };
-  return { db, port, service, session, sync, restart, turn, message, writes, wakes, key, start };
+  const round = (messages: Message[], turns: Turn[], tools: NonNullable<SessionSnapshot['turnProgress']>['tools'],
+    events: Event[] = [], candidates = messages, recoveryTurns?: Set<string>) =>
+    delivery.sync(key, { session, messages, turns, interactions, turnProgress: { tools, timing: [] } },
+      events, candidates, () => true, undefined, recoveryTurns && { recoveryTurns, eligible: () => true });
+  return { db, port, service, session, sync, round, restart, turn, message, writes, wakes, key, start, subagents, interactions };
+}
+for (const blocker of ['separate turn', 'same turn', 'wakeup', 'live tools', 'newer draft', 'unreachable'] as const) {
+  test(`message-only final reply while waiting for approval: ${blocker}`, async t => {
+    const x = dualCardFixture(t);
+    x.session.status = blocker === 'unreachable' ? 'unreachable' : 'waiting_approval';
+    x.subagents.push({ conversationId: 'stale', agentName: 'worker', status: 'running' });
+    const user: Message = { ...x.message('prompt', 1, true), role: 'user', messageId: 'prompt' };
+    const final = { ...x.message('final reply', 1, true), sequence: 2 };
+    const approvalTurn = { ...x.turn, turnId: blocker === 'same turn' ? user.turnId :
+      blocker === 'wakeup' ? 'wakeup:approval' : 'other-turn' };
+    x.interactions.push({ kind: 'approval', interactionId: 'approval', nativeRequestId: 'approval',
+      turnId: approvalTurn.turnId, sessionId: x.session.sessionId, connectionGeneration: 1, revision: 1,
+      status: 'awaiting_answer', expiresAt: null, toolInputDigest: 'digest', nativeResult: null,
+      tool: 'shell', action: 'run', scope: 'this_request' });
+    const messages = blocker === 'newer draft' ? [user, final, { ...x.message('still writing'), messageId: 'draft', sequence: 3 }] : [user, final];
+    const tools = blocker === 'live tools' ? [{ turnId: user.turnId, callId: 'tool', tool: 'shell',
+      summary: 'running tool', phase: 'running' as const, sequence: 1, connectionGeneration: 1 }] : [];
+    const turns = blocker === 'same turn' ? [] : [approvalTurn];
+    await x.round(messages, turns, tools);
+    if (blocker === 'same turn') x.session.status = 'idle';
+    await x.round(messages, turns, tools);
+    assert.deepEqual(x.writes.filter(w => w.delivery.startsWith('turn-reply:')).map(w => w.card.text),
+      blocker === 'separate turn' || blocker === 'unreachable' ? ['final reply'] : []);
+  });
+}
+test('user anchors group internal turns and wakeups through restart, then send only the last reply', async t => {
+  const x = dualCardFixture(t);
+  const user: Message = { ...x.message('instruction'), messageId: 'u1', role: 'user', final: true };
+  const first = { ...x.message('first progress', 1, true), messageId: 'first', sequence: 2 };
+  const middle = { ...x.message('middle progress', 1, true), messageId: 'middle', sequence: 3, turnId: 'wakeup:one' };
+  const last = { ...x.message('last reply', 1, true), messageId: 'last', sequence: 4, turnId: 'wakeup:two' };
+  const wakeup = { ...x.turn, turnId: middle.turnId };
+  const ending = { ...x.turn, turnId: last.turnId };
+  const done = (turn: Turn): Turn => ({ ...turn, status: 'completed', endedAt: new Date().toISOString() });
+  const tool = (turnId: string, summary: string) => ({ turnId, callId: 'same-call-id', tool: 'shell',
+    summary, phase: 'succeeded' as const, sequence: 1, connectionGeneration: 1 });
+  const tools = [tool(x.turn.turnId, 'first tool'), tool(wakeup.turnId, 'wakeup tool')];
+  await x.round([user, first], [x.turn], tools.slice(0, 1));
+  const process = x.writes[0]!;
+  t.mock.timers.tick(2500);
+  await x.round([user, first, middle], [done(x.turn), wakeup], tools);
+  assert.deepEqual(x.writes.map(w => [w.kind, w.id]), [['send', process.id], ['patch', process.id]]);
+  x.session.status = 'idle';
+  x.subagents.push({ conversationId: 'worker', agentName: 'worker', status: 'running' });
+  await x.round([user, first, middle], [done(x.turn), wakeup], tools);
+  assert.equal(x.writes.filter(w => w.kind === 'send').length, 1, 'an active wakeup keeps the round open');
+  x.restart();
+  t.mock.timers.tick(2500);
+  await x.round([user, first, middle, last], [done(x.turn), done(wakeup), ending], tools);
+  assert.equal(x.writes.filter(w => w.kind === 'send').length, 1);
+  x.session.status = 'idle';
+  await x.round([user, first, middle, last], [done(x.turn), done(wakeup), done(ending)], tools);
+  const [archive, reply] = x.writes.slice(-2);
+  assert.equal(archive?.id, process.id);
+  assert.equal(archive?.card.executionLog?.expanded, false);
+  assert.match(archive?.card.executionLog?.lines.join('\n') ?? '', /first tool[\s\S]*wakeup tool/);
+  assert.match(archive?.card.executionLog?.lines.join('\n') ?? '', /first progress/);
+  assert.equal(reply?.kind, 'send');
+  assert.equal(reply?.card.text, 'last reply');
+  assert.equal(reply?.card.executionLog, undefined);
+  const lateFile: Artifact = { artifactId: 'late', name: 'late.txt', contentVersion: '1', sessionId: user.sessionId,
+    mediaType: 'text/plain', size: 1 };
+  const registeredFiles = x.service.findRegisteredReplyFiles;
+  x.service.findRegisteredReplyFiles = async (...args) => [...await registeredFiles(...args), lateFile];
+  await x.round([user, first, middle, last], [done(x.turn), done(wakeup), done(ending)], [], [{
+    schemaVersion: 1, eventId: 'late-file', sessionId: user.sessionId, objectId: lateFile.artifactId,
+    objectRevision: 1, sequence: 10, type: 'artifact.available', occurredAt: new Date().toISOString(),
+    receivedAt: new Date().toISOString(), operationId: null, cursor: '10',
+    data: { ...lateFile, turnId: last.turnId, messageId: last.messageId },
+  }], []);
+  assert.equal(x.writes.at(-1)?.kind, 'patch');
+  assert.equal(x.writes.at(-1)?.id, reply?.id);
+  assert.equal(x.writes.at(-1)?.card.actions.find(action => action.value.action === 'artifacts')?.label, '📎 发送文件 (5)');
+
+  x.subagents.length = 0;
+  const next = { ...x.turn, turnId: 'next' };
+  const nextUser = { ...user, turnId: next.turnId, messageId: 'u2', sequence: 5 };
+  const before = x.writes.length;
+  const late = { ...middle, messageId: 'late-wakeup', sequence: 6, final: false };
+  await x.round([user, first, last, nextUser, late], [done(x.turn), done(wakeup), done(ending), next],
+    [...tools, tool(next.turnId, 'new tool')]);
+  assert.equal(x.writes.length, before + 1);
+  assert.equal(x.writes.at(-1)?.kind, 'send');
+  assert.deepEqual(x.writes.at(-1)?.card.executionLog?.lines, ['✓ new tool']);
+});
+
+test('user anchors with empty turn IDs keep distinct reply keys', async t => {
+  const x = dualCardFixture(t);
+  x.session.status = 'idle';
+  const messages = ['u1', 'a1', 'u2', 'a2'].map((id, i) => ({ ...x.message(id, 1, true),
+    messageId: id, turnId: '', sequence: i, role: i % 2 ? 'assistant' as const : 'user' as const }));
+  await x.round(messages, [], []);
+  assert.deepEqual(x.db.prepare('SELECT turn_id FROM channel_turn_reply_cards ORDER BY turn_id').all().map(r => r.turn_id), ['u1', 'u2']);
+});
+
+test('quiet recovery reconciles an accepted round process without resending', async t => {
+  const x = dualCardFixture(t);
+  const user = { ...x.message('prompt'), messageId: 'u1', role: 'user' as const };
+  const send = x.port.send;
+  x.port.send = async (...args) => { await send(...args); throw new Error('lost receipt'); };
+  x.port.lookupDelivery = async () => 'sent';
+  x.port.lookupMessageId = async () => x.writes[0]!.id;
+  const tools = [{ turnId: x.turn.turnId, callId: 'one', tool: 'shell',
+    summary: 'work', phase: 'running' as const, sequence: 1, connectionGeneration: 1 }];
+  await assert.rejects(x.round([user], [x.turn], tools), /lost receipt/);
+  x.restart();
+  await x.round([user], [x.turn], tools, [], [], new Set());
+  assert.equal(x.db.prepare('SELECT card_id FROM channel_stream_cards').get()?.card_id, x.writes[0]!.id);
+  assert.equal(x.writes.length, 1);
+});
+
+for (const exhausted of [false, true]) {
+  test(`round archive preserves progress and waits for confirmation (exhausted=${exhausted})`, async t => {
+    const x = dualCardFixture(t);
+    const user = { ...x.message('prompt'), messageId: 'u1', role: 'user' as const };
+    const tools = Array.from({ length: 29 }, (_, i) => ({ turnId: x.turn.turnId, callId: String(i), tool: 'shell',
+      summary: `work ${i}`, phase: 'succeeded' as const, sequence: i + 1, connectionGeneration: 1 }));
+    await x.round([user], [x.turn], tools.slice(0, 1));
+    const update = x.port.update;
+    let attempts = 0;
+    x.port.update = async (...args) => {
+      if (args[3].startsWith('turn-process-final:') && (++attempts === 1 || exhausted)) throw new FeishuApiRejected(230429);
+      await update(...args);
+    };
+    await x.round([user], [x.turn], tools);
+    await x.round([user], [x.turn], tools);
+    assert.equal(attempts, 1);
+    assert.equal(x.writes.length, 1);
+    if (exhausted) {
+      for (let i = 0; i < 7; i++) { t.mock.timers.tick(30_000); await x.round([user], [x.turn], tools); }
+      assert.equal(attempts, 7);
+      x.session.status = 'unreachable';
+      const final = { ...x.message('done', 1, true), sequence: 2 };
+      const done = [{ ...x.turn, status: 'completed' as const }];
+      for (let i = 0; i < 2; i++) await x.round([user, final], done, []);
+      assert.deepEqual(x.writes.slice(1).map(w => [w.kind, w.card.text]), [['send', 'done']]);
+      assert.equal(attempts, 7);
+      return;
+    }
+    x.session.status = 'idle';
+    const final = { ...x.message('done', 1, true), sequence: 2 };
+    const done = { ...x.turn, status: 'completed' as const };
+    for (let i = 0; i < 5; i++) {
+      const before = x.writes.length;
+      t.mock.timers.tick(30_000);
+      await x.round([user, final], [done], []);
+      assert.ok(x.writes.slice(before).filter(w => w.delivery.startsWith('stream:')).length <= 1);
+    }
+    const progress = x.writes.filter(w => w.delivery.startsWith('turn-process-final:')).flatMap(w => w.card.executionLog?.lines ?? []);
+    assert.deepEqual(progress, tools.map(tool => `✓ ${tool.summary}`));
+    assert.equal(x.writes.at(-1)?.card.text, 'done');
+  });
+}
+
+for (const threshold of ['size', 'age'] as const) {
+  test(`round process cards roll over on ${threshold} and archive via PATCH`, async t => {
+    const x = dualCardFixture(t);
+    if (threshold === 'age') {
+      const prior = process.env.FEISHU_PROCESS_CARD_MAX_AGE_MS;
+      process.env.FEISHU_PROCESS_CARD_MAX_AGE_MS = '4000';
+      t.after(() => {
+        if (prior === undefined) delete process.env.FEISHU_PROCESS_CARD_MAX_AGE_MS;
+        else process.env.FEISHU_PROCESS_CARD_MAX_AGE_MS = prior;
+      });
+    }
+    const user: Message = { ...x.message('instruction'), messageId: 'u1', role: 'user', final: true };
+    const tools = [{ turnId: x.turn.turnId, callId: 'read', tool: 'read', summary: 'first tool', phase: 'succeeded' as const,
+      sequence: 1, connectionGeneration: 1 }];
+    await x.round([user], [x.turn], tools);
+    if (threshold === 'age') {
+      t.mock.timers.tick(2500);
+      await x.round([user], [x.turn], [{ ...tools[0]!, summary: 'tool updated' }]);
+      assert.equal(x.writes[1]?.kind, 'patch');
+    }
+    const writesBefore = x.writes.length;
+    x.restart();
+    t.mock.timers.tick(threshold === 'age' ? 1500 : 2500);
+    const progress = { ...x.message('进'.repeat(threshold === 'size' ? 6000 : 20)), sequence: 2 };
+    await x.round([user, progress], [x.turn], tools);
+    const [archive, continuation] = x.writes.slice(writesBefore);
+    assert.equal(archive?.kind, 'patch');
+    assert.equal(archive?.id, x.writes[0]?.id);
+    assert.equal(archive?.card.executionLog?.expanded, false);
+    assert.equal(continuation?.kind, 'send');
+    assert.match(continuation?.card.title ?? '', /续/);
+    for (const { card } of x.writes) assert.ok(Buffer.byteLength(JSON.stringify(encodeCard(card))) <= 20_000);
+    assert.ok(x.writes.every(w => !w.delivery.startsWith('turn-reply:')));
+  });
 }
 
 test('tool turn archives process before delivering the standalone reply and metadata', async t => {

@@ -57,17 +57,17 @@ async function toolProgress(ctx) {
       await ctx.start(topic, '运行核心测试，结束后给我简短总结');
       tool('pytest', 'running', 'pytest tests/');
       await ctx.tick();
-      const message = ctx.cards(topic).findLast(item => item.card.collapsiblePanels[0]?.bodyText.includes('Bash · pytest tests/'));
+      const message = ctx.cards(topic).findLast(item => item.card.bodyText.includes('⏳ 正在执行：Bash · pytest tests/'));
       trace.check('正文前已发出蓝色 Schema 2.0 进度卡', () => {
         assert.ok(message, '缺少工具先于正文时的进度卡');
         assert.equal(message.card.schema, '2.0');
         assert.equal(message.card.template, 'blue');
-        assert.match(message.card.collapsiblePanels[0].bodyText, /⏳ 正在执行：Bash · pytest tests\//);
+        assert.match(message.card.collapsiblePanels[0].bodyText, /Bash\*\* · pytest tests\//);
         assert.match(message.card.bodyText, /正在处理…/);
         const stop = message.card.buttons.find(button => button.label === '⏹ 中断当前回复');
         assert.equal(stop?.value.action, 'stop');
         assert.equal(stop.value.turnId, ctx.turn(topic).turnId);;
-        assert.equal(message.card.collapsiblePanels[0]?.expanded, true);
+        assert.equal(message.card.collapsiblePanels[0]?.expanded, false);
       });
       cardId = message.id;
     });
@@ -93,11 +93,11 @@ async function toolProgress(ctx) {
         assert.equal(current.patchCount - prior.patchCount, 1);
         assert.ok(patchDelayMs >= patchIntervalMs, `卡片更新间隔为 ${patchDelayMs}ms`);
       });
-      trace.check('并行状态及成功失败步骤均在顶部展开的执行记录内', () => {
+      trace.check('并行状态显示在顶部，成功失败步骤保留在折叠执行记录内', () => {
         assert.doesNotMatch(card.bodyText, /✗|✓/);
         const [panel] = card.collapsiblePanels;
-        assert.equal(panel?.expanded, true);
-        assert.match(panel.bodyText, /⏳ 正在执行：Bash · git diff（另有 1 项并行）/);
+        assert.equal(panel?.expanded, false);
+        assert.match(card.bodyText, /⏳ 正在执行：Bash · git diff（另有 1 项并行）/);
         assert.equal(panel.title, '**执行步骤（5 项，失败 1 项）**');
         assert.match(panel.bodyText, /✅ \*\*Bash\*\* · pytest tests\//);
         assert.match(panel.bodyText, /✅ \*\*Bash\*\* · git status/);

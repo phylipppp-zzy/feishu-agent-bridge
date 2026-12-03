@@ -37,10 +37,11 @@ export function messageEventSequences(events: readonly Event[], snapshot: Sessio
 }
 import type { FeishuPort } from './feishu-channel.js';
 import type { ChannelCard } from './feishu-cards.js';
+import { encodeCard } from './feishu-card-wire.js';
 import { isTerminalTurn, readToolProgress, type ToolProgress } from './tool-progress.js';
-import { aggregateTurnAssistantMessage } from './turn-reply.js';
+import { aggregateTurnAssistantMessage, formatCardReplyBody } from './turn-reply.js';
 import type { CompactTurnInfo, ContextUsageInfo } from './context-usage.js';
-import { formatCompactModelBadge, replyText, turnFinalReplyCard, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
+import { archiveProcessPage, formatCompactModelBadge, isSubagentActiveStatus, replyText, turnFinalReplyCard, turnProcessCard, type SessionSubagentActivity } from './turn-progress-card.js';
 import { timestampMs, type TurnTiming, type TurnToolCounts } from './turn-progress-store.js';
 
 function positiveEnvMs(name: string, fallback: number): number {
@@ -55,6 +56,10 @@ export const PROCESS_CARD_TEXT_DELAY_MS = positiveEnvMs('FEISHU_PROCESS_CARD_DEL
 const PATCH_INTERVAL_MS = positiveEnvMs('FEISHU_PATCH_INTERVAL_MS', 2_500);
 const HEARTBEAT_MS = 60_000;
 const REJECTION_RETRY_MS = positiveEnvMs('FEISHU_REJECTION_RETRY_MS', 3_000);
+const ROUND_SLOT_PREFIX = 'round-process:';
+const PROCESS_MAX_ENTRIES = 12;
+const PROCESS_MAX_TEXT = 5500;
+const PROCESS_MAX_WIRE_BYTES = 20_000;
 
 type BindingKey = [destination: string, sessionId: string, scope: string];
 type SlotKey = [...BindingKey, turnId: string];
@@ -66,6 +71,7 @@ type SlotMessage = Pick<Message, 'messageId' | 'sequence' | 'revision' | 'final'
 type ReplySignature = {
   digest: string;
   message?: SlotMessage | undefined;
+  exactReply?: boolean | undefined;
   files?: string[];
   startedAtMs: number | null;
   endedAtMs: number | null;
@@ -79,7 +85,12 @@ type ReplySignature = {
 type CardAttempt = {
   view: View; message?: SlotMessage | undefined; plain: boolean; retryAfter: number;
   attempts?: number; unknownPatchAttempts?: number; replaced?: boolean; supersededDeliveries?: string[];
+  page?: ProcessPage;
 };
+type ProcessEntry = { id: string; text: string; messageId?: string } | { id: string; tool: ToolProgress };
+type ProcessPage = { anchor: string; index: number; createdAt: number; entries: ProcessEntry[];
+  turnIds?: string[]; pending?: ProcessEntry[]; archiving?: ProcessEntry[]; archiveAbandoned?: boolean;
+  archived: Record<string, string>; confirmed?: boolean; closed?: boolean };
 type View = { schema: '1.0' | '2.0'; status: Turn['status'] | null; title: string; signature: string; content_signature?: string; delivery: string; dirty: number };
 type PendingFinalization = Partial<Omit<TurnView, 'key' | 'provider' | 'sessionConnected' | 'interrupt' | 'guard' | 'requireMessageEvidence'>> & {
   turn: Turn;
@@ -112,6 +123,10 @@ interface TurnView {
   processCardId?: string;
   contextUsage?: ContextUsageInfo | null;
   activeSubagents?: readonly SessionSubagentActivity[] | undefined;
+  processCard?: ChannelCard;
+  page?: ProcessPage;
+  exactReply?: boolean;
+  roundTurnIds?: string[];
 }
 
 export function eventSequence(sessionId: string, cursor: string | undefined): number {
@@ -183,6 +198,9 @@ export class TurnCardDelivery {
       CREATE TABLE IF NOT EXISTS channel_turn_reply_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL,
         binding_scope TEXT NOT NULL, turn_id TEXT NOT NULL, card_id TEXT, delivery_id TEXT NOT NULL,
         signature TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(destination,session_id,binding_scope,turn_id));
+      CREATE TABLE IF NOT EXISTS channel_round_process (destination TEXT NOT NULL, session_id TEXT NOT NULL,
+        binding_scope TEXT NOT NULL, anchor_id TEXT NOT NULL, page TEXT NOT NULL,
+        PRIMARY KEY(destination,session_id,binding_scope,anchor_id));
     `);
   }
   /** Record that the user triggered /compact so its turn card renders before/after context without hijacking other turns. */
@@ -272,7 +290,9 @@ export class TurnCardDelivery {
     if (active) return true;
     const pending = this.db.prepare(`SELECT 1 FROM channel_turn_pending_finalization
       WHERE destination=? AND session_id=? AND binding_scope=? LIMIT 1`).get(...key);
-    return Boolean(pending);
+    return Boolean(pending || this.db.prepare(`SELECT 1 FROM channel_round_process WHERE destination=? AND session_id=? AND binding_scope=?
+      AND json_extract(page,'$.closed') IS NULL AND (json_extract(page,'$.index')>0 AND json_extract(page,'$.confirmed')=0
+        OR json_extract(page,'$.archiving') IS NOT NULL AND json_extract(page,'$.archiveAbandoned') IS NULL) LIMIT 1`).get(...key));
   }
 
   isBaselinedMessage(key: BindingKey, messageId: string, revision: number): boolean {
@@ -294,6 +314,7 @@ export class TurnCardDelivery {
     this.db.prepare('DELETE FROM channel_turn_pending_finalization WHERE destination=? AND binding_scope<>?').run(destination, scope);
     this.db.prepare('DELETE FROM channel_turn_card_attempts WHERE destination=? AND binding_scope<>?').run(destination, scope);
     this.db.prepare('DELETE FROM channel_turn_baseline_messages WHERE destination=? AND binding_scope<>?').run(destination, scope);
+    this.db.prepare('DELETE FROM channel_round_process WHERE destination=? AND binding_scope<>?').run(destination, scope);
   }
   private cancel(key: SlotKey): void {
     const id = streamId(key);
@@ -355,6 +376,12 @@ export class TurnCardDelivery {
   hasSentReply(key: SlotKey): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM channel_turn_reply_cards r JOIN channel_deliveries d USING(delivery_id)
       WHERE r.destination=? AND r.session_id=? AND r.binding_scope=? AND r.turn_id=? AND d.state='sent'`).get(...key));
+  }
+  isExactReplyMessage(key: BindingKey, messageId: string, sentOnly = false): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM channel_turn_reply_cards r JOIN channel_deliveries d USING(delivery_id)
+      WHERE destination=? AND session_id=? AND binding_scope=? AND (?=0 OR d.state='sent') AND CASE WHEN json_valid(signature) THEN
+        json_extract(signature,'$.exactReply')=1 AND json_extract(signature,'$.message.messageId')=? END LIMIT 1`)
+      .get(...key, Number(sentOnly), messageId));
   }
   private pendingFinalization(key: SlotKey): PendingFinalization | undefined {
     const row = this.db.prepare(`SELECT terminal_input FROM channel_turn_pending_finalization
@@ -436,6 +463,7 @@ export class TurnCardDelivery {
       }
       this.saveView(key, { ...attempt.view, dirty: 0 });
       this.recordSlot(key, cardId, attempt.message);
+      if (attempt.page) this.saveProcessPage(key, attempt.page);
       this.db.prepare(`DELETE FROM channel_turn_card_attempts
         WHERE destination=? AND session_id=? AND binding_scope=? AND turn_id=?`).run(...key);
     });
@@ -538,7 +566,7 @@ export class TurnCardDelivery {
     const isCliReadonly = input.isCliReadonly ?? scope.includes('"access_mode":"read_only"');
     return {
       provider, status, schema, message, tools, toolCounts: toolCounts ?? (tools.length === 0 ? prior?.toolCounts : undefined),
-      duration, files, turnId: key[3], sessionId,
+      duration, files, turnId: input.turn?.turnId ?? key[3], sessionId,
       sessionConnected: Boolean(sessionConnected), isCliReadonly,
       startedAtMs: start, endedAtMs: end, completedAtMs: end ?? prior?.completedAtMs ?? Date.now(),
       ...(input.activeSubagents?.length ? { activeSubagents: input.activeSubagents } : {}),
@@ -547,7 +575,7 @@ export class TurnCardDelivery {
       ...(compactInfo ? { compactInfo } : {}),
       ...(status === 'running' && !isCliReadonly && sessionConnected && interrupt ? {
         stopAction: { label: '⏹ 中断当前回复',
-          value: { action: 'stop', turnId: key[3], ...interrupt, lockTurn: true } },
+          value: { action: 'stop', turnId: input.turn?.turnId ?? key[3], ...interrupt, lockTurn: true } },
       } : {}),
     };
   }
@@ -696,7 +724,7 @@ export class TurnCardDelivery {
     if (!terminal && !cardId && !pending && !old?.delivery) {
       const immediate = tools.some(tool => tool.tool !== 'thinking' || tool.phase === 'running') ||
         (input.toolCounts?.totalTools ?? 0) > tools.filter(tool => tool.tool === 'thinking').length ||
-        Boolean(input.activeSubagents?.length || state.compactInfo?.isCompact || key[3].startsWith('wakeup:'));
+        Boolean(input.activeSubagents?.length || state.compactInfo?.isCompact || state.turnId.startsWith('wakeup:') || input.page?.index);
       if (!immediate) {
         if (!message?.blocks.some(block => block.type === 'text' && block.text.trim())) return 'abandoned';
         const started = current?.updated_at || now;
@@ -715,10 +743,11 @@ export class TurnCardDelivery {
     if (terminal && !cardId) return 'abandoned';
     if (terminal && !pending && old?.delivery.startsWith(finalId) &&
       await this.deliveryState(old.delivery) === 'sent') return 'ready';
-    const card = turnProcessCard(state);
+    const card = input.processCard ?? turnProcessCard(state);
     const signature = payloadDigest(card);
     // A duration-only change must never turn a heartbeat into a Feishu PATCH.
-    const contentSignature = payloadDigest([status, terminal ? card : { ...card, footer: state.startedAtMs }]);
+    const contentSignature = payloadDigest([status, terminal ? card : input.page
+      ? { ...card, subtitle: state.startedAtMs } : { ...card, footer: state.startedAtMs }]);
     const heartbeat = () => {
       const start = state.startedAtMs;
       if (!terminal && sessionConnected && start !== null) {
@@ -751,6 +780,7 @@ export class TurnCardDelivery {
         delivery: pending?.view.delivery ?? id, dirty: 1 },
       message: slotMessage(message),
       plain: pending?.plain ?? false, retryAfter: pending?.retryAfter ?? 0,
+      ...(input.page ? { page: input.page } : {}),
     };
     const ready = await this.writeCard(key, card, attempt.replaced ? null : cardId, attempt, guard, () => {
       if (!current) this.db.prepare("INSERT INTO channel_stream_cards VALUES (?,?,?,?,NULL,0,0,0,'',0)").run(...key);
@@ -791,6 +821,135 @@ export class TurnCardDelivery {
     }
   }
 
+  private processPage(key: BindingKey, anchor: string): ProcessPage | undefined {
+    const row = this.db.prepare(`SELECT page FROM channel_round_process
+      WHERE destination=? AND session_id=? AND binding_scope=? AND anchor_id=?`).get(...key, anchor);
+    return row && JSON.parse(String(row.page)) as ProcessPage;
+  }
+  private saveProcessPage(key: BindingKey | SlotKey, page: ProcessPage): void {
+    this.db.prepare('INSERT OR REPLACE INTO channel_round_process VALUES (?,?,?,?,?)')
+      .run(key[0], key[1], key[2], page.anchor, JSON.stringify(page));
+  }
+  async syncRoundProcess(input: TurnView, anchor: string, messages: readonly Message[], closing = false): Promise<boolean> {
+    if (this.closed) return false;
+    const binding: BindingKey = [input.key[0], input.key[1], input.key[2]];
+    const now = Date.now();
+    const maxAgeMs = positiveEnvMs('FEISHU_PROCESS_CARD_MAX_AGE_MS', 20 * 60_000);
+    const pageKey = (index: number): SlotKey => [...binding, `${ROUND_SLOT_PREFIX}${payloadDigest([anchor, index])}`];
+    const guard = input.guard ?? (() => this.deps.guard(binding));
+    await guard();
+    const saved = this.processPage(binding, anchor);
+    if (input.processCardId && !saved) {
+      this.db.prepare("INSERT OR IGNORE INTO channel_stream_cards VALUES (?,?,?,?,?,0,?,0,'',0)")
+        .run(...pageKey(0), input.processCardId, now - PATCH_INTERVAL_MS);
+    }
+    if (closing && !saved && !this.slot(pageKey(0))) return true;
+    let page = saved ?? { anchor, index: 0, createdAt: now, entries: [], archived: {} };
+    if (page.closed || page.archiveAbandoned) return Boolean(page.closed || closing);
+    if (input.roundTurnIds) page = { ...page, turnIds: [...new Set([...page.turnIds ?? [], ...input.roundTurnIds])] };
+    const status = closing ? (isTerminalTurn(input.turn?.status) ? input.turn!.status : 'completed') : 'running';
+    const turn = { ...input.turn, turnId: input.turn?.turnId ?? anchor, sessionId: binding[1], status,
+      startedAt: input.turn?.startedAt ?? null, endedAt: input.turn?.endedAt ?? null,
+      inputId: input.turn?.inputId ?? null, model: input.turn?.model ?? null, outputIds: [] } satisfies Turn;
+    const state = await this.cardState({ ...input, turn, message: undefined }, status, '2.0');
+    await guard();
+    const latest = new Map<string, ProcessEntry>();
+    const subagents = input.activeSubagents?.map(s => ({ ...s, agentName: s.agentName.slice(0, 100),
+      ...(s.activity ? { activity: s.activity.slice(0, 200) } : {}) }));
+    for (const tool of input.tools) {
+      const generation = 'connectionGeneration' in tool ? tool.connectionGeneration ?? null : null;
+      const id = payloadDigest([tool.turnId, generation, tool.callId]);
+      latest.set(id, { id, tool: { turnId: tool.turnId, callId: id, phase: tool.phase, tool: tool.tool, summary: tool.summary.slice(0, 800) } });
+    }
+    for (const subagent of subagents ?? []) {
+      const id = payloadDigest(['subagent', subagent.conversationId]);
+      latest.set(id, { id, text: `子代理 ${subagent.agentName} · ${subagent.activity || subagent.status}` });
+    }
+    for (const message of messages) {
+      const parts = formatCardReplyBody(replyText(message), false).text.split(/\n{2,}/)
+        .flatMap(paragraph => paragraph.match(/[\s\S]{1,1000}/gu) ?? []);
+      parts.forEach((part, index) => {
+        const id = payloadDigest(['message', message.messageId, index]);
+        if (part.trim()) latest.set(id, { id, text: part, messageId: message.messageId });
+      });
+    }
+    const previews = [...latest.values()].filter(entry => 'text' in entry && entry.messageId);
+    const render = (entries: readonly ProcessEntry[], archived = false): ChannelCard => {
+      const visible = new Set(entries.map(entry => entry.id));
+      const preview = archived ? undefined : previews.findLast(entry => visible.has(entry.id));
+      const top = preview && 'text' in preview ? preview.text : undefined;
+      const texts = entries.flatMap(entry => entry.id !== preview?.id && 'text' in entry ? [entry.text] : []);
+      const tools = entries.flatMap(entry => 'tool' in entry ? [entry.tool] : []);
+      return turnProcessCard({ ...state, status: archived ? (closing ? status : 'completed') : 'running',
+        tools, toolCounts: undefined, activeSubagents: subagents, continuation: page.index > 0,
+        processHistory: texts, message: top ? { messageId: anchor, sessionId: binding[1], turnId: turn.turnId,
+          role: 'assistant', blocks: [{ type: 'text', text: top }], sequence: 0, revision: 0, final: false, source: 'bridge' } : undefined });
+    };
+    const fits = (card: ChannelCard) => card.text.length + (card.executionLog?.lines.join('\n').length ?? 0) <= PROCESS_MAX_TEXT &&
+      Buffer.byteLength(JSON.stringify(encodeCard(this.deps.stamp(binding[0], card)))) <= PROCESS_MAX_WIRE_BYTES;
+    const fit = (items: ProcessEntry[], archived = false) => {
+      items = items.slice(0, PROCESS_MAX_ENTRIES);
+      let card = render(items, archived);
+      while (items.length > 1 && (!fits(card) || !archived && !fits(render(items, true)))) {
+        items = items.slice(0, -1);
+        card = render(items, archived);
+      }
+      return { items, card };
+    };
+    const archive = async (card: ChannelCard) => {
+      const key = pageKey(page.index);
+      this.cancel(key);
+      return await this.putCard({ ...input, key, turn: { ...turn, status: closing ? status : 'completed' },
+        message: undefined, processCard: card });
+    };
+    const entries = new Map([...page.entries, ...page.pending ?? []].filter(entry => !('text' in entry) ||
+      !closing || !input.message || entry.messageId !== input.message.messageId).map(entry => [entry.id, entry]));
+    for (const [id, entry] of latest) if (page.archived[id] !== payloadDigest(entry)) entries.set(id, entry);
+    let all = [...entries.values()];
+    if (!all.length && !saved && !this.slot(pageKey(page.index))) return true;
+    let { items: shown, card } = fit(all);
+    const current = pageKey(page.index);
+    if (closing && page.index === 0 && shown.length === all.length && !this.slot(current)?.card_id && !this.attempt(current) && !this.view(current)?.delivery) {
+      this.cancel(current);
+      this.db.prepare('DELETE FROM channel_stream_cards WHERE destination=? AND session_id=? AND binding_scope=? AND message_id=?').run(...current);
+      this.saveProcessPage(binding, { ...page, pending: [], closed: true });
+      return true;
+    }
+    if (page.archiving || closing && this.slot(pageKey(page.index))?.card_id ||
+        page.confirmed && (now >= page.createdAt + maxAgeMs || shown.length < all.length)) {
+      const batch = page.archiving ?? fit(closing ? all : page.entries, true).items;
+      const archived = { ...page.archived, ...Object.fromEntries(batch.map(entry => [entry.id, payloadDigest(entry)])) };
+      const remaining = all.filter(entry => archived[entry.id] !== payloadDigest(entry));
+      this.saveProcessPage(binding, { ...page, pending: all, archiving: batch });
+      const archiveCard = render(batch, true);
+      const receipt = await archive(!closing || remaining.length ? archiveProcessPage(archiveCard) : archiveCard);
+      if (receipt === 'abandoned') {
+        this.saveProcessPage(binding, { ...page, pending: all, archiving: batch, archiveAbandoned: true });
+        return closing;
+      }
+      if (receipt !== 'ready') return false;
+      const closed = closing && !remaining.length;
+      const { archiving: _, archiveAbandoned: _abandoned, ...previous } = page;
+      page = { ...previous, index: page.index + Number(!closed), createdAt: now,
+        entries: [], pending: remaining, archived, confirmed: false, ...(closed ? { closed } : {}) };
+      this.saveProcessPage(binding, page);
+      if (closed) return true;
+      all = remaining;
+      ({ items: shown, card } = fit(all));
+    }
+    const next = { ...page, entries: shown, pending: all.slice(shown.length), confirmed: true };
+    const key = pageKey(page.index);
+    this.saveProcessPage(binding, { ...page, pending: all });
+    if (!await this.renderStreamMessage({ ...input, key, turn: { ...turn, status: 'running' }, processCard: card, page: next })) return false;
+    this.saveProcessPage(binding, next);
+    if (closing || shown.length < all.length) this.schedule(key, now + PATCH_INTERVAL_MS);
+    else {
+      const timer = this.timers.get(streamId(key));
+      const expires = next.createdAt + maxAgeMs;
+      if (expires > now && (!timer || expires < timer.at)) this.schedule(key, expires);
+    }
+    return !closing;
+  }
   async needsFinalization(input: TurnView, messages: readonly Message[], events: readonly Event[],
     expiredFrom: number | undefined, unseenMessage: boolean, opaque?: boolean): Promise<boolean> {
     const { key, message, turn, timing } = input;
@@ -885,6 +1044,7 @@ export class TurnCardDelivery {
         ...(input.isCliReadonly !== undefined ? { isCliReadonly: input.isCliReadonly } : {}),
         ...(input.contextUsage !== undefined ? { contextUsage: input.contextUsage } : {}),
         ...(input.activeSubagents?.length ? { activeSubagents: input.activeSubagents } : {}),
+        ...(input.exactReply ? { exactReply: true } : {}),
       };
       this.journal(() => {
         this.saveFinalization(key, saved);
@@ -956,7 +1116,7 @@ export class TurnCardDelivery {
     const signature = JSON.stringify({
       digest, message, files: state.files.map(replyFileVersion).sort(), startedAtMs: state.startedAtMs, endedAtMs: state.endedAtMs,
       completedAtMs: state.completedAtMs, status: state.status, compactInfo: state.compactInfo,
-      contextUsage: state.contextUsage, modelBadge: state.modelBadge, toolCounts,
+      contextUsage: state.contextUsage, modelBadge: state.modelBadge, toolCounts, exactReply: input.exactReply,
     } satisfies ReplySignature);
     await guard();
     const matches = (current: ReplySlot | undefined) => current?.delivery_id === previous?.delivery_id &&
@@ -1059,7 +1219,7 @@ export class TurnCardDelivery {
 
   async sync(key: BindingKey, snapshot: SessionSnapshot, events: readonly Event[],
     messages: readonly Message[], _allowed: () => boolean, expiredFrom?: number,
-    options?: { isCliReadonly?: boolean; skipTurnIds?: ReadonlySet<string>;
+    options?: { isCliReadonly?: boolean; skipTurnIds?: ReadonlySet<string>; replayIds?: ReadonlySet<string>;
       eligible: (message: Message) => boolean; startEventSeq?: number | undefined; opaque?: boolean;
       recoveryTurns?: ReadonlySet<string> | undefined; guard?: () => Promise<void> }): Promise<Set<string>> {
     const handled = new Set<string>();
@@ -1104,7 +1264,8 @@ export class TurnCardDelivery {
         const update = readToolProgress(event.data);
         const cut = parseCursorSeqStrict(event.cursor, sessionId, event.sequence);
         if (update && (options?.opaque || cut.ok && cut.seq === event.sequence && cut.seq > start)) liveTools.add(update.turnId);
-      } else if (event.type === 'artifact.available' && data?.turnId && this.replySlot([...key, data.turnId])) {
+      } else if (event.type === 'artifact.available' && data?.turnId && (this.replySlot([...key, data.turnId]) ||
+        data.messageId && this.isExactReplyMessage(key, data.messageId, true))) {
         ids.add(data.turnId);
       }
     }
@@ -1122,7 +1283,10 @@ export class TurnCardDelivery {
           SELECT 1 FROM channel_deliveries d JOIN channel_delivery_diagnostics x USING(delivery_id)
           WHERE d.delivery_id=v.delivery AND d.state='unknown' AND x.kind='api_rejected' AND x.platform_code<>0
         ))`).all(destination, sessionId, scope) as { turn_id: string }[];
-    for (const { turn_id } of active) ids.add(turn_id);
+    for (const { turn_id } of active) {
+      if (!turn_id.startsWith(ROUND_SLOT_PREFIX)) ids.add(turn_id);
+      else if (options?.recoveryTurns) await this.reconcileQuietTurn([...key, turn_id], options.guard ?? (() => this.deps.guard(key)));
+    }
     const pending = this.db.prepare(`SELECT turn_id,terminal_input FROM channel_turn_pending_finalization
       WHERE destination=? AND session_id=? AND binding_scope=?`).all(...key) as { turn_id: string; terminal_input: string }[];
     const savedFinalizations = new Map<string, PendingFinalization>();
@@ -1157,7 +1321,7 @@ export class TurnCardDelivery {
         if (options?.recoveryTurns) continue;
         const sent = sentReplies.get(id) ?? this.hasSentReply([...key, id]);
         sentReplies.set(id, sent);
-        if (!sent) continue;
+        if (!sent && !this.isExactReplyMessage(key, message.messageId, true)) continue;
       }
       const items = replies.get(id) ?? [];
       items.push(message);
@@ -1172,11 +1336,117 @@ export class TurnCardDelivery {
       : typeof serviceGetSubagents === 'function'
       ? () => serviceGetSubagents.call(this.service, sessionId)
       : undefined;
-    if (subagentReader && (session.status === 'running' || [...ids].some(id => !isTerminalTurn(turns.get(id)?.status)))) {
+    const pages = new Map(this.db.prepare(`SELECT page FROM channel_round_process WHERE destination=? AND session_id=?
+      AND binding_scope=?`).all(...key).map(row => {
+      const page = JSON.parse(String(row.page)) as ProcessPage;
+      return [page.anchor, page] as const;
+    }));
+    if (subagentReader && (ids.size || [...pages.values()].some(page => !page.closed))) {
       try { activeSubagents = await subagentReader(); } catch { /* Optional subagent snapshot */ }
     }
     if (activeSubagents?.length) {
       for (const turn of turns.values()) if (turn.status === 'running' && !options?.skipTurnIds?.has(turn.turnId)) ids.add(turn.turnId);
+    }
+    const ordered = snapshot.messages.filter(m => m.sessionId === sessionId)
+      .sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
+    const replayingHistory = (message: Message) => options?.replayIds?.has(message.messageId) &&
+      snapshot.messageDeliveryMeta?.[message.messageId]?.deliveryEligible === false;
+    const replayTurns = new Set(ordered.filter(m => m.role === 'assistant' && replayingHistory(m)).map(m => m.turnId || m.messageId));
+    const anchors: Message[] = [];
+    const owners = new Map<string, Message>();
+    const anchorById = new Map<string, Message>();
+    const firstUserByTurn = new Map<string, Message>();
+    const lastUserByTurn = new Map<string, Message>();
+    for (const message of ordered) {
+      const id = message.turnId || message.messageId;
+      if (message.role === 'user') {
+        anchors.push(message);
+        anchorById.set(message.messageId, message);
+        if (!firstUserByTurn.has(id)) firstUserByTurn.set(id, message);
+        lastUserByTurn.set(id, message);
+      }
+      const anchor = anchors.at(-1);
+      if (anchor && !owners.has(id)) owners.set(id, anchor);
+    }
+    const messageTurns = new Map(ordered.map(m => [m.messageId, m.turnId || m.messageId]));
+    const savedOwners = new Map([...pages.values()].flatMap(page => (page.turnIds ?? page.entries.flatMap(entry =>
+      'tool' in entry ? [entry.tool.turnId] : entry.messageId ? [messageTurns.get(entry.messageId)] : []))
+      .map(id => [id, anchorById.get(page.anchor)] as const)));
+    const latestAnchor = anchors.at(-1);
+    const pendingInteractionTurns = new Set(snapshot.interactions.filter(interaction =>
+      (interaction.sessionId === sessionId || options?.opaque && interaction.sessionId === undefined) &&
+      (interaction.status === 'awaiting_answer' || interaction.status === 'answer_pending_delivery')).map(interaction => interaction.turnId));
+    const rounds = new Map<Message, string[]>();
+    if (latestAnchor) for (const id of new Set([...ids, ...turns.keys(), ...pendingInteractionTurns])) {
+      if (replayTurns.has(id) || options?.skipTurnIds?.has(id) || options?.recoveryTurns && !options.recoveryTurns.has(id)) continue;
+      const turn = turns.get(id);
+      if (turn?.status === 'queued' || turn?.inputId && this.compactBaselines.has(turn.inputId)) continue;
+      const seq = timing.get(id)?.liveStartSequence;
+      const started = timing.get(id)?.startedMs ?? timestampMs(turn?.startedAt);
+      const anchor = (turn?.inputId ? anchorById.get(turn.inputId) : undefined) ?? lastUserByTurn.get(id) ??
+        savedOwners.get(id) ??
+        (seq != null ? anchors.findLast(a => (snapshot.messageDeliveryMeta?.[a.messageId]?.eligibleEventSeq ?? Infinity) <= seq) : undefined) ??
+        (started !== null ? anchors.findLast(a =>
+          (timestampMs(turns.get(a.turnId)?.startedAt) ?? Infinity) <= started) : undefined) ??
+        owners.get(id) ?? (anchors.length === 1 && id.startsWith('wakeup:') ? latestAnchor : undefined);
+      if (!anchor) continue;
+      const group = rounds.get(anchor) ?? [];
+      group.push(id);
+      rounds.set(anchor, group);
+    }
+    for (const anchor of anchors) {
+      if (replayingHistory(anchor)) continue;
+      const group = rounds.get(anchor) ?? [];
+      const page = pages.get(anchor.messageId);
+      const anchorTurnId = anchor.turnId || anchor.messageId;
+      const openRound = !options?.recoveryTurns && page && !page.closed;
+      const superseded = openRound && anchor !== latestAnchor;
+      if (!openRound && !group.some(id => ids.has(id))) continue;
+      const roundKey: SlotKey = [...key, firstUserByTurn.get(anchorTurnId) === anchor ? anchorTurnId :
+        `round-reply:${payloadDigest(anchor.messageId)}`];
+      if (!page && options && !options.eligible(anchor) && !this.hasPendingFinalization(roundKey)) continue;
+      if (group.some(id => this.slot([...key, id]) || this.replySlot([...key, id]) &&
+        !readReplySignature(this.replySlot([...key, id]))?.exactReply)) continue;
+      const evidence = group.filter(id => replies.has(id) || (openRound || ids.has(id)) && (liveTurns.has(id) || liveTools.has(id) ||
+        (timing.get(id)?.liveStartSequence ?? -1) > start || (timing.get(id)?.liveEndSequence ?? -1) > start || !options || options.opaque));
+      if (!evidence.length && !page && !this.replySlot(roundKey) && !this.hasPendingFinalization(roundKey)) continue;
+      const roundMessages = evidence.flatMap(id => replies.get(id) ?? [])
+        .sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
+      const message = roundMessages.findLast(m => m.final);
+      const running = group.map(id => turns.get(id)).findLast(turn => turn?.status === 'running');
+      const terminal = [turns.get(message?.turnId ?? ''), ...evidence.map(id => turns.get(id)).reverse()]
+        .find(turn => isTerminalTurn(turn?.status));
+      const interrupted = terminal?.status === 'failed' || terminal?.status === 'interrupted';
+      const roundWaiting = group.some(id => pendingInteractionTurns.has(id));
+      const subagents = anchor === latestAnchor ? activeSubagents : undefined;
+      const finalWithoutTurn = message && message === roundMessages.at(-1) && !turns.has(message.turnId || message.messageId) &&
+        !group.some(id => tools.get(id)?.some(tool => tool.phase === 'running'));
+      const wakeupPending = group.some(id => id.startsWith('wakeup:') && !isTerminalTurn(turns.get(id)?.status) &&
+        (turns.has(id) || tools.get(id)?.some(tool => tool.phase === 'running')));
+      const closing = !running && (interrupted || !roundWaiting && !wakeupPending &&
+        (anchor !== latestAnchor || session.status !== 'running') &&
+        (terminal || finalWithoutTurn) && (message || !subagents?.some(a => isSubagentActiveStatus(a.status))));
+      const source = running ?? terminal;
+      const roundStart = timing.get(anchor.turnId)?.startedMs ?? timestampMs(turns.get(anchor.turnId)?.startedAt);
+      const sourceTiming = source && timing.get(source.turnId);
+      const input: TurnView = { key: roundKey, turn: source, message: closing ? message : roundMessages.at(-1),
+        timing: { turnId: source?.turnId ?? roundKey[3], startedMs: roundStart ?? sourceTiming?.startedMs ?? timestampMs(source?.startedAt),
+          endedMs: sourceTiming?.endedMs ?? timestampMs(source?.endedAt), liveStartSequence: sourceTiming?.liveStartSequence ?? null,
+          liveEndSequence: sourceTiming?.liveEndSequence ?? null },
+        tools: evidence.flatMap(id => tools.get(id) ?? []), provider: session.native.provider, sessionConnected, isCliReadonly,
+        activeSubagents: subagents, exactReply: true, roundTurnIds: group, ...(running && interrupt ? { interrupt } : {}),
+        ...(options?.guard ? { guard: options.guard } : {}), ...(options?.recoveryTurns ? { requireMessageEvidence: true } : {}) };
+      for (const id of group) ids.delete(id);
+      if (!closing) {
+        if (!this.replySlot(roundKey) && !this.hasPendingFinalization(roundKey)) {
+          await this.syncRoundProcess(input, anchor.messageId, roundMessages, Boolean(superseded));
+        }
+      } else {
+        if (!await this.syncRoundProcess(input, anchor.messageId, roundMessages.filter(m => m !== message), true)) continue;
+        const needs = await this.needsFinalization(input, roundMessages, scopedEvents, expiredFrom,
+          group.some(id => candidates.has(id)), options?.opaque);
+        if (!needs || await this.finalizeTurnCard(input)) for (const item of roundMessages) handled.add(item.messageId);
+      }
     }
     for (const id of ids) {
       const slot: SlotKey = [...key, id];
