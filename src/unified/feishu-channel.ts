@@ -175,7 +175,7 @@ export class FeishuChannel {
   private readonly observedHealth=new Set<string>();
   private readonly healthFaults=new Set<string>(); private readonly diagnosticFaults=new Set<string>();
   private readonly destinationLocks = new Map<string, Promise<void>>();
-  constructor(private readonly service: UnifiedService, private readonly port: FeishuPort, private readonly authorize: Authorize, dbPath: string, private readonly authorizeBindingAdmin?: AuthorizeBindingAdmin, private readonly requireReadonlyHydration=false, private readonly channelOptions: { defaultCreateProject?: string; allowedProjectRoots?: readonly string[]; enabledProviders?: readonly Provider[]; autoTakeControlOnInput?: boolean; isHostedRetired?: (sessionId: string) => boolean; canReconcileReleasedReadonly?: (session: Session) => boolean; readAgySessionHolder?: (session: Session) => AgySessionHolder | null; reconcileStaleRunningBeforeInput?: (session: Session) => Promise<boolean>; onInteractionChanged?: (sessionId:string,interactionId:string) => void; onProgressWake?: (destination: string) => void; readQuota?: () => Promise<AgyQuotaSnapshot | null> | AgyQuotaSnapshot | null; readAgyStatus?: () => Promise<AgyStatusSnapshot> | AgyStatusSnapshot; readReadonlyLiveTurn?: (session: Session) => Promise<ReadonlyLiveTurnView | null> | ReadonlyLiveTurnView | null; readActiveSubagents?: (session: Session) => Promise<readonly SessionSubagentActivity[] | undefined> | readonly SessionSubagentActivity[] | undefined } = {}) {
+  constructor(private readonly service: UnifiedService, private readonly port: FeishuPort, private readonly authorize: Authorize, dbPath: string, private readonly authorizeBindingAdmin?: AuthorizeBindingAdmin, private readonly requireReadonlyHydration=false, private readonly channelOptions: { defaultCreateProject?: string; allowedProjectRoots?: readonly string[]; enabledProviders?: readonly Provider[]; autoTakeControlOnInput?: boolean; isBridgeInputTurn?: (sessionId: string, turnId: string) => boolean; isHostedRetired?: (sessionId: string) => boolean; canReconcileReleasedReadonly?: (session: Session) => boolean; readAgySessionHolder?: (session: Session) => AgySessionHolder | null; reconcileStaleRunningBeforeInput?: (session: Session) => Promise<boolean>; onInteractionChanged?: (sessionId:string,interactionId:string) => void; onProgressWake?: (destination: string) => void; readQuota?: () => Promise<AgyQuotaSnapshot | null> | AgyQuotaSnapshot | null; readAgyStatus?: () => Promise<AgyStatusSnapshot> | AgyStatusSnapshot; readReadonlyLiveTurn?: (session: Session) => Promise<ReadonlyLiveTurnView | null> | ReadonlyLiveTurnView | null; readActiveSubagents?: (session: Session) => Promise<readonly SessionSubagentActivity[] | undefined> | readonly SessionSubagentActivity[] | undefined } = {}) {
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS channel_bindings (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, binding_id TEXT NOT NULL, owner_source TEXT NOT NULL, owner_subject TEXT NOT NULL, revision INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS channel_inbox_scope (event_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_pending_scope (operation_id TEXT PRIMARY KEY, scope TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_inbox (event_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, action TEXT NOT NULL, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_receipts (event_id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT); CREATE TABLE IF NOT EXISTS channel_cursors (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, cursor TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_deliveries (delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL); CREATE INDEX IF NOT EXISTS channel_deliveries_state ON channel_deliveries(state); CREATE TABLE IF NOT EXISTS channel_interaction_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL, interaction_id TEXT NOT NULL, revision INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(destination,session_id,interaction_id)); CREATE TABLE IF NOT EXISTS channel_known_messages (destination TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(destination,session_id,message_id)); CREATE TABLE IF NOT EXISTS channel_preferences (destination TEXT PRIMARY KEY, session_id TEXT NOT NULL, enabled INTEGER NOT NULL, event_types TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_pending (operation_id TEXT PRIMARY KEY, destination TEXT NOT NULL, session_id TEXT, kind TEXT NOT NULL, mode TEXT, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS channel_readonly_live_cards (destination TEXT NOT NULL, session_id TEXT NOT NULL, binding_scope TEXT NOT NULL, anchor_id TEXT NOT NULL, card_id TEXT NOT NULL, signature TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(destination,session_id,binding_scope));`);
     this.db.exec('CREATE TABLE IF NOT EXISTS channel_delivery_diagnostics (delivery_id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform_code INTEGER)');
@@ -629,13 +629,22 @@ export class FeishuChannel {
     return marker.get(...key)?.replay_completed === 1;
   }
   async baselineReadonlyHistory(destination:string,sessionId:string,prepared?:{cursor:string;messages:Array<{messageId:string;revision:number}>}):Promise<void> {
-    const scope=this.bindingScope(destination); await this.checkBinding(destination,sessionId,scope); if(this.accessMode(destination)!=='read_only') throw new Error('binding changed'); if(this.readonlyHydrated(destination,sessionId)) return;
+    const scope = this.bindingScope(destination);
+    await this.checkBinding(destination, sessionId, scope);
+    if (this.readonlyHydrated(destination, sessionId)) return;
     const snapshot=prepared ?? await this.service.getSnapshot(sessionId).then(s=>{
       const start = this.db.prepare('SELECT start_event_seq FROM channel_binding_watermarks WHERE destination=? AND session_id=? AND binding_scope=?')
         .get(destination, sessionId, scope)?.start_event_seq as number | undefined;
       return { cursor: start === undefined ? s.cursor : encodeCursor(sessionId, start), messages: s.value.messages.filter(m =>
         !evaluateMessageDelivery(m, s.value.messageDeliveryMeta?.[m.messageId], { startEventSeq: start ?? Infinity })) };
-    }); await this.checkBinding(destination,sessionId,scope); if(!snapshot || this.accessMode(destination)!=='read_only') throw new Error('binding changed');
+    });
+    await this.checkBinding(destination, sessionId, scope);
+    if (!snapshot) throw new Error('history snapshot unavailable');
+    if (this.accessMode(destination) !== 'read_only') {
+      const session = await this.service.getSession(sessionId);
+      if (session.status !== 'read_only' || session.control.input === 'available') throw new Error('session is no longer read-only');
+      await this.checkBinding(destination, sessionId, scope);
+    }
     this.db.exec('BEGIN IMMEDIATE'); try {if(scope!==this.bindingScope(destination)) throw new Error('binding changed'); const put=this.db.prepare('INSERT INTO channel_known_messages(destination,session_id,message_id,revision) VALUES (?,?,?,?) ON CONFLICT(destination,session_id,message_id) DO UPDATE SET revision=MAX(revision,excluded.revision)'); if(!this.service.eventWatermark) for(const m of snapshot.messages) put.run(destination,sessionId,m.messageId,m.revision); this.turnCards.baseline([destination,sessionId,scope],snapshot.cursor,snapshot.messages); this.db.prepare('INSERT INTO channel_cursors(destination,session_id,cursor,binding_scope) VALUES (?,?,?,?) ON CONFLICT(destination) DO UPDATE SET session_id=excluded.session_id,cursor=excluded.cursor,binding_scope=excluded.binding_scope WHERE channel_cursors.session_id<>excluded.session_id OR channel_cursors.binding_scope<>excluded.binding_scope').run(destination,sessionId,snapshot.cursor,scope); this.db.prepare('INSERT OR IGNORE INTO channel_history_baselines VALUES (?,?,?)').run(destination,sessionId,scope);this.db.exec('COMMIT');} catch(error) {this.db.exec('ROLLBACK');throw error;}
   }
   private binding(destination: string): string | null { return (this.db.prepare('SELECT session_id FROM channel_bindings WHERE destination=?').get(destination) as {session_id: string} | undefined)?.session_id ?? null; }
@@ -1663,6 +1672,8 @@ export class FeishuChannel {
       };
     };
     const isCliReadonly = (session: Session) => this.accessMode(destination) === 'read_only' || session.status === 'read_only';
+    const isCliPrompt = (session: Session, message: Message) => message.role === 'user' && message.final &&
+      message.source === session.native.provider && isCliReadonly(session) && !this.channelOptions.isBridgeInputTurn?.(sessionId, message.turnId);
     const readonlyPatchIntervalMs = (() => {
       const raw = Number(process.env.FEISHU_PATCH_INTERVAL_MS);
       return Number.isSafeInteger(raw) && raw > 0 ? raw : 2500;
@@ -2048,10 +2059,10 @@ export class FeishuChannel {
       return result(liveRunning);
     };
     const deliverCliPrompts = async (session: Session, candidates: readonly Message[]) => {
-      if (this.accessMode(destination) !== 'read_only' || !candidates.length) return;
+      if (!isCliReadonly(session) || !candidates.length) return;
       const ordered = [...candidates].sort((a, b) => a.sequence - b.sequence || a.messageId.localeCompare(b.messageId));
       for (const message of ordered) {
-        if (message.role !== 'user' || !message.final || !unseen(message)) continue;
+        if (!unseen(message) || !isCliPrompt(session, message)) continue;
         const rawText = message.blocks
           .map(block => (block.type === 'text' ? block.text : `[附件 ${block.artifactId}]`))
           .join('\n')
@@ -2117,7 +2128,7 @@ export class FeishuChannel {
       }
       const push = { ...snapshot, messages: snapshot.messages.filter(m => m.sessionId === sessionId && canDeliver(m)) };
       for (const m of push.messages) if (overrides.has(m.messageId) &&
-        (m.role === 'assistant' || m.role === 'user' && m.final && row.access_mode === 'read_only')) pendingCut.add(m.messageId);
+        (m.role === 'assistant' || isCliPrompt(push.session, m))) pendingCut.add(m.messageId);
       await deliverCliPrompts(push.session, push.messages);
       const ro = await syncReadonlyLiveCard(push.session, snapshot, events, canDeliver, recoveryTurns);
       const candidates = push.messages.filter(m => m.role === 'assistant' && unseen(m) && !ro.handledIds.has(m.messageId));
@@ -2151,18 +2162,20 @@ export class FeishuChannel {
             this.db.prepare('SELECT 1 FROM channel_readonly_live_cards WHERE destination=? AND session_id=? AND binding_scope=? LIMIT 1')
               .get(destination, sessionId, scope),
           );
-          const hasPendingCli = row.access_mode === 'read_only' && this.db.prepare(
-            "SELECT 1 FROM channel_deliveries WHERE state='unknown' AND delivery_id GLOB 'cli-prompt:*' LIMIT 1"
-          ).get();
-          if (!overrides.size && replayUntilEventSeq === null && !hasPendingCards && !hasInteractionCards && !hasReadonlyLiveCard && !hasPendingCli) {
+          if (!overrides.size && replayUntilEventSeq === null && !hasPendingCards && !hasInteractionCards && !hasReadonlyLiveCard) {
             const session = await this.service.getSession(sessionId); await syncGuard();
-            if (recovery) return reconcileReleasedReadonly(session);
-            const { liveRunning } = await syncReadonlyLiveCard(session, null);
-            const externallyWorking = session.status === 'read_only' && (liveRunning ||
-              (this.topicTitleIsRunning(destination, sessionId, scope) &&
-                isExternallyWorking((await this.service.getSnapshot(sessionId)).value)));
-            await syncTitle(session, externallyWorking);
-            return reconcileReleasedReadonly(session);
+            const hasPendingCli = isCliReadonly(session) && this.db.prepare(
+              "SELECT 1 FROM channel_deliveries WHERE state='unknown' AND delivery_id GLOB 'cli-prompt:*' LIMIT 1"
+            ).get();
+            if (!hasPendingCli) {
+              if (recovery) return reconcileReleasedReadonly(session);
+              const { liveRunning } = await syncReadonlyLiveCard(session, null);
+              const externallyWorking = session.status === 'read_only' && (liveRunning ||
+                (this.topicTitleIsRunning(destination, sessionId, scope) &&
+                  isExternallyWorking((await this.service.getSnapshot(sessionId)).value)));
+              await syncTitle(session, externallyWorking);
+              return reconcileReleasedReadonly(session);
+            }
           }
         }
         const snapshot=await this.service.getSnapshot(sessionId); await syncGuard();

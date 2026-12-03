@@ -290,6 +290,7 @@ export class UnifiedRuntime {
           ...(allowedProjectRoots[0] ? { defaultCreateProject: allowedProjectRoots[0] } : {}),
           allowedProjectRoots, enabledProviders: providers.map(port => port.provider),
           ...(config.autoTakeControlOnInput ? { autoTakeControlOnInput: true } : {}),
+          isBridgeInputTurn: (sessionId, turnId) => this.store.isBridgeInputTurn(sessionId, turnId),
           isHostedRetired: id => this.core.isHostedRetired(id),
           canReconcileReleasedReadonly: session => this.canReconcileReleasedReadonly(session),
           readAgySessionHolder,
@@ -1049,6 +1050,7 @@ export class UnifiedRuntime {
       if (sessionId !== undefined && id !== sessionId) return;
       const session = sessions.get(id);
       if (!session || provider && session.native.provider !== provider) return;
+      this.store.clearNativeHistoryCut(id);
       const instance = this.store.getHostedCursor(id)?.instanceId;
       return {
         sequence: this.store.eventWatermark(id),
@@ -1764,6 +1766,29 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
   const agyBrainDir = agyEnabled ? config.agy?.brainDir : undefined;
   const lastTranscriptStat = new Map<string, string>();
   const scannedAssistantMessages = new Map<string, number>();
+  const readonlyRefreshing = new Set<string>();
+  type TopicBinding = ReturnType<FeishuChannel['bindingsForRestore']>[number];
+  const refreshReadonlyTopic = async (r: UnifiedRuntime, session: Session, bindings: readonly TopicBinding[]) => {
+    const id = session.sessionId;
+    const destinations = bindings.map(binding => binding.destination);
+    if (readonlyRefreshing.has(id) || r.isSessionPendingInteractiveRestore(session) ||
+        destinations.some(dest => r.channel.hasPendingAutoBaseline(dest, id))) return false;
+    readonlyRefreshing.add(id);
+    try {
+      const baselines = destinations.filter(dest => !r.channel.readonlyHydrated(dest, id));
+      const refreshed = await r.core.refreshReadOnlySession(id, undefined, {
+        purpose: baselines.length ? 'initial_hydrate' : 'readonly_poll',
+        continuousBoundaryProven: destinations.length > 0 && !baselines.length,
+        trackNativeBoundary: bindings.some(binding => binding.accessMode === 'interactive'),
+      });
+      if (refreshed) for (const dest of baselines) {
+        if (!r.channel.hasPendingAutoBaseline(dest, id)) await r.channel.baselineReadonlyHistory(dest, id);
+      }
+      return refreshed;
+    } finally {
+      readonlyRefreshing.delete(id);
+    }
+  };
   const agyTranscriptSignature = (nativeSessionId: string): string | null => {
     if (!agyBrainDir || !nativeSessionId || nativeSessionId.includes('/') || nativeSessionId.includes('..')) return null;
     const logsDir = join(agyBrainDir, nativeSessionId, '.system_generated', 'logs');
@@ -1944,17 +1969,13 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
         if(session.status==='read_only' && session.control.input!=='available' && r.isProviderUnavailable(session.native.provider)) continue;
         try {
         configure(session);
-        const readonlyBindings = r.channel.bindingsForRestore().filter(b => b.sessionId === session.sessionId && b.accessMode === 'read_only');
+        const topicBindings = r.channel.bindingsForRestore().filter(b => b.sessionId === session.sessionId);
+        const readonlyBindings = topicBindings.filter(b => b.accessMode === 'read_only');
         const baselines = readonlyBindings.filter(b => !r.channel.readonlyHydrated(b.destination, session.sessionId));
-        const hasPendingAuto = readonlyBindings.some(b => r.channel.hasPendingAutoBaseline(b.destination, session.sessionId));
-        if (hasPendingAuto) continue;
         let refreshed = false;
         if(session.status==='read_only' && session.control.input!=='available') {
-          if (r.isSessionPendingInteractiveRestore(session)) continue;
           try {
-            refreshed = await r.core.refreshReadOnlySession(session.sessionId, undefined, {
-              purpose: baselines.length ? 'initial_hydrate' : 'readonly_poll', continuousBoundaryProven: readonlyBindings.length > 0 && !baselines.length && !hasPendingAuto,
-            });
+            refreshed = await refreshReadonlyTopic(r, session, topicBindings);
             refreshTimeoutStreaks.delete(session.sessionId);
             if (session.native.provider === 'agy') {
               const sig = agyTranscriptSignature(session.native.nativeSessionId);
@@ -1974,6 +1995,7 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
             }
           }
         }
+        else if(readonlyBindings.some(b => r.channel.hasPendingAutoBaseline(b.destination, session.sessionId))) continue;
         else if(baselines.length) refreshed = await r.core.hydrateSessionHistory(session.sessionId);
         else if(boundIds.has(session.sessionId) && session.control.input==='available' && session.status==='idle') {
           try {
@@ -1983,7 +2005,9 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
           }
         }
         if(refreshed) {
-          for(const binding of baselines) if(!r.channel.hasPendingAutoBaseline(binding.destination,session.sessionId)) await r.channel.baselineReadonlyHistory(binding.destination,session.sessionId);
+          if (session.status !== 'read_only' || session.control.input === 'available') {
+            for(const binding of baselines) if(!r.channel.hasPendingAutoBaseline(binding.destination,session.sessionId)) await r.channel.baselineReadonlyHistory(binding.destination,session.sessionId);
+          }
           for(const binding of r.channel.bindingsForRestore()) if(binding.sessionId===session.sessionId) r.notifyChannelProgress(binding.destination);
         }
         { const snapshot=await r.core.getSnapshot(session.sessionId);
@@ -2009,20 +2033,18 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
       void (async () => {
         try {
           const bindings = runtime.channel.bindingsForRestore();
-          const boundMap = new Map<string, string[]>();
+          const boundMap = new Map<string, TopicBinding[]>();
           for (const b of bindings) {
-            if (b.accessMode !== 'read_only') continue;
             const list = boundMap.get(b.sessionId) ?? [];
-            list.push(b.destination);
+            list.push(b);
             boundMap.set(b.sessionId, list);
           }
-          for (const [sessionId, destinations] of boundMap) {
+          for (const [sessionId, topicBindings] of boundMap) {
             if (!runtime.acceptsBackgroundWork()) break;
             let session: Session;
             try { session = runtime.store.getSession(sessionId); } catch { continue; }
             if (session.native.provider !== 'agy' || session.status !== 'read_only' || session.control.input === 'available') continue;
             if (runtime.store.isDetached(sessionId) || isMissingReadonlyProject(session) || !trusted(session)) continue;
-            if (destinations.some(dest => runtime.channel.hasPendingAutoBaseline(dest, sessionId))) continue;
             const sig = agyTranscriptSignature(session.native.nativeSessionId);
             if (!sig) continue;
             const prev = lastTranscriptStat.get(sessionId);
@@ -2034,15 +2056,8 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
             lastTranscriptStat.set(sessionId, sig);
             try {
               configure(session);
-              const unhydrated = destinations.some(dest => !runtime.channel.readonlyHydrated(dest, sessionId));
-              const refreshed = await runtime.core.refreshReadOnlySession(sessionId, undefined, {
-                purpose: unhydrated ? 'initial_hydrate' : 'readonly_poll', continuousBoundaryProven: !unhydrated,
-              });
-              for (const dest of destinations) {
-                if (refreshed && !runtime.channel.readonlyHydrated(dest, sessionId) && !runtime.channel.hasPendingAutoBaseline(dest, sessionId)) {
-                  await runtime.channel.baselineReadonlyHistory(dest, sessionId);
-                }
-                runtime.notifyChannelProgress(dest);
+              if (await refreshReadonlyTopic(runtime, session, topicBindings)) {
+                for (const binding of topicBindings) runtime.notifyChannelProgress(binding.destination);
               }
             } catch {
               // Best-effort fast lane; main poll loop handles retries and health reporting.
