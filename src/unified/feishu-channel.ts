@@ -23,7 +23,7 @@ import { deliverProjectFiles, exportSessionHistory, FileCommandError } from './f
 import { buildHealthCard, buildQuotaCard } from './health-card.js';
 import { queryAgyQuota, type AgyQuotaSnapshot } from './agy-quota.js';
 import { buildAgyStatusCard } from './agy-status-card.js';
-import { collectAgyStatusSnapshot, type AgyStatusSnapshot } from './agy/session-status.js';
+import { type AgyStatusSnapshot } from './agy/session-status.js';
 import { isTerminalTurn } from './tool-progress.js';
 import type { AgySessionHolder } from './agy/process-guard.js';
 import type { ReadonlyLiveTurnView } from './agy/readonly-live-turn.js';
@@ -951,7 +951,10 @@ export class FeishuChannel {
       return quota ?? { state: 'offline_empty' };
     }
     if (a.action === 'agy_status') {
-      const snapshot = await (this.channelOptions.readAgyStatus ?? collectAgyStatusSnapshot)();
+      const snapshot = await this.channelOptions.readAgyStatus?.() ?? {
+        observedAt: new Date().toISOString(), running: [], held: [], completed: [],
+        totalSummaries: 0, summariesAvailable: false, bridgeOnly: true,
+      };
       return replyOrUpdate(buildAgyStatusCard(snapshot));
     }
     if (a.action === 'health') {

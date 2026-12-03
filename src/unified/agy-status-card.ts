@@ -54,6 +54,14 @@ function section(
 }
 
 export function buildAgyStatusCard(snapshot: AgyStatusSnapshot): ChannelCard {
+  if (snapshot.bridgeOnly) return {
+    title: 'Antigravity 会话状态',
+    template: snapshot.running.length ? 'blue' : 'grey', format: 'markdown',
+    text: section('飞书桥接中正在运行或等待处理的会话', snapshot.running, 15, '当前没有此类会话。', sessionLabel) +
+      '\n\n独立终端会话的运行和审批状态请在终端或 Google Remote Control 查看。',
+    actions: [{ label: '刷新状态', value: { action: 'agy_status' } },
+      { label: 'Antigravity 会话列表', value: { action: 'list', provider: 'agy' } }],
+  };
   const { running, held, completed } = snapshot;
   const external = held.filter(item => item.holders.some(holder => holder.kind === 'external_cli')).length;
   const bridge = held.filter(item => item.holders.some(holder => holder.kind === 'bridge_acp')).length;

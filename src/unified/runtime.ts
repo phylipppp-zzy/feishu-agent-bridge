@@ -25,11 +25,12 @@ import { localFileLinks } from '../claude/deliver.js';
 import { payloadDigest, type Identity, type Session, type Message, type Provider, type Snapshot, type SessionSnapshot, type SubmitInput } from './contracts.js';
 import { AgyAdapter } from './agy-adapter.js';
 import { AgyCatalog } from './agy-catalog.js';
-import { AgyQuotaClient, type AgyQuotaSnapshot } from './agy-quota.js';
+import { type AgyQuotaSnapshot } from './agy-quota.js';
 import { AgyAcpTransport } from './agy-transport.js';
 import { agyFileFingerprint } from './agy/catalog-summaries.js';
-import { createCachedAgyHolderReader, defaultAgyConversationsDir, readAgyNativeStepActivity, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
-import { collectAgyStatusSnapshot } from './agy/session-status.js';
+import { createCachedAgyHolderReader, defaultAgyConversationsDir, scanAgySessionHolders, type AgySessionHolder } from './agy/process-guard.js';
+import { parseRunnerState } from './session-host/server.js';
+import type { AgySessionStatusItem } from './agy/session-status.js';
 import { providerTitlePrefix } from './feishu-cards.js';
 import { DecisionSyncStore } from './decision-sync.js';
 import { PendingHub, type PendingQuery } from './pending-hub.js';
@@ -293,11 +294,20 @@ export class UnifiedRuntime {
           reconcileStaleRunningBeforeInput: session => this.reconcileStaleRunningBeforeInput(session),
           onInteractionChanged: (sessionId, interactionId) => this.interactive.notifyInteraction(sessionId, interactionId),
           onProgressWake: destination => { if (!this.closing && !this.closed) this.interactive.notifyChannelProgress(destination); },
-          readAgyStatus: () => collectAgyStatusSnapshot({
-            ...(agyConfig?.summariesDbPath !== undefined ? { summariesDbPath: agyConfig.summariesDbPath } : {}),
-            ...(agyConfig?.brainDir !== undefined ? { brainDir: agyConfig.brainDir } : {}),
-            conversationsDir: agyConversationsDir, scanHolders: getCachedAgyHolders,
-          }),
+          readAgyStatus: () => {
+            const running: AgySessionStatusItem[] = [];
+            for (const session of this.store.listSessions()) {
+              if (session.native.provider !== 'agy' || session.control.input !== 'available' ||
+                  options.canDiscover && !options.canDiscover(session)) continue;
+              if (!['running', 'waiting_approval', 'waiting_question'].includes(session.status)) continue;
+              const sessionId = session.native.nativeSessionId;
+              running.push({ sessionId, shortId: sessionId.slice(0, 8), title: this.core.presentSession(session).title,
+                status: 'running', notFullyIdle: true, lastModifiedTime: session.updatedAt ?? null,
+                project: session.project, holders: [] });
+            }
+            return { observedAt: new Date().toISOString(), running, held: [], completed: [],
+              totalSummaries: running.length, summariesAvailable: false, bridgeOnly: true };
+          },
         }); } catch(error) { this.core.close(); throw error; }
         this.core.validateSteerScope = (scope,sessionId) => {
           if (!owner({source:scope.ownerSource,subject:scope.ownerSubject})) return false;
@@ -526,6 +536,7 @@ export class UnifiedRuntime {
               owner: ownerIdentity,
               destination: config.usageHub.destination.trim(),
               port: measuredPort,
+              snapshotOnly: !!config.agy && config.agy.enabled !== false && !options.usageHub?.collectSnapshot,
               ...(config.usageHub.intervalMinutes !== undefined ? { intervalMinutes: config.usageHub.intervalMinutes } : {}),
               ...(config.usageHub.snapshotPath !== undefined ? { snapshotPath: config.usageHub.snapshotPath } : {}),
               ...(config.usageHub.exportScriptPath !== undefined ? { exportScriptPath: config.usageHub.exportScriptPath } : {}),
@@ -1035,19 +1046,25 @@ export class UnifiedRuntime {
   }
   private async reconcileStaleRunningBeforeInput(session: Session): Promise<boolean> {
     if (session.status !== 'running' || session.native.provider !== 'agy') return false;
-    if (this.store.hasOpenInteraction(session.sessionId)) return false;
-    const agyConfig = this.config.agy;
-    const conversationsDir = agyConfig?.conversationsDir ?? defaultAgyConversationsDir(agyConfig?.brainDir);
-    const nativeSteps = readAgyNativeStepActivity(session.native.nativeSessionId, conversationsDir);
-    if (nativeSteps === null || nativeSteps.activeStepCount > 0) return false;
-    const port = this.providers.find(p => p.provider === session.native.provider);
-    if (port?.probe) {
-      const probe = await port.probe(session.native).catch(() => null);
-      if (probe?.status === 'alive' && (probe.activeTurnId || (probe.pendingInteractionCount ?? 0) > 0)) {
-        return false;
-      }
+    const { sessionId } = session;
+    const cursor = this.store.getHostedCursor(sessionId);
+    const provider = this.providers.find(item => item.provider === 'agy');
+    if (!cursor || !provider?.probe) return false;
+    try {
+      const probe = await provider.probe(session.native);
+      if (probe.status !== 'alive' || probe.instanceId !== cursor.instanceId || !probe.nativeActive ||
+          probe.activeTurnId !== null || probe.pendingInteractionCount !== 0) return false;
+      const state = parseRunnerState(probe.state);
+      if (state.activeTurn || state.pendingInteraction !== null || state.pendingWakeup ||
+          state.pendingSubagent || state.residual !== 'none') return false;
+      const latest = this.store.getHostedCursor(sessionId);
+      if (latest?.instanceId !== cursor.instanceId || latest.lastSeq !== cursor.lastSeq ||
+          this.store.getSession(sessionId).revision !== session.revision ||
+          this.store.hasOpenInteraction(sessionId) || this.store.queuedInputs(sessionId).length > 0) return false;
+      return this.store.reconcileStaleRunningTurns(sessionId);
+    } catch {
+      return false;
     }
-    return this.store.reconcileStaleRunningTurns(session.sessionId);
   }
   private recordRestoredSession(sessionId: string): void {
     this.recoveryFailedSessions.delete(sessionId);
@@ -1698,11 +1715,10 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
   const agyTranscriptSignature = (nativeSessionId: string): string | null => {
     if (!agyBrainDir || !nativeSessionId || nativeSessionId.includes('/') || nativeSessionId.includes('..')) return null;
     const logsDir = join(agyBrainDir, nativeSessionId, '.system_generated', 'logs');
-    let compact = '';
-    let full = '';
-    try { const st = statSync(join(logsDir, 'transcript.jsonl')); compact = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`; } catch {}
-    try { const st = statSync(join(logsDir, 'transcript_full.jsonl')); full = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`; } catch {}
-    return `${compact}|${full}`;
+    try {
+      const st = statSync(join(logsDir, 'transcript.jsonl'));
+      return `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch { return null; }
   };
   let fastAgyTimer: ReturnType<typeof setInterval> | undefined;
   let fastRefreshing = false;
@@ -1977,7 +1993,7 @@ export async function createIntegratedRuntime(config:RuntimeConfig, port:FeishuP
     fastAgyTimer.unref?.();
   }
   const initProviders: readonly Provider[] = agyEnabled ? ['codex','claude','agy'] : ['codex','claude'];
-  try {for(const provider of initProviders){const sourceKey=provider==='codex' ? payloadDigest([config.hostId,config.codexServiceId,config.codexEndpoint,sources.filter(s=>s.provider==='codex').map(s=>s.directory).sort()]) : provider==='claude' ? payloadDigest([config.hostId,config.claudeServiceId,sources.filter(s=>s.provider==='claude').map(s=>s.directory).sort()]) : payloadDigest([config.hostId,config.agy!.serviceId,config.agy!.summariesDbPath ?? null,config.agy!.brainDir ?? null,sources.filter(s=>s.provider==='agy').map(s=>s.directory).sort()]);scopeByProvider[provider]=runtime.channel.configureAutoScopeWatermarks(config.autoMirror?.enabled ? config.autoMirror.destination! : null,sourceKey,[...new Set(projects)].sort(),provider==='codex'?Math.floor(Date.now()/1000):Date.now(),provider);} await registry.load(); for(const s of runtime.store.listSessions()) { if(isMissingReadonlyProject(s)) continue; if(pin(s)) configure(s); } return runtime; } catch(error) {await runtime.close();throw error;}
+  try {for(const provider of initProviders){const sourceKey=provider==='codex' ? payloadDigest([config.hostId,config.codexServiceId,config.codexEndpoint,sources.filter(s=>s.provider==='codex').map(s=>s.directory).sort()]) : provider==='claude' ? payloadDigest([config.hostId,config.claudeServiceId,sources.filter(s=>s.provider==='claude').map(s=>s.directory).sort()]) : payloadDigest([config.hostId,config.agy!.serviceId,'acp-list',config.agy!.brainDir ?? null,sources.filter(s=>s.provider==='agy').map(s=>s.directory).sort()]);scopeByProvider[provider]=runtime.channel.configureAutoScopeWatermarks(config.autoMirror?.enabled ? config.autoMirror.destination! : null,sourceKey,[...new Set(projects)].sort(),provider==='codex'?Math.floor(Date.now()/1000):Date.now(),provider);} await registry.load(); for(const s of runtime.store.listSessions()) { if(isMissingReadonlyProject(s)) continue; if(pin(s)) configure(s); } return runtime; } catch(error) {await runtime.close();throw error;}
 }
 /** Explicit opt-in factory. Construction opens isolated local state, never connects. */
 export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId:string;appSecret:string}, sdkDb:string) {
@@ -1994,16 +2010,14 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
     approvalPolicy, ...(claudeStateRegistryPath ? { claudeStateRegistryPath } : {}),
   });
   const codex=new CodexAdapter(transport,config.hostId,config.codexServiceId,{approvalPolicy,proveSharedFilesystem:codexFilesystemProof(config.codexEndpoint,config.approvalPolicy?.codexSharedFilesystem,config.catalogSources)});
-  let agyCatalog:AgyCatalog|undefined, agyTransport:AgyAcpTransport|undefined, agyQuota:AgyQuotaClient|undefined, agyAdapter:AgyAdapter|undefined;
+  let agyCatalog:AgyCatalog|undefined, agyTransport:AgyAcpTransport|undefined, agyAdapter:AgyAdapter|undefined;
   let agyBootstrap: Record<string, unknown> | undefined;
   if (agyEnabled) {
     const catalogOptions = {
-      ...(config.agy!.summariesDbPath !== undefined ? { dbPath: config.agy!.summariesDbPath } : {}),
       ...(config.agy!.brainDir !== undefined ? { brainDir: config.agy!.brainDir } : {}),
       ...(config.allowedProjectRoots !== undefined ? { allowedProjectRoots: config.allowedProjectRoots } : {}),
       ...(config.outputRoots !== undefined ? { outputRoots: config.outputRoots } : {}),
     };
-    agyCatalog = new AgyCatalog(catalogOptions);
     const agyTransportOptions = {
       ...(config.agy!.binPath !== undefined ? { agyBin: config.agy!.binPath } : {}),
       ...(config.agy!.geminiDir !== undefined ? { geminiDir: config.agy!.geminiDir } : {}),
@@ -2015,11 +2029,7 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
       ...(config.agy!.extraArgs !== undefined ? { extraArgs: config.agy!.extraArgs } : {}),
     } as ConstructorParameters<typeof AgyAcpTransport>[0];
     agyTransport = new AgyAcpTransport(agyTransportOptions);
-    const quotaOptions = {
-      ...(config.agy!.binPath !== undefined ? { agyBin: config.agy!.binPath } : {}),
-      ...(config.agy!.quotaCachePath !== undefined ? { cachePath: config.agy!.quotaCachePath } : {}),
-    };
-    agyQuota = new AgyQuotaClient(quotaOptions);
+    agyCatalog = new AgyCatalog(catalogOptions, agyTransport);
     const agyWriteRoots = [...new Set([...(approvalPolicy.writeRoots ?? []), ...(config.agy!.extraWriteRoots ?? [])])];
     const agyApprovalPolicy = {
       ...approvalPolicy,
@@ -2027,8 +2037,8 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
       readRoots: [...new Set([...(approvalPolicy.readRoots ?? []), ...agyWriteRoots])],
       ...(config.agy!.brainDir !== undefined ? { brainDir: config.agy!.brainDir } : {}),
     };
-    agyAdapter = new AgyAdapter(agyTransport, agyCatalog, config.hostId, config.agy!.serviceId, agyQuota, { approvalPolicy: agyApprovalPolicy });
-    agyBootstrap = { approvalPolicy: agyApprovalPolicy, catalog: catalogOptions, quota: quotaOptions,
+    agyAdapter = new AgyAdapter(agyTransport, agyCatalog, config.hostId, config.agy!.serviceId, undefined, { approvalPolicy: agyApprovalPolicy });
+    agyBootstrap = { approvalPolicy: agyApprovalPolicy, catalog: catalogOptions,
       transport: { ...agyTransportOptions, sandbox: config.agy!.sandbox ?? true } };
   }
   let bases: PlatformPort[] = agyAdapter ? [claude, codex, agyAdapter] : [claude, codex];
@@ -2073,7 +2083,6 @@ export async function createLiveRuntime(config:RuntimeConfig, credentials:{appId
   let testLane:TestLaneRuntime|undefined;try{if(config.testLane) testLane=new TestLaneRuntime(port,config.testLane.stateDir,config.ownerOpenId,config.intervalMs,[config.coreDb,config.channelDb,config.artifactStatePath!,sdkDb],config.testLane.nativeClaude===true,undefined,config.testLane.nativeTTLMinutes??30,config.testLane.nativeCodex===true);}catch(error){await runtime.close();port.close();transport.close();await agyTransport?.close().catch(()=>{});throw error;}
   const agyLifecycle = agyTransport ? {
     transport: agyTransport,
-    ...(agyQuota ? { refreshQuota: async () => { try { const snapshot = await agyQuota.query(); const qh = agyQuota.health(); runtime.channel.recordHealth('agy_quota', qh.status, qh.reason); runtime.reportQuotaSnapshot('agy', snapshot); } catch {} } } : {}),
   } : undefined;
   return {...liveRuntimeLifecycle(runtime,transport,port,testLane,agyLifecycle,host?.enabled === true),testLane};
 }

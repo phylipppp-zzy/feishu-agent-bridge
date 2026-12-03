@@ -1072,7 +1072,7 @@ def candidate_config(orig_bytes: bytes):
         {'provider': 'agy', 'nativeSessionId': '189ba079-f241-49ab-8d45-613cc97fe41a', 'replayHistory': True},
     ]
     agy['binPath'] = '/home/zhangzy/.gemini/bin/agy'
-    agy['summariesDbPath'] = '/home/zhangzy/.gemini/antigravity-cli/conversation_summaries.db'
+    agy.pop('summariesDbPath', None)
     agy['processPerSession'] = True
     agy['defaultMode'] = 'auto'
     agy['addDirs'] = ['/ssd/zhangzy', '/data/zhangzy']

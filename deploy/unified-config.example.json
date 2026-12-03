@@ -56,7 +56,6 @@
       "enabled": true,
       "serviceId": "agy-acp",
       "binPath": "/home/<user>/.gemini/bin/agy",
-      "summariesDbPath": "/home/<user>/.gemini/antigravity/conversation_summaries.db",
       "brainDir": "/home/<user>/.gemini/antigravity-cli/brain",
       "quotaCachePath": "/home/<user>/.local/share/feishu-unified-bridge/state/agy-quota.json",
       "sandbox": false,

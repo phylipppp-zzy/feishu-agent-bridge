@@ -44,6 +44,7 @@ export interface UsageHubOptions {
   toolsBinPath?: string;
   pythonBinPath?: string;
   webUrl?: string;
+  snapshotOnly?: boolean;
   refreshCooldownMs?: number;
   collectTimeoutMs?: number;
   now?: () => number;
@@ -187,6 +188,7 @@ export class UsageHub {
   private readonly refreshCooldownMs: number;
   private readonly collectTimeoutMs: number;
   private readonly now: () => number;
+  private readonly snapshotOnly: boolean;
   private readonly collectSnapshotFn: (() => Promise<UsageDashboardPayload | void>) | undefined;
 
   private closed = false;
@@ -224,6 +226,7 @@ export class UsageHub {
     this.collectTimeoutMs = options.collectTimeoutMs ?? DEFAULT_COLLECT_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
     this.collectSnapshotFn = options.collectSnapshot;
+    this.snapshotOnly = options.snapshotOnly ?? false;
 
     this.db = new DatabaseSync(options.dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -299,6 +302,10 @@ export class UsageHub {
   }
 
   private async refreshSnapshot(respectCooldown = true): Promise<RefreshResult> {
+    if (this.snapshotOnly) {
+      const data = this.readDiskSnapshot()?.data ?? null;
+      return { data, sourceNote: data ? '缓存快照' : '采集失败' };
+    }
     if (this.inFlightRefresh) {
       return this.inFlightRefresh;
     }

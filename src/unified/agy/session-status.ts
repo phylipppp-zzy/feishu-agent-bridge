@@ -26,6 +26,7 @@ export interface AgyStatusSnapshot {
   completed: AgySessionStatusItem[];
   totalSummaries: number;
   summariesAvailable: boolean;
+  bridgeOnly?: boolean;
   error?: string;
 }
 

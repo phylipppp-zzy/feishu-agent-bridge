@@ -1640,7 +1640,7 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
     assert.deepEqual(store.getHostedCursor(id), cursor);
   });
 
-  test('hosted live runtime constructs offline, shares Claude ownership and keeps AGY health and quota independent', async t => {
+  test('hosted live runtime shares Claude ownership without AGY quota polling', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'hr-live-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     mkdirSync(join(dir, 'catalog'));
@@ -1678,7 +1678,7 @@ if (process.env.HOSTED_RESTORE_TEST_WORKER) {
       assert.equal((await live.runtime.core.health()).find(row => row.component === 'agy_connection')?.status, 'healthy');
       assert.equal(agyHealth.mock.callCount(), 0);
       await live.start();
-      assert.equal(quota.mock.callCount(), 1);
+      assert.equal(quota.mock.callCount(), 0);
       assert.equal(agyConnect.mock.callCount(), 0);
     } finally { await live.close(); }
     assert.ok(closedClaude);
